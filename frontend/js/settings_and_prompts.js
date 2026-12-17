@@ -24,7 +24,13 @@ function loadSettings() {
         translate_api_url: 'https://api.deepseek.com',
         translate_api_model: 'deepseek-chat',
         extract_prompt: defaultPrompts.extract || '',
-        translate_prompt: defaultPrompts.translate || ''
+        translate_prompt: defaultPrompts.translate || '',
+        extract_max_workers: 5,
+        extract_batch_size: 3000,
+        review_max_workers: 5,
+        review_batch_size: 10,
+        translate_max_workers: 10,
+        translate_batch_size: 15
     };
     const merged = { ...defaults, ...state.settings };
     merged.output_language = normalizeOutputLanguage(merged.output_language);
@@ -54,6 +60,50 @@ function applySettingsToForm(settings) {
     if (document.getElementById('translatePrompt') && !document.getElementById('translatePrompt').value) {
         document.getElementById('translatePrompt').value = settings.translate_prompt || '';
     }
+
+    const numericBindings = [
+        ['extractMaxWorkers', settings.extract_max_workers, 5],
+        ['extractBatchSize', settings.extract_batch_size, 3000],
+        ['reviewMaxWorkers', settings.review_max_workers, 5],
+        ['reviewBatchSize', settings.review_batch_size, 10],
+        ['maxWorkers', settings.translate_max_workers, 10],
+        ['batchSize', settings.translate_batch_size, 15],
+    ];
+    numericBindings.forEach(([id, val, fallback]) => {
+        const el = document.getElementById(id);
+        if (el) {
+            const n = parseInt(val, 10);
+            el.value = String(Number.isFinite(n) && n >= 1 ? n : fallback);
+        }
+    });
+}
+
+let _numericSettingSaveTimers = {};
+function onNumericSettingChange(key, rawValue, minVal = 1, maxVal = 900, commit = false, fallbackVal = 5) {
+    const parsed = parseInt(rawValue, 10);
+    if (!Number.isFinite(parsed) || parsed < minVal) {
+        return;
+    }
+    const clamped = Math.max(minVal, Math.min(maxVal, parsed));
+    state.settings = { ...(state.settings || {}), [key]: clamped };
+    try {
+        const guestRaw = localStorage.getItem('ktale_guest_settings');
+        const g = guestRaw ? JSON.parse(guestRaw) : {};
+        g[key] = clamped;
+        localStorage.setItem('ktale_guest_settings', JSON.stringify(g));
+    } catch (e) {}
+
+    if (_numericSettingSaveTimers[key]) clearTimeout(_numericSettingSaveTimers[key]);
+    _numericSettingSaveTimers[key] = setTimeout(async () => {
+        if (!state.authStatus || !state.authStatus.authenticated) return;
+        try {
+            await apiFetch('/api/settings', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ settings: { [key]: clamped } })
+            });
+        } catch (e) {}
+    }, commit ? 0 : 250);
 }
 
 async function loadSettingsFromServer() {
@@ -72,6 +122,7 @@ async function loadSettingsFromServer() {
 
 async function saveSettings() {
     const settings = {
+        ...loadSettings(),
         extract_api_url: document.getElementById('extractApiUrl').value.trim(),
         extract_api_model: document.getElementById('extractApiModel').value.trim(),
         review_api_url: document.getElementById('reviewApiUrl').value.trim(),
@@ -83,6 +134,12 @@ async function saveSettings() {
         translate_api_model: document.getElementById('translateApiModel').value.trim(),
         extract_prompt: document.getElementById('extractPrompt')?.value || '',
         translate_prompt: document.getElementById('translatePrompt')?.value || '',
+        extract_max_workers: Math.max(1, parseInt(document.getElementById('extractMaxWorkers')?.value, 10) || 5),
+        extract_batch_size: Math.max(500, parseInt(document.getElementById('extractBatchSize')?.value, 10) || 3000),
+        review_max_workers: Math.max(1, parseInt(document.getElementById('reviewMaxWorkers')?.value, 10) || 5),
+        review_batch_size: Math.max(1, parseInt(document.getElementById('reviewBatchSize')?.value, 10) || 10),
+        translate_max_workers: Math.max(1, parseInt(document.getElementById('maxWorkers')?.value, 10) || 10),
+        translate_batch_size: Math.max(1, parseInt(document.getElementById('batchSize')?.value, 10) || 15),
         ..._collectStageSelectionSettings()
     };
 

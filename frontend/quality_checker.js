@@ -2323,7 +2323,7 @@ function qcOnConcurrencyChange(commit = false) {
                 body: JSON.stringify({ settings: { qc_concurrency: clamped } })
             });
         } catch (e) {}
-    }, 350);
+    }, commit ? 0 : 250);
 }
 
 function qcOnBatchSizeChange(commit = false) {
@@ -2358,7 +2358,7 @@ function qcOnBatchSizeChange(commit = false) {
                 body: JSON.stringify({ settings: { qc_batch_size: clamped } })
             });
         } catch (e) {}
-    }, 350);
+    }, commit ? 0 : 250);
 }
 
 function qcUpdateKeyNote() {
@@ -2503,10 +2503,10 @@ async function initQcProviderSettings() {
                 if (s.output_language && document.getElementById('qcOutputLanguage')) {
                     document.getElementById('qcOutputLanguage').value = qcNormalizeOutputLanguage(s.output_language);
                 }
-                if (s.qc_concurrency && document.getElementById('qcConcurrency')) {
+                if (s.qc_concurrency && !sessionStorage.getItem('ktale_qc_concurrency') && document.getElementById('qcConcurrency')) {
                     document.getElementById('qcConcurrency').value = String(qcNormalizeConcurrency(s.qc_concurrency));
                 }
-                if (s.qc_batch_size && document.getElementById('qcBatchSize')) {
+                if (s.qc_batch_size && !sessionStorage.getItem('ktale_qc_batch_size') && document.getElementById('qcBatchSize')) {
                     document.getElementById('qcBatchSize').value = String(qcNormalizeBatchSize(s.qc_batch_size));
                 }
             }

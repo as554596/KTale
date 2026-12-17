@@ -273,11 +273,11 @@
                     <div class="grid grid-2">
                         <div class="form-group">
                             <label class="form-label" for="extractMaxWorkers">並發數</label>
-                            <input type="number" class="form-input mono" id="extractMaxWorkers" value="5" min="1">
+                            <input type="number" class="form-input mono" id="extractMaxWorkers" value="5" min="1" max="900" onchange="onNumericSettingChange('extract_max_workers', this.value, 1, 900, true, 5)" oninput="onNumericSettingChange('extract_max_workers', this.value, 1, 900, false, 5)">
                         </div>
                         <div class="form-group">
                             <label class="form-label" for="extractBatchSize">批次大小（每批字數上限）</label>
-                            <input type="number" class="form-input mono" id="extractBatchSize" value="3000" min="500" step="500">
+                            <input type="number" class="form-input mono" id="extractBatchSize" value="3000" min="500" step="500" onchange="onNumericSettingChange('extract_batch_size', this.value, 500, 50000, true, 3000)" oninput="onNumericSettingChange('extract_batch_size', this.value, 500, 50000, false, 3000)">
                         </div>
                     </div>
 
@@ -386,11 +386,11 @@
                     <div class="grid grid-2">
                         <div class="form-group">
                             <label class="form-label" for="reviewMaxWorkers">並發數</label>
-                            <input type="number" class="form-input mono" id="reviewMaxWorkers" value="5" min="1">
+                            <input type="number" class="form-input mono" id="reviewMaxWorkers" value="5" min="1" max="900" onchange="onNumericSettingChange('review_max_workers', this.value, 1, 900, true, 5)" oninput="onNumericSettingChange('review_max_workers', this.value, 1, 900, false, 5)">
                         </div>
                         <div class="form-group">
                             <label class="form-label" for="reviewBatchSize">批次大小（每批詞條數）</label>
-                            <input type="number" class="form-input mono" id="reviewBatchSize" value="10" min="1">
+                            <input type="number" class="form-input mono" id="reviewBatchSize" value="10" min="1" max="200" onchange="onNumericSettingChange('review_batch_size', this.value, 1, 200, true, 10)" oninput="onNumericSettingChange('review_batch_size', this.value, 1, 200, false, 10)">
                         </div>
                     </div>
 
@@ -573,11 +573,11 @@
                     <div class="grid grid-2">
                         <div class="form-group">
                             <label class="form-label" for="maxWorkers">並發數</label>
-                            <input type="number" class="form-input mono" id="maxWorkers" value="10" min="1">
+                            <input type="number" class="form-input mono" id="maxWorkers" value="10" min="1" max="900" onchange="onNumericSettingChange('translate_max_workers', this.value, 1, 900, true, 10)" oninput="onNumericSettingChange('translate_max_workers', this.value, 1, 900, false, 10)">
                         </div>
                         <div class="form-group">
                             <label class="form-label" for="batchSize">批次大小</label>
-                            <input type="number" class="form-input mono" id="batchSize" value="15" min="1">
+                            <input type="number" class="form-input mono" id="batchSize" value="15" min="1" max="200" onchange="onNumericSettingChange('translate_batch_size', this.value, 1, 200, true, 15)" oninput="onNumericSettingChange('translate_batch_size', this.value, 1, 200, false, 15)">
                         </div>
                     </div>
                     <div style="font-size: 12px; color: var(--text-muted); margin-top: -4px; margin-bottom: 14px; line-height: 1.5;">
