@@ -1255,7 +1255,10 @@ function downloadSeriesZip(seriesId) {
         showToast('尚無已完成翻譯的卷可供下載');
         return;
     }
-    const cleanTitle = (entry.title || 'translated_volumes').replace(/[\\/:*?"<>|]+/g, '_');
+    const strippedTitle = (entry.title || '')
+        .replace(/\s*[\(（]\s*1\s*[～~\-]\s*\d+\s*卷\s*[\)）]$/, '')
+        .trim() || entry.title || 'translated_volumes';
+    const cleanTitle = strippedTitle.replace(/[\\/:*?"<>|]+/g, '_');
     _triggerAuthenticatedDownload('/api/download-batch-zip', `${cleanTitle}.zh.zip`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

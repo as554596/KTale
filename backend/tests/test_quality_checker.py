@@ -1379,6 +1379,15 @@ def test_download_batch_zip_packages_and_dedups_and_enforces_ownership(client, t
         assert "第三卷.zh.txt" in names
         assert zf.read("第三卷.zh.txt").decode("utf-8") == "第三卷正文。"
 
+    # Default archive_name uses clean book title -> <書名>.zh.zip
+    resp_default_name = client.post(
+        "/api/download-batch-zip",
+        headers={"Authorization": "Bearer token-qc-a"},
+        json={"task_ids": ["zip_v1", "zip_v2"]},
+    )
+    assert resp_default_name.status_code == 200
+    assert "NovelVol.zh.zip" in resp_default_name.headers.get("Content-Disposition", "")
+
     # Requesting another user's project (mixed or alone) must be rejected
     resp_mixed = client.post(
         "/api/download-batch-zip",

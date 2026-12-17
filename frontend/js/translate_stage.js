@@ -613,12 +613,22 @@ function downloadBatchZip() {
         showToast('目前沒有可打包下載的已完成譯本');
         return;
     }
-    _triggerAuthenticatedDownload('/api/download-batch-zip', 'translated_volumes.zh.zip', {
+    const rawSeries = (state.files && state.files[0] && state.files[0].seriesTitle) || '';
+    let bookTitle = rawSeries.replace(/\s*[\(（]\s*1\s*[～~\-]\s*\d+\s*卷\s*[\)）]$/, '').trim();
+    if (!bookTitle) {
+        const firstName = (state.completedBatchTasks[0] && state.completedBatchTasks[0].title)
+            || (state.files[0] && state.files[0].name)
+            || '';
+        let stem = String(firstName).split(/[\\/]/).pop().replace(/\.(epub|txt)$/i, '').replace(/^(?:\d{10,16}[_-]+)+/, '');
+        bookTitle = stem.replace(/[\s_.-]*(?:第?\s*\d+\s*[卷集冊話章]|vol(?:ume)?\.?\s*\d+|v\d+|\(\d+\)|\[\d+\])$/i, '').trim() || stem;
+    }
+    const archiveBase = (bookTitle || 'translated_volumes').replace(/[\\/:*?"<>|]+/g, '_');
+    _triggerAuthenticatedDownload('/api/download-batch-zip', `${archiveBase}.zh.zip`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ task_ids: ids, archive_name: 'translated_volumes' })
+        body: JSON.stringify({ task_ids: ids, archive_name: archiveBase })
     });
-    showToast(`正在打包並下載 ${ids.length} 卷譯本 ZIP...`);
+    showToast(`正在打包並下載 ${archiveBase}.zh.zip（共 ${ids.length} 卷）...`);
 }
 
 function goToQualityCheck() {

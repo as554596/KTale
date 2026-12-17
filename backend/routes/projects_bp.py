@@ -244,11 +244,11 @@ def download_batch_zip():
     if request.method == 'POST':
         data = request.get_json(silent=True) or {}
         raw_ids = data.get('task_ids') or []
-        archive_raw = data.get('archive_name') or 'translated_volumes'
+        archive_raw = data.get('archive_name') or ''
     else:
         raw_param = request.args.get('task_ids') or ''
         raw_ids = [s.strip() for s in raw_param.split(',') if s.strip()]
-        archive_raw = request.args.get('archive_name') or 'translated_volumes'
+        archive_raw = request.args.get('archive_name') or ''
 
     task_ids = []
     seen_ids = set()
@@ -263,6 +263,7 @@ def download_batch_zip():
 
     resolved_items = []
     used_arc_names = {}
+    resolved_series_title = ''
     for tid in task_ids:
         filepath, dl_name, err_resp = _locate_downloadable_result(tid, user_uid)
         if err_resp is not None:
@@ -270,6 +271,11 @@ def download_batch_zip():
             if code in (401, 403):
                 return resp_obj, code
             continue
+        if not resolved_series_title and user_uid:
+            proj = db.get_project(tid, user_uid=user_uid)
+            st = ((proj or {}).get('meta') or {}).get('series_title') or ''
+            if str(st).strip():
+                resolved_series_title = str(st).strip()
         arc_name = dl_name
         if arc_name in used_arc_names:
             used_arc_names[arc_name] += 1
@@ -307,11 +313,33 @@ def download_batch_zip():
             pass
         return response
 
-    clean_archive = re.sub(r'[\\/:*?"<>|]+', '_', str(archive_raw or '').strip()) or 'translated_volumes'
-    if clean_archive.lower().endswith('.zip'):
-        clean_archive = clean_archive[:-4]
-    if not clean_archive.lower().endswith('.zh'):
-        clean_archive = f"{clean_archive}.zh"
+    raw_arch = str(archive_raw or '').strip()
+    if not raw_arch or raw_arch == 'translated_volumes':
+        cand_title = resolved_series_title
+        if cand_title:
+            cand_title = re.sub(r'\s*[\(（]\s*1\s*[～~\-]\s*\d+\s*卷\s*[\)）]$', '', cand_title).strip() or cand_title
+        else:
+            first_arc = resolved_items[0][1]
+            stem = Path(first_arc).stem
+            if stem.lower().endswith('.zh'):
+                stem = stem[:-3]
+            stripped = re.sub(
+                r'[\s_.-]*(?:第?\s*\d+\s*[卷集冊話章]|vol(?:ume)?\.?\s*\d+|v\d+|\(\d+\)|\[\d+\])$',
+                '',
+                stem,
+                flags=re.IGNORECASE,
+            ).strip()
+            cand_title = stripped or stem
+        raw_arch = cand_title or 'translated_volumes'
+
+    clean_archive = re.sub(r'[\\/:*?"<>|]+', '_', raw_arch).strip() or 'translated_volumes'
+    while clean_archive.lower().endswith('.zip') or clean_archive.lower().endswith('.zh'):
+        if clean_archive.lower().endswith('.zip'):
+            clean_archive = clean_archive[:-4]
+        elif clean_archive.lower().endswith('.zh'):
+            clean_archive = clean_archive[:-3]
+    clean_archive = clean_archive.strip() or 'translated_volumes'
+    clean_archive = f"{clean_archive}.zh"
 
     return send_file(
         tmp_zip_path,

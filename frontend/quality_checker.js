@@ -1915,15 +1915,21 @@ async function downloadFile() {
         let response;
         let fallbackName;
         if (isMultiBookMode) {
+            const firstMeta = bookMetaByTaskId.get(taskIds[0]);
+            const rawTitle = (firstMeta && firstMeta.title) ? String(firstMeta.title).trim() : '';
+            const stripped = rawTitle
+                .replace(/[\s_.-]*(?:第?\s*\d+\s*[卷集冊話章]|vol(?:ume)?\.?\s*\d+|v\d+|\(\d+\)|\[\d+\])$/i, '')
+                .trim() || rawTitle;
+            const archiveBase = (stripped || 'translated_volumes').replace(/[\\/:*?"<>|]+/g, '_');
             response = await qcFetch(`${API_BASE}/download-batch-zip`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     task_ids: taskIds,
-                    archive_name: 'translated_volumes'
+                    archive_name: archiveBase
                 })
             });
-            fallbackName = 'translated_volumes.zh.zip';
+            fallbackName = `${archiveBase}.zh.zip`;
         } else {
             response = await qcFetch(`${API_BASE}/download-result/${encodeURIComponent(taskId)}`);
             fallbackName = reportFileType === 'epub' ? 'translated_novel.zh.epub' : 'translated_novel.zh.txt';
