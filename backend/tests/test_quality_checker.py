@@ -1614,3 +1614,50 @@ def test_batch_retry_multi_sentence_single_api_call_with_selective_fallback(clie
     assert body["succeeded_count"] == 5
     assert body["failed_count"] == 0
     assert api_call_counts["calls"] == 1  # All 5 sentences translated in 1 batched API call!
+
+    # Verify batch_retry injects only matching glossary terms (plus DB fallback & sibling_note)
+    db.save_glossary(
+        "uid-qc-a",
+        "qc_multi_batch",
+        [
+            {"src": "한국어", "dst": "韓語", "category": "專有名詞", "sibling_note": "語言名"},
+            {"src": "존재하지않는단어", "dst": "不存在的詞", "category": "其他"},
+        ],
+        replace=True,
+    )
+    captured_batch_prompts = []
+
+    class GlossaryCheckCompletions:
+        def create(self, **kwargs):
+            user_msg = kwargs["messages"][1]["content"]
+            captured_batch_prompts.append(user_msg)
+            lines = []
+            for line in user_msg.splitlines():
+                s = line.strip()
+                if s.startswith("{"):
+                    try:
+                        idx = json.loads(s)["index"]
+                        lines.append(json.dumps({"index": idx, "text": f"含術語韓語譯文 {idx}。"}, ensure_ascii=False))
+                    except Exception:
+                        pass
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="\n".join(lines)))],
+                usage=SimpleNamespace(total_tokens=20),
+            )
+
+    monkeypatch.setattr("openai.OpenAI", lambda **_kw: SimpleNamespace(base_url="https://api.deepseek.com", chat=SimpleNamespace(completions=GlossaryCheckCompletions())))
+    resp_gl = client.post(
+        "/api/batch-retry",
+        headers={"Authorization": "Bearer token-qc-a", "X-User-API-Key": "sk-test-qc"},
+        json={
+            "task_id": "qc_multi_batch_gl",
+            "report_task_id": "qc_multi_batch",
+            "persist": False,
+            "batch_size": 10,
+            "paragraphs": [{"index": 0, "original": "한국어 문장 0 입니다."}],
+            "glossary": [],
+        },
+    )
+    assert resp_gl.status_code == 200
+    assert "한국어 -> 韓語(語言名)" in captured_batch_prompts[-1]
+    assert "존재하지않는단어" not in captured_batch_prompts[-1]

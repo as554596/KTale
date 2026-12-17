@@ -570,6 +570,9 @@ def retry_paragraph():
     context = data.get('context', [])
     glossary = data.get('glossary', [])
     user_uid = g.current_user['uid'] if g.current_user else None
+    report_task_id = (data.get('report_task_id') or data.get('project_id') or '').strip() or None
+    if not glossary and user_uid and report_task_id and db.check_project_ownership(report_task_id, user_uid) == 'ok':
+        glossary = db.to_translator_glossary(db.get_glossary(user_uid, report_task_id))
     api_key, base_url, model = _resolve_llm_config(data, user_uid=user_uid, role='translate')
     custom_prompt = _resolve_quality_prompt(data, user_uid=user_uid)
     output_language = normalize_output_language(data.get('output_language') or data.get('target_lang') or 'zh-HK')
@@ -582,12 +585,19 @@ def retry_paragraph():
         from smart_translator import SmartTranslator
 
         client = _build_openai_client(api_key, base_url)
-        glossary_dict = {term['src']: term['dst'] for term in glossary if term.get('dst')}
+        glossary_dict = {term['src']: term['dst'] for term in glossary if term.get('src') and term.get('dst')}
+        glossary_notes = {
+            term['src']: (term.get('info') or term.get('category') or '')
+            for term in glossary
+            if term.get('src') and (term.get('info') or term.get('category'))
+        }
 
         translator = SmartTranslator(
             client=client,
             model=model,
             glossary_dict=glossary_dict,
+            glossary_notes=glossary_notes,
+            glossary_entries=glossary,
             chunk_size=1,
             context_lines=len(context),
             custom_prompt=custom_prompt,
@@ -759,13 +769,23 @@ def _execute_quality_batch_retry(
         checkpoint = (existing.get('checkpoint') or {}) if existing else {}
         checkpoint.setdefault('completed_paragraphs', {})
 
+        if not glossary and user_uid and report_task_id and db.check_project_ownership(report_task_id, user_uid) == 'ok':
+            glossary = db.to_translator_glossary(db.get_glossary(user_uid, report_task_id))
+
         client = _build_openai_client(api_key, base_url, max_concurrency=max(workers, 10))
-        glossary_dict = {term['src']: term['dst'] for term in glossary if term.get('dst')}
+        glossary_dict = {term['src']: term['dst'] for term in glossary if term.get('src') and term.get('dst')}
+        glossary_notes = {
+            term['src']: (term.get('info') or term.get('category') or '')
+            for term in glossary
+            if term.get('src') and (term.get('info') or term.get('category'))
+        }
 
         translator = SmartTranslator(
             client=client,
             model=model,
             glossary_dict=glossary_dict,
+            glossary_notes=glossary_notes,
+            glossary_entries=glossary,
             chunk_size=sub_batch_size,
             context_lines=0,
             custom_prompt=custom_prompt,
@@ -1047,6 +1067,8 @@ def batch_retry():
     batch_size = data.get('batch_size', 5)
     concurrency = data.get('concurrency') if data.get('concurrency') is not None else data.get('max_workers', 1)
     report_task_id = (data.get('report_task_id') or data.get('project_id') or '').strip() or None
+    if not glossary and user_uid and report_task_id and db.check_project_ownership(report_task_id, user_uid) == 'ok':
+        glossary = db.to_translator_glossary(db.get_glossary(user_uid, report_task_id))
     persist = bool(data.get('persist', False))
 
     if not api_key or not paragraphs:
