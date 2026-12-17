@@ -746,9 +746,9 @@ def _execute_quality_batch_retry(
 
         norm_lang = normalize_output_language(output_language)
         try:
-            sub_batch_size = max(1, min(int(batch_size or 5), 10))
+            sub_batch_size = max(1, min(int(batch_size or 10), 30))
         except (TypeError, ValueError):
-            sub_batch_size = 5
+            sub_batch_size = 10
         try:
             workers = max(1, int(concurrency or 1))
         except (TypeError, ValueError):
@@ -869,22 +869,41 @@ def _execute_quality_batch_retry(
                     break
                 idx = p_item['index']
                 cand = batch_map.get(idx) if len(sub) > 1 else None
+                pre_ev = None
+                if cand is not None and cand.get('confidence', 1.0) > 0.0 and str(cand.get('text') or '').strip():
+                    pre_ev = (
+                        cand
+                        if ('issue_types' in cand and 'issues' in cand)
+                        else evaluate_translation_quality(
+                            p_item['text'],
+                            cand['text'],
+                            glossary=glossary_dict,
+                            target_lang=norm_lang,
+                        )
+                    )
                 needs_isolated = (
                     cand is None
                     or cand.get('confidence', 1.0) == 0.0
                     or not str(cand.get('text') or '').strip()
+                    or (
+                        pre_ev is not None
+                        and any(t in ('untranslated', 'hangul_leak', 'empty', 'anomaly') for t in (pre_ev.get('issue_types') or []))
+                    )
                 )
                 err_msg = (cand.get('error') if isinstance(cand, dict) else '') or sub_err
                 if needs_isolated:
                     iso_item, iso_err = _translate_single_isolated(p_item)
                     if iso_item is not None:
                         cand = iso_item
+                        pre_ev = None
                         err_msg = ''
                     else:
                         err_msg = iso_err or err_msg or '重譯失敗'
 
                 if cand is not None and cand.get('confidence', 1.0) > 0.0 and str(cand.get('text') or '').strip():
-                    if 'issue_types' in cand and 'issues' in cand:
+                    if pre_ev is not None:
+                        ev = pre_ev
+                    elif 'issue_types' in cand and 'issues' in cand:
                         ev = cand
                     else:
                         ev = evaluate_translation_quality(

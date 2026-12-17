@@ -1523,3 +1523,81 @@ def test_group_ungroup_and_delete_series_projects(client, tmp_path):
     assert set(del_resp.get_json()["deleted_ids"]) == set(pids)
     for pid in pids:
         assert db.get_project(pid, "uid-qc-a") is None
+
+
+def test_batch_retry_multi_sentence_single_api_call_with_selective_fallback(client, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    db.upsert_user("uid-qc-a", "qca@example.com", "QC User A", "password")
+    src_txt = tmp_path / "batch10.txt"
+    out_txt = tmp_path / "batch10_translated.txt"
+    report_path = tmp_path / "batch10_translated_quality_report.json"
+
+    items = [
+        {"index": i, "original": f"한국어 문장 {i} 입니다.", "text": f"한국어 문장 {i} 입니다.", "confidence": 0.0, "issues": ["原文未翻譯"], "issue_types": ["untranslated"]}
+        for i in range(5)
+    ]
+    src_txt.write_text("\n\n".join(p["original"] for p in items), encoding="utf-8")
+    out_txt.write_text("\n\n".join(p["text"] for p in items), encoding="utf-8")
+    report_path.write_text(
+        json.dumps({"file_type": "txt", "total_items": 5, "all_paragraphs": items, "summary": {"total": 5, "problem_count": 5}}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    db.create_project(
+        project_id="qc_multi_batch",
+        user_uid="uid-qc-a",
+        filename="batch10.txt",
+        file_type="txt",
+        source_lang="ko",
+        target_lang="zh-HK",
+        status="completed",
+        meta={"file_path": str(src_txt), "result_file": str(out_txt)},
+    )
+
+    api_call_counts = {"calls": 0}
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            api_call_counts["calls"] += 1
+            user_msg = kwargs["messages"][1]["content"]
+            lines = []
+            for line in user_msg.splitlines():
+                s = line.strip()
+                if s.startswith("{"):
+                    try:
+                        obj = json.loads(s)
+                        idx = obj["index"]
+                        lines.append(json.dumps({"index": idx, "text": f"整批重譯第 {idx} 句成功。"}, ensure_ascii=False))
+                    except Exception:
+                        pass
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="\n".join(lines)))],
+                usage=SimpleNamespace(total_tokens=40),
+            )
+
+    class FakeQcClient:
+        def __init__(self, **_kwargs):
+            self.base_url = "https://api.deepseek.com"
+            self.chat = SimpleNamespace(completions=FakeCompletions())
+
+    monkeypatch.setattr("openai.OpenAI", FakeQcClient)
+
+    resp = client.post(
+        "/api/batch-retry",
+        headers={"Authorization": "Bearer token-qc-a", "X-User-API-Key": "sk-test-qc"},
+        json={
+            "task_id": "qc_multi_batch_run",
+            "report_task_id": "qc_multi_batch",
+            "persist": True,
+            "batch_size": 10,
+            "concurrency": 1,
+            "output_language": "zh-HK",
+            "paragraphs": [{"index": i, "original": f"한국어 문장 {i} 입니다."} for i in range(5)],
+            "glossary": [],
+        },
+    )
+    assert resp.status_code == 200, resp.get_json()
+    body = resp.get_json()
+    assert body["succeeded_count"] == 5
+    assert body["failed_count"] == 0
+    assert api_call_counts["calls"] == 1  # All 5 sentences translated in 1 batched API call!

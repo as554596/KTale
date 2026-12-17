@@ -37,15 +37,21 @@ let qcTranslatePromptSource = '系統內建「正文翻譯」範本';
 let qcActiveTask = { taskId: null, controller: null, total: 0 };
 const qcActiveBatchControllers = new Map();
 let qcStoppedTask = null;
-const QC_RETRY_SUB_BATCH_SIZE = 1;
-const QC_RETRY_PACING_MS = 250;
+const QC_DEFAULT_BATCH_SIZE = 10;
+const QC_RETRY_PACING_MS = 50;
 let qcBatchStopRequested = false;
 let qcConcurrencySaveTimer = null;
+let qcBatchSizeSaveTimer = null;
 const cardStatusMap = new Map();
 
 function qcNormalizeConcurrency(val) {
     const n = parseInt(val, 10);
     return Number.isFinite(n) && n >= 1 ? Math.min(n, 900) : 2;
+}
+
+function qcNormalizeBatchSize(val) {
+    const n = parseInt(val, 10);
+    return Number.isFinite(n) && n >= 1 ? Math.min(n, 30) : QC_DEFAULT_BATCH_SIZE;
 }
 
 function qcNormalizeOutputLanguage(lang) {
@@ -1504,14 +1510,24 @@ async function _runBatchRetryForIndices(uids, autoPersist = true) {
     const failedDetails = [];
     const completedParaUids = new Set();
     const concurrency = qcNormalizeConcurrency(document.getElementById('qcConcurrency')?.value);
+    const batchSize = qcNormalizeBatchSize(document.getElementById('qcBatchSize')?.value);
     const subBatches = [];
     let currentSub = [];
+    let currentChars = 0;
     for (const item of paragraphs) {
-        if (currentSub.length > 0 && (currentSub.length >= QC_RETRY_SUB_BATCH_SIZE || currentSub[0]._taskId !== item._taskId)) {
+        const itemChars = String(item.original || '').length;
+        if (
+            currentSub.length > 0 &&
+            (currentSub.length >= batchSize ||
+                currentSub[0]._taskId !== item._taskId ||
+                currentChars + itemChars > 2800)
+        ) {
             subBatches.push(currentSub);
             currentSub = [];
+            currentChars = 0;
         }
         currentSub.push(item);
+        currentChars += itemChars;
     }
     if (currentSub.length > 0) subBatches.push(currentSub);
 
@@ -1552,7 +1568,7 @@ async function _runBatchRetryForIndices(uids, autoPersist = true) {
                             task_id: `${subTaskId}_a${attempt}`,
                             report_task_id: subOwnerTaskId,
                             persist: Boolean(autoPersist && subOwnerTaskId),
-                            batch_size: QC_RETRY_SUB_BATCH_SIZE,
+                            batch_size: cleanSub.length,
                             concurrency: 1,
                             paragraphs: cleanSub,
                             glossary,
@@ -1605,7 +1621,7 @@ async function _runBatchRetryForIndices(uids, autoPersist = true) {
 
                 const rangeLabel = sub.length === 1
                     ? `#${sub[0].index + 1}`
-                    : `#${sub[0].index + 1}–#${sub[sub.length - 1].index + 1}`;
+                    : `#${sub[0].index + 1}–#${sub[sub.length - 1].index + 1}（${sub.length} 句）`;
                 sub.forEach(p => _setCardStatus(p._uid, '重譯中...', 'loading'));
                 _updateBatchProgressUI({
                     visible: true,
@@ -2149,6 +2165,41 @@ function qcOnConcurrencyChange(commit = false) {
     }, 350);
 }
 
+function qcOnBatchSizeChange(commit = false) {
+    const el = document.getElementById('qcBatchSize');
+    if (!el) return;
+    const parsed = parseInt(el.value, 10);
+    if (!Number.isFinite(parsed) || parsed < 1) {
+        if (commit) el.value = String(QC_DEFAULT_BATCH_SIZE);
+        return;
+    }
+    const clamped = Math.min(parsed, 30);
+    const normalized = String(clamped);
+    if (commit) el.value = normalized;
+    try {
+        sessionStorage.setItem('ktale_qc_batch_size', normalized);
+    } catch (e) {}
+    try {
+        const guestRaw = localStorage.getItem('ktale_guest_settings');
+        const g = guestRaw ? JSON.parse(guestRaw) : {};
+        g.qc_batch_size = clamped;
+        localStorage.setItem('ktale_guest_settings', JSON.stringify(g));
+    } catch (e) {}
+
+    if (qcBatchSizeSaveTimer) clearTimeout(qcBatchSizeSaveTimer);
+    qcBatchSizeSaveTimer = setTimeout(async () => {
+        try {
+            const token = window.ktaleFirebase ? await window.ktaleFirebase.getIdToken() : null;
+            if (!token) return;
+            await qcFetch(`${API_BASE}/settings`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ settings: { qc_batch_size: clamped } })
+            });
+        } catch (e) {}
+    }, 350);
+}
+
 function qcUpdateKeyNote() {
     const noteEl = document.getElementById('qcKeyNote');
     const keyInput = document.getElementById('qcApiKey');
@@ -2249,6 +2300,9 @@ async function initQcProviderSettings() {
             if (g.qc_concurrency && document.getElementById('qcConcurrency')) {
                 document.getElementById('qcConcurrency').value = String(qcNormalizeConcurrency(g.qc_concurrency));
             }
+            if (g.qc_batch_size && document.getElementById('qcBatchSize')) {
+                document.getElementById('qcBatchSize').value = String(qcNormalizeBatchSize(g.qc_batch_size));
+            }
         }
     } catch (e) {}
 
@@ -2256,6 +2310,10 @@ async function initQcProviderSettings() {
         const sessConc = sessionStorage.getItem('ktale_qc_concurrency');
         if (sessConc && document.getElementById('qcConcurrency')) {
             document.getElementById('qcConcurrency').value = String(qcNormalizeConcurrency(sessConc));
+        }
+        const sessBatch = sessionStorage.getItem('ktale_qc_batch_size');
+        if (sessBatch && document.getElementById('qcBatchSize')) {
+            document.getElementById('qcBatchSize').value = String(qcNormalizeBatchSize(sessBatch));
         }
     } catch (e) {}
 
@@ -2286,6 +2344,9 @@ async function initQcProviderSettings() {
                 }
                 if (s.qc_concurrency && document.getElementById('qcConcurrency')) {
                     document.getElementById('qcConcurrency').value = String(qcNormalizeConcurrency(s.qc_concurrency));
+                }
+                if (s.qc_batch_size && document.getElementById('qcBatchSize')) {
+                    document.getElementById('qcBatchSize').value = String(qcNormalizeBatchSize(s.qc_batch_size));
                 }
             }
             if (pResp.ok) {
