@@ -365,7 +365,7 @@ def _check_bucket_rate_limit(buckets, env_var: str, default_rpm: int):
 def rate_limit(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        limited = _check_bucket_rate_limit(_rate_limit_buckets, 'MAX_REQUESTS_PER_MINUTE', 120)
+        limited = _check_bucket_rate_limit(_rate_limit_buckets, 'MAX_REQUESTS_PER_MINUTE', 0)
         if limited is not None:
             return limited
         return fn(*args, **kwargs)
@@ -375,7 +375,7 @@ def rate_limit(fn):
 def batch_rate_limit(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        limited = _check_bucket_rate_limit(_batch_rate_limit_buckets, 'MAX_BATCH_REQUESTS_PER_MINUTE', 300)
+        limited = _check_bucket_rate_limit(_batch_rate_limit_buckets, 'MAX_BATCH_REQUESTS_PER_MINUTE', 0)
         if limited is not None:
             return limited
         return fn(*args, **kwargs)

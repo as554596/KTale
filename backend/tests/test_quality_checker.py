@@ -1302,6 +1302,19 @@ def test_batch_retry_noncontiguous_indices_local_jsonline_and_error_isolation(cl
     assert saved_by_idx[142]["text"] == "원문 142 문장입니다."
 
 
+def test_default_backend_rate_limit_is_unrestricted(monkeypatch):
+    import app_state
+    monkeypatch.delenv("MAX_REQUESTS_PER_MINUTE", raising=False)
+    monkeypatch.delenv("MAX_BATCH_REQUESTS_PER_MINUTE", raising=False)
+    with app_state._rate_limit_lock:
+        app_state._rate_limit_buckets.clear()
+        app_state._batch_rate_limit_buckets.clear()
+    with app_new.app.test_request_context("/api/batch-retry"):
+        for _ in range(200):
+            assert app_state._check_bucket_rate_limit(app_state._rate_limit_buckets, "MAX_REQUESTS_PER_MINUTE", 0) is None
+            assert app_state._check_bucket_rate_limit(app_state._batch_rate_limit_buckets, "MAX_BATCH_REQUESTS_PER_MINUTE", 0) is None
+
+
 def test_download_batch_zip_packages_and_dedups_and_enforces_ownership(client, tmp_path, monkeypatch):
     import io
     import zipfile
