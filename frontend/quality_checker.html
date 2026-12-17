@@ -214,6 +214,8 @@
                 <button class="filter-btn" data-filter="missed">僅看漏翻 (<span id="countMissed">0</span>)</button>
                 <button class="filter-btn" data-filter="anomaly">模型異常 (<span id="countAnomaly">0</span>)</button>
                 <button class="filter-btn" data-filter="glossary">術語不一致 (<span id="countGlossary">0</span>)</button>
+                <button class="filter-btn" data-filter="line_break">排版／格式 (<span id="countLineBreak">0</span>)</button>
+                <button class="filter-btn" data-filter="ai_suggestion">AI 建議 (<span id="countAiSuggestion">0</span>)</button>
                 <select class="qc-chapter-select" id="qcBookFilter" style="display: none;" onchange="onBookFilterChange(this.value)">
                     <option value="">全部卷</option>
                 </select>
@@ -231,6 +233,7 @@
                 <span id="selectedCount" style="font-size: 13px; color: var(--text-muted); font-family: var(--font-mono);"></span>
                 <button type="button" class="btn btn-primary" id="batchRetryMissedBtn" onclick="batchRetryMissed()">批次重譯漏翻段落</button>
                 <button class="btn btn-primary" id="batchRetryBtn" disabled>批量重譯選中段落</button>
+                <button type="button" class="btn btn-secondary" id="aiReviewBtn" onclick="startAiReview()">AI 複核建議</button>
                 <button type="button" class="btn btn-primary" id="resumeQcBtn" style="display: none;" onclick="qcResumeStoppedTask()">繼續檢查</button>
                 <button class="btn btn-stop" id="stopQcBtn" style="display: none;" onclick="qcStopActiveTask()" disabled>停止</button>
                 <button class="btn btn-secondary" id="saveAllBtn">保存全部修改</button>
@@ -257,6 +260,14 @@
         <div class="qc-undo-banner" id="qcUndoBanner" style="display: none;">
             <span id="qcUndoText">已忽略段落</span>
             <button type="button" class="btn btn-secondary" style="padding:5px 12px;font-size:12px;" onclick="undoLastDismiss()">復原</button>
+        </div>
+        <div class="qc-conflict-banner" id="qcGlossaryConflictBanner" style="display: none;"></div>
+        <div class="qc-ai-review-bar" id="qcAiReviewBar" style="display: none;">
+            <div class="qc-ai-review-summary" id="qcAiReviewSummary">AI 複核待確認：0 筆</div>
+            <div class="qc-ai-review-actions">
+                <button type="button" class="btn btn-primary" id="btnAcceptAllAi" onclick="acceptAllAiSuggestions()" style="padding:6px 14px;font-size:12px;">全部套用建議</button>
+                <button type="button" class="btn btn-stop" id="btnStopAiReview" onclick="stopAiReview()" style="display:none;padding:6px 14px;font-size:12px;">停止複核</button>
+            </div>
         </div>
 
         <div class="loading" id="loading">

@@ -24,9 +24,22 @@ _ANOMALY_RULES = [
     ("模型思考標籤外洩", re.compile(r"<\s*/?\s*(?:think|thinking|reasoning|thought)\b[^>]*>", re.I)),
     ("未閉合推理前綴", re.compile(r"^\s*(?:Thought|Reasoning|Thinking)\s*:", re.I)),
     ("模型拒絕或系統提示外洩", re.compile(r"\b(?:As an AI|I cannot translate|I'm sorry,\s*I can't)\b|抱歉[，,]?\s*我無法|作為一個\s*AI|以下是翻譯結果|翻譯如下[：:]", re.I)),
+    ("模型包裝前綴外洩", re.compile(r"^\s*(?:translation|translated text|target text|譯文|译文|翻譯結果|翻译结果|翻譯|翻译|目標文本|目标文本)\s*[:：]|^\s*(?:here is|here's)\b.{0,40}\btranslation\b|^\s*(?:以下是|下面是).{0,16}(?:譯文|译文|翻譯|翻译)|```", re.I | re.M)),
     ("API 錯誤訊息混入", re.compile(r"\b(?:Rate limit|429 Too Many Requests|502 Bad Gateway)\b|(?:^|\n)\s*Error:\s|Traceback \(most recent call last\)", re.I)),
     ("異常重複退化", re.compile(r"(\S{6,}?)\1{3,}|((?:(?!哈哈|呵呵|嘿嘿|哇哇|啊啊|哦哦|嗯嗯)\S){4,5}?)\2{4,}")),
 ]
+_CJK_IDEOGRAPH_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_PUNCTUATION_COUNT_RE = re.compile(r"[,.;:!?，。；：！？、「」『』《》〈〉…—–]")
+_SENTENCE_ENDER_RE = re.compile(r"[.!?。！？…]")
+_TRUNCATION_CLOSING_QUOTES = frozenset("”’』」〉》】）»›\"'")
+_ENGLISH_FUNCTION_WORDS = frozenset({
+    "a", "about", "after", "all", "am", "an", "and", "are", "as", "at", "be", "been",
+    "but", "by", "can", "could", "did", "do", "does", "for", "from", "had", "has",
+    "have", "he", "her", "hers", "him", "his", "i", "if", "in", "into", "is", "it",
+    "its", "me", "my", "not", "of", "on", "or", "our", "ours", "she", "should",
+    "that", "the", "their", "theirs", "them", "they", "this", "those", "to", "under",
+    "up", "us", "was", "we", "were", "with", "would", "you", "your", "yours",
+})
 _FOREIGN_SCRIPT_RE = re.compile(r"[\u0400-\u04ff\u0e00-\u0e7f\u0600-\u06ff]")
 _KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
 # Lookarounds on ASCII letters avoid failing at CJK-ASCII boundaries (since CJK chars match \w in Python 3)
@@ -57,6 +70,55 @@ def _extract_glossary_en_tokens(glossary) -> set:
         for tok in _ENGLISH_WORD_RE.findall(dst):
             tokens.add(tok.lower())
     return tokens
+
+
+def _strip_closing_quotes(text: str) -> str:
+    s = (text or "").rstrip()
+    while s and s[-1] in _TRUNCATION_CLOSING_QUOTES:
+        s = s[:-1].rstrip()
+    return s
+
+
+def _detect_truncation_reason(src: str, tgt: str) -> str:
+    src_s = _strip_closing_quotes(src.strip())
+    tgt_s = _strip_closing_quotes(tgt.strip())
+    if src_s and src_s[-1] in ".!?。！？…" and len(src_s) >= 12 and len(tgt_s) >= 6:
+        if tgt_s[-1] not in ".!?。！？…" and tgt_s[-1].isalnum() and not _SENTENCE_ENDER_RE.search(tgt_s):
+            return "譯文疑似在句中截斷（句尾未閉合）"
+    if len(src.strip()) >= 30:
+        src_enders = len(_SENTENCE_ENDER_RE.findall(src))
+        if src_enders >= 3:
+            tgt_enders = len(_SENTENCE_ENDER_RE.findall(tgt))
+            if tgt_enders < src_enders * 0.5:
+                return f"譯文疑似遺漏句尾（原文 {src_enders} 句、譯文僅 {tgt_enders} 句）"
+    return ""
+
+
+def _detect_english_function_leak(src: str, tgt: str, glossary=None) -> List[str]:
+    """Detect newly introduced English function words (bag-of-words diff against source)."""
+    from collections import Counter
+    src_clean = _URL_OR_TAG_RE.sub(" ", _PLACEHOLDER_RE.sub(" ", src or ""))
+    tgt_clean = _URL_OR_TAG_RE.sub(" ", _PLACEHOLDER_RE.sub(" ", tgt or ""))
+    tgt_words = _ENGLISH_WORD_RE.findall(tgt_clean)
+    if not tgt_words:
+        return []
+    src_counts = Counter(w.lower() for w in _ENGLISH_WORD_RE.findall(src_clean))
+    glossary_tokens = _extract_glossary_en_tokens(glossary)
+    introduced = []
+    for tok in tgt_words:
+        low = tok.lower()
+        if src_counts[low] > 0:
+            src_counts[low] -= 1
+            continue
+        if tok in _ALLOWED_EN_ACRONYMS or low in _ALLOWED_EN_UNITS or low in glossary_tokens:
+            continue
+        introduced.append(tok)
+    func_hits = [w for w in introduced if w.lower() in _ENGLISH_FUNCTION_WORDS]
+    if _CJK_IDEOGRAPH_RE.search(tgt_clean) and func_hits:
+        return list(dict.fromkeys(func_hits))
+    if len(introduced) >= 3 and len(func_hits) >= 2 and (len(func_hits) / len(introduced)) >= 0.40:
+        return list(dict.fromkeys(func_hits))
+    return []
 
 
 def detect_unexpected_english(src: str, tgt: str, glossary=None, source_lang: str = "ko", target_lang: str = "zh"):
@@ -193,7 +255,7 @@ def evaluate_translation_quality(
             _add("hangul_leak", f"韓文殘留（含未譯字元：{unique_chars}）")
             score = min(score - 30, 65)
 
-    # 3. Length-ratio check (KO/JA -> ZH; skip short lines < 20 chars)
+    # 3. Length-ratio, truncation, line-break drift, and punctuation checks
     if not is_empty and not is_untranslated and len_src >= 20 and src_lang in ("ko", "ja"):
         ratio = len_tgt / len_src
         if ratio < 0.32:
@@ -202,6 +264,21 @@ def evaluate_translation_quality(
         elif ratio > 1.65:
             _add("over_expanded", f"譯文異常膨脹（長度比 {ratio:.2f}）")
             score -= 25
+
+    if not is_empty and not is_untranslated:
+        trunc_reason = _detect_truncation_reason(src, tgt)
+        if trunc_reason and "truncated" not in issue_types:
+            _add("truncated", trunc_reason)
+            score -= 35
+        if tgt.strip().count("\n") > src.strip().count("\n"):
+            _add("line_break", "譯文新增原文沒有的換行（可能混入前後文）")
+            score -= 20
+        src_punct = len(_PUNCTUATION_COUNT_RE.findall(src))
+        tgt_punct = len(_PUNCTUATION_COUNT_RE.findall(tgt))
+        punct_limit = max(12, round(src_punct * 0.75))
+        if src_punct >= 2 and abs(tgt_punct - src_punct) > punct_limit:
+            _add("punctuation", f"標點差異過大（原文 {src_punct}、譯文 {tgt_punct}）")
+            score -= 15
 
     # 4. Model output anomalies (present in target, absent from source)
     anomaly_reasons = []
@@ -217,6 +294,15 @@ def evaluate_translation_quality(
     )
     if unexpected_en:
         anomaly_reasons.append(f"未預期英文外洩：{', '.join(unexpected_en[:4])}")
+    elif target_is_zh and src_lang != "en" and not is_empty and not is_untranslated:
+        func_leak = _detect_english_function_leak(src, tgt, glossary=glossary)
+        if func_leak:
+            anomaly_reasons.append(f"未預期英文功能詞外洩：{', '.join(func_leak[:4])}")
+    if target_is_zh and not is_empty and not is_untranslated and len_tgt >= 20:
+        latin_chars = len(re.findall(r"[A-Za-z]", clean_tgt))
+        cjk_chars = len(_CJK_IDEOGRAPH_RE.findall(clean_tgt))
+        if (latin_chars / max(len_tgt, 1)) >= 0.40 and (cjk_chars / max(len_tgt, 1)) < 0.10:
+            anomaly_reasons.append("目標語言文字過少（疑似整句為外語）")
     if anomaly_reasons:
         _add("anomaly", f"模型異常（{'、'.join(anomaly_reasons)}）")
         score = min(score - 40, 40)

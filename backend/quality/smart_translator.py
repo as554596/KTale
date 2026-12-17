@@ -930,6 +930,23 @@ class SmartTranslator:
                 "⚠️ QUALITY RETRY: Previous translation had quality issues. "
                 "Please ensure complete and accurate translation.\n"
             )
+        elif retry_hint == "INLINE_BOUNDARY":
+            prompt_parts.append(
+                "⚠️ INLINE-FORMAT RETRY: Previous output broke inline formatting or newline boundaries. "
+                "Keep exact [[T...]] / {{...}} placeholders and the exact same newline (\\n) boundaries as the source.\n"
+            )
+
+        has_inline_markers = any(
+            int(p.get("inline_slot_count", 0) or 0) > 1
+            or "[[" in str(p.get("text") or "")
+            or "{{" in str(p.get("text") or "")
+            for p in chunk
+        )
+        inline_rule = (
+            "Inline formatting boundaries: preserve all [[T...]]/{{...}} tokens and keep exact newline (\\n) count matching source.\n"
+            if has_inline_markers
+            else ""
+        )
 
         # 5. Translation task (non-negotiable protocol layer: 1-to-1 paragraph count, [i] markers, JSONLINE)
         indexed_lines = "\n".join([
@@ -944,6 +961,7 @@ class SmartTranslator:
         prompt_parts.append(
             f"[Translate to Chinese — Mandatory Output Protocol]\n"
             f"Do NOT merge, split, omit, or reorder paragraphs. Preserve exact 1-to-1 paragraph count and [index] alignment.\n"
+            f"{inline_rule}"
             f"Indexed paragraphs (0..{max(0, len(chunk) - 1)}):\n{indexed_lines}\n\n"
             f"Output: JSONLINE format\n"
             f"{jsonline_input}\n"
@@ -1052,10 +1070,12 @@ class SmartTranslator:
         """Check translation quality using 6-layer rules and return indices needing retry."""
         issues = []
         original_map = {p["index"]: p["text"] for p in original_chunk}
+        original_obj_map = {p["index"]: p for p in original_chunk}
 
         for trans in translated_chunk:
             index = trans["index"]
             src = original_map.get(index, "")
+            src_obj = original_obj_map.get(index, {})
             dst = trans["text"]
 
             if "批次對齊失敗" in " ".join(trans.get("issues") or []):
@@ -1070,6 +1090,19 @@ class SmartTranslator:
                 source_lang=self.source_lang,
                 target_lang=self.target_lang,
             )
+            inline_slot_count = int(src_obj.get("inline_slot_count", 0) or 0)
+            if (
+                inline_slot_count > 1
+                and dst != src
+                and dst.count("\n") + 1 != inline_slot_count
+            ):
+                if "inline_boundary" not in result["issue_types"]:
+                    result["issue_types"].append("inline_boundary")
+                result["issues"].append(
+                    f"行內格式邊界不符（預期 {inline_slot_count} 段，實際 {dst.count(chr(10)) + 1} 段）"
+                )
+                result["confidence"] = min(float(result["confidence"]), 0.55)
+
             trans["confidence"] = result["confidence"]
             trans["issue_types"] = result["issue_types"]
             trans["issues"] = result["issues"]
@@ -1102,25 +1135,59 @@ class SmartTranslator:
         # Build the sub-chunk of failed items
         failed_items = [p for p in original_chunk if p["index"] in failed_indices]
 
-        # Retranslate in small batches (5 per batch)
-        micro_batch_size = 5
-        for i in range(0, len(failed_items), micro_batch_size):
+        # Retranslate only failed items in size-bounded micro-batches (<= 5 items and <= 3000 chars)
+        micro_batches: List[List[Dict]] = []
+        cur_batch: List[Dict] = []
+        cur_chars = 0
+        for item in failed_items:
+            item_len = len(str(item.get("text") or ""))
+            if cur_batch and (len(cur_batch) >= 5 or cur_chars + item_len > 3000):
+                micro_batches.append(cur_batch)
+                cur_batch = []
+                cur_chars = 0
+            cur_batch.append(item)
+            cur_chars += item_len
+        if cur_batch:
+            micro_batches.append(cur_batch)
+
+        for micro_batch in micro_batches:
             if should_stop and should_stop():
                 self.stopped = True
                 break
-            micro_batch = failed_items[i:i + micro_batch_size]
 
-            # Retranslate
-            retried = self._translate_chunk(micro_batch, context,
-                                           retry_hint="LOW_CONFIDENCE",
-                                           should_stop=should_stop)
+            has_boundary_issue = any(
+                int(it.get("inline_slot_count", 0) or 0) > 1
+                or any(
+                    t.get("index") == it["index"]
+                    and "inline_boundary" in (t.get("issue_types") or [])
+                    for t in translated_chunk
+                )
+                for it in micro_batch
+            )
+            retried = self._translate_chunk(
+                micro_batch,
+                context,
+                retry_hint="INLINE_BOUNDARY" if has_boundary_issue else "LOW_CONFIDENCE",
+                should_stop=should_stop,
+            )
 
-            # Replace the original results
+            # Replace only when retry is valid and does not regress an existing usable candidate
             for retry_item in retried:
+                retry_failed = "批次對齊失敗" in " ".join(retry_item.get("issues") or [])
+                retry_text = str(retry_item.get("text") or "").strip()
                 for j, trans in enumerate(translated_chunk):
-                    if trans["index"] == retry_item["index"]:
-                        translated_chunk[j] = retry_item
+                    if trans["index"] != retry_item["index"]:
+                        continue
+                    old_failed = "批次對齊失敗" in " ".join(trans.get("issues") or [])
+                    old_text = str(trans.get("text") or "").strip()
+                    old_conf = float(trans.get("confidence", 0.0) or 0.0)
+                    new_conf = float(retry_item.get("confidence", 0.0) or 0.0)
+                    if (retry_failed or not retry_text) and old_text and not old_failed:
                         break
+                    if not old_failed and old_text and old_conf > new_conf and new_conf == 0.0:
+                        break
+                    translated_chunk[j] = retry_item
+                    break
 
         return translated_chunk
 

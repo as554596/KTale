@@ -136,6 +136,7 @@ def _format_quality_report_response(report: dict):
             'summary': summary,
             'low_quality_paragraphs': problem_items,
             'all_paragraphs': problem_items,
+            'ai_suggestions': report.get('ai_suggestions', {}),
             'total_items': total_items,
             'has_all_items': False,
         }
@@ -169,6 +170,7 @@ def _format_quality_report_response(report: dict):
         'chapters': chapters,
         'summary': summary,
         'all_paragraphs': page_items,
+        'ai_suggestions': report.get('ai_suggestions', {}),
         'offset': offset,
         'limit': limit,
         'total_items': total_items,
@@ -638,10 +640,24 @@ def retry_paragraph():
                 'issue_types': translated_item['issue_types'],
                 'issues': translated_item['issues'],
             })
-        return jsonify({'status': 'error', 'error': err_msg or '翻譯失敗'}), 500
+        from quality.quality_checker import classify_failure_type
+        f_type, f_label = classify_failure_type('', err_msg or '翻譯失敗')
+        return jsonify({
+            'status': 'error',
+            'error': err_msg or '翻譯失敗',
+            'failure_type': f_type,
+            'failure_label': f_label,
+        }), 500
 
     except Exception as e:
-        return jsonify({'status': 'error', 'error': str(e)}), 500
+        from quality.quality_checker import classify_failure_type
+        f_type, f_label = classify_failure_type('', str(e))
+        return jsonify({
+            'status': 'error',
+            'error': str(e),
+            'failure_type': f_type,
+            'failure_label': f_label,
+        }), 500
 
 
 _REPORT_PERSIST_LOCKS_GUARD = threading.Lock()
@@ -963,16 +979,20 @@ def _execute_quality_batch_retry(
                         completed_map[idx] = entry
                     local_updates.append({'index': idx, 'text': cand['text']})
                 else:
+                    from quality.quality_checker import classify_failure_type
                     fail_reason = err_msg or '重譯失敗'
+                    f_type, f_label = classify_failure_type('', fail_reason)
                     fail_entry = {
                         'index': idx,
                         'text': p_item['text'],
                         'original': p_item['text'],
                         'ok': False,
                         'error': fail_reason,
+                        'failure_type': f_type,
+                        'failure_label': f_label,
                         'confidence': 0.0,
                         'issue_types': ['untranslated'],
-                        'issues': [f'重譯失敗：{fail_reason}'],
+                        'issues': [f'重譯失敗（{f_label}）：{fail_reason}'],
                     }
                     with state_lock:
                         failed_indices.append(idx)
@@ -1123,3 +1143,201 @@ def update_translation():
         return jsonify({'status': 'success', 'message': '更新成功'})
     except Exception as e:
         return jsonify({'status': 'error', 'error': str(e)}), 500
+
+
+@quality_bp.route('/api/quality-report/<task_id>/ai-review', methods=['POST'])
+@batch_rate_limit
+def ai_review_quality_report(task_id):
+    """Run Transoria-style post-translation AI review on selected/problem paragraphs without auto-overwriting."""
+    from quality.quality_checker import ReviewItem, classify_failure_type, run_ai_review_batch
+
+    data = request.get_json(silent=True) or {}
+    user_uid = g.current_user['uid'] if g.current_user else None
+
+    ctx, err = _authorize_and_locate_report(task_id, user_uid=user_uid, flask_response=True)
+    if err is not None:
+        return err
+
+    report_path = ctx['report_path']
+    if not report_path or not os.path.exists(report_path):
+        return jsonify({'status': 'error', 'error': '尚未生成質量報告'}), 404
+
+    api_key, base_url, model = _resolve_llm_config(data, user_uid=user_uid, role='translate')
+    if not api_key:
+        msg = 'API key required in guest mode' if not user_uid else '缺少必要參數或 API Key'
+        return jsonify({'status': 'error', 'error': msg}), 400
+
+    output_language = normalize_output_language(data.get('output_language') or data.get('target_lang') or 'zh-HK')
+    custom_brief = str(data.get('custom_prompt') or '').strip()
+
+    glossary = data.get('glossary')
+    if glossary is None and user_uid and db.check_project_ownership(task_id, user_uid) == 'ok':
+        glossary = db.to_translator_glossary(db.get_glossary(user_uid, task_id))
+    glossary = list(glossary or [])
+
+    with _get_report_persist_lock(task_id):
+        with open(report_path, 'r', encoding='utf-8') as f:
+            report = json.load(f)
+        all_items = list(report.get('all_paragraphs') or report.get('items') or [])
+        by_idx = {p.get('index'): p for p in all_items if p.get('index') is not None}
+
+    raw_indices = data.get('indices')
+    overrides = data.get('overrides') or {}
+    if isinstance(raw_indices, list) and raw_indices:
+        target_indices = []
+        seen = set()
+        for raw_i in raw_indices:
+            try:
+                idx = int(raw_i)
+            except (TypeError, ValueError):
+                continue
+            if idx in by_idx and idx not in seen:
+                seen.add(idx)
+                target_indices.append(idx)
+    else:
+        target_indices = [
+            p['index'] for p in all_items
+            if p.get('index') is not None and not p.get('dismissed') and (p.get('issues') or float(p.get('confidence', 1.0)) < 0.8)
+        ][:20]
+
+    if not target_indices:
+        return jsonify({'status': 'success', 'suggestions': [], 'rejected': [], 'reviewed_count': 0, 'usage': {'total_tokens': 0}})
+
+    review_items = []
+    ctx_indices = set()
+    pos_by_idx = {p.get('index'): pos for pos, p in enumerate(all_items) if p.get('index') is not None}
+    for idx in target_indices:
+        p = by_idx[idx]
+        src = str(p.get('original') or p.get('source_text') or '')
+        dst = str(overrides.get(str(idx)) if str(idx) in overrides else (p.get('translated_text') or p.get('text') or ''))
+        if not dst.strip():
+            continue
+        review_items.append(ReviewItem(segment_id=str(idx), src=src, dst=dst))
+        pos = pos_by_idx.get(idx)
+        if pos is not None:
+            for n_pos in range(max(0, pos - 2), min(len(all_items), pos + 3)):
+                n_idx = all_items[n_pos].get('index')
+                if n_idx is not None and n_idx not in target_indices:
+                    ctx_indices.add(n_idx)
+
+    context_items = []
+    for n_idx in sorted(ctx_indices):
+        np = by_idx.get(n_idx)
+        if np:
+            context_items.append(ReviewItem(
+                segment_id=str(n_idx),
+                src=str(np.get('original') or np.get('source_text') or ''),
+                dst=str(np.get('translated_text') or np.get('text') or ''),
+            ))
+
+    if not review_items:
+        return jsonify({'status': 'success', 'suggestions': [], 'rejected': [], 'reviewed_count': 0, 'usage': {'total_tokens': 0}})
+
+    source_lang = (ctx.get('project') or {}).get('source_lang', 'ko')
+    try:
+        client = _build_openai_client(api_key, base_url, max_concurrency=1)
+        outcome = run_ai_review_batch(
+            client=client,
+            model=model,
+            items=review_items,
+            context_items=context_items,
+            glossary=glossary,
+            source_lang=source_lang,
+            target_lang=output_language,
+            custom_brief=custom_brief,
+        )
+    except Exception as exc:
+        f_type, f_label = classify_failure_type('', str(exc))
+        return jsonify({
+            'status': 'error',
+            'error': str(exc),
+            'failure_type': f_type,
+            'failure_label': f_label,
+        }), 500
+
+    with _get_report_persist_lock(task_id):
+        with open(report_path, 'r', encoding='utf-8') as f:
+            report = json.load(f)
+        ai_map = dict(report.get('ai_suggestions') or {})
+        for s in outcome['suggestions']:
+            s['index'] = int(s['segment_id'])
+            ai_map[str(s['segment_id'])] = s
+        report['ai_suggestions'] = ai_map
+        _atomic_write_json(report_path, report)
+
+    return jsonify({
+        'status': 'success',
+        'suggestions': outcome['suggestions'],
+        'rejected': outcome['rejected'],
+        'reviewed_count': len(review_items),
+        'usage': outcome['usage'],
+    })
+
+
+@quality_bp.route('/api/quality-report/<task_id>/ai-review/apply', methods=['POST'])
+def apply_ai_review_suggestions(task_id):
+    """Accept or dismiss gated AI review suggestions cleanly without corrupting other items."""
+    data = request.get_json(silent=True) or {}
+    action = str(data.get('action') or 'accept').strip().lower()
+    if action not in ('accept', 'dismiss'):
+        return jsonify({'status': 'error', 'error': '不支援的操作類型'}), 400
+
+    raw_indices = data.get('indices') or []
+    indices = []
+    for raw_i in raw_indices:
+        try:
+            indices.append(int(raw_i))
+        except (TypeError, ValueError):
+            continue
+    if not indices:
+        return jsonify({'status': 'error', 'error': '缺少目標段落索引'}), 400
+
+    user_uid = g.current_user['uid'] if g.current_user else None
+    ctx, err = _authorize_and_locate_report(task_id, user_uid=user_uid, flask_response=True)
+    if err is not None:
+        return err
+
+    report_path = ctx['report_path']
+    if not report_path or not os.path.exists(report_path):
+        return jsonify({'status': 'error', 'error': '尚未生成質量報告'}), 404
+
+    edits = []
+    applied_items = []
+    with _get_report_persist_lock(task_id):
+        with open(report_path, 'r', encoding='utf-8') as f:
+            report = json.load(f)
+        ai_map = dict(report.get('ai_suggestions') or {})
+        for idx in indices:
+            key = str(idx)
+            sugg = ai_map.get(key)
+            if not sugg:
+                continue
+            if action == 'dismiss':
+                sugg['status'] = 'dismissed'
+                ai_map[key] = sugg
+            elif action == 'accept':
+                new_text = str(sugg.get('suggested_dst') or '')
+                if new_text:
+                    edits.append({'index': idx, 'text': new_text})
+                    sugg['status'] = 'accepted'
+                    ai_map[key] = sugg
+        report['ai_suggestions'] = ai_map
+        _atomic_write_json(report_path, report)
+
+    if action == 'accept' and edits:
+        _, err_resp = _persist_quality_edits(task_id, edits, user_uid=user_uid, flask_response=True)
+        if err_resp is not None:
+            return err_resp
+        with open(report_path, 'r', encoding='utf-8') as f:
+            updated_report = json.load(f)
+        by_idx = {p.get('index'): p for p in (updated_report.get('all_paragraphs') or []) if p.get('index') is not None}
+        for ed in edits:
+            if ed['index'] in by_idx:
+                applied_items.append(by_idx[ed['index']])
+
+    return jsonify({
+        'status': 'success',
+        'action': action,
+        'applied_count': len(edits) if action == 'accept' else len(indices),
+        'updated_paragraphs': applied_items,
+    })

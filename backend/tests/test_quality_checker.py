@@ -1755,3 +1755,183 @@ def test_unexpected_english_leak_detection_and_v4_backfill(client, tmp_path):
     persisted = json.loads(report_path.read_text(encoding="utf-8"))
     assert persisted["english_leak_checked"] is True
     assert persisted["summary"]["problem_count"] == 1
+
+
+def test_transoria_model_anomalies_truncation_and_line_drift():
+    from quality.epub_quality_report import evaluate_translation_quality
+
+    # 1. Model anomaly samples (from model_anomalies.json)
+    eng_leak = evaluate_translation_quality(
+        "그는 방에 들어오더니 그녀에게 괜찮다고 말했다.",
+        "He walked into the room and she said that it was fine.",
+        source_lang="ko",
+        target_lang="zh",
+    )
+    assert "anomaly" in eng_leak["issue_types"]
+    assert eng_leak["confidence"] <= 0.4
+
+    wrapper = evaluate_translation_quality(
+        "그는 고개를 끄덕였다.",
+        "譯文：他點了點頭。",
+        source_lang="ko",
+        target_lang="zh",
+    )
+    assert "anomaly" in wrapper["issue_types"]
+
+    echo = evaluate_translation_quality(
+        "This should not come back unchanged.",
+        "This should not come back unchanged.",
+        source_lang="en",
+        target_lang="ko",
+    )
+    assert "untranslated" in echo["issue_types"]
+
+    clean = evaluate_translation_quality(
+        "그는 방에 들어왔다.",
+        "他走進了房間。",
+        source_lang="ko",
+        target_lang="zh",
+    )
+    assert clean["issue_types"] == []
+    assert clean["confidence"] >= 0.9
+
+    # 2. Word-level truncation + line-break drift
+    trunc = evaluate_translation_quality(
+        "그녀는 문을 천천히 열고 안으로 들어갔다.",
+        "她慢慢打開門走進裡面然後",
+        source_lang="ko",
+        target_lang="zh",
+    )
+    assert "truncated" in trunc["issue_types"]
+
+    drift = evaluate_translation_quality(
+        "그녀가 조용히 웃었다.",
+        "她安靜地\n笑了。",
+        source_lang="ko",
+        target_lang="zh",
+    )
+    assert "line_break" in drift["issue_types"]
+
+
+def test_ai_review_gating_malformed_lines_and_api_apply(client, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from quality.quality_checker import (
+        ReviewItem,
+        classify_failure_type,
+        gate_proposal,
+        parse_review_reply,
+    )
+
+    # 1. Reply parsing recovers valid JSONL even alongside malformed lines, and rejects ambiguous fragments
+    raw = (
+        '{"id": "1", "old": "我的手腕", "new": "自己的手腕", "issue": "pronoun", "reason": "敘事為第三人稱"}\n'
+        'not json line at all\n'
+        '{"id": "2", "old": "他", "new": "她", "issue": "gender", "reason": "ambiguous"}\n'
+    )
+    props = {p.segment_id: p for p in parse_review_reply(raw, items_by_id={"1": "切薩雷低頭看著我的手腕。", "2": "他看著他。"})}
+    assert props["1"].dst == "切薩雷低頭看著自己的手腕。"
+    assert props["1"].unplaced == ""
+    assert props["2"].unplaced == "他"
+
+    # 2. Safety gate blocks source residue, glossary drop, duplicate translation, and unsupported numbers
+    item1 = ReviewItem("1", "체사레는 제 손목을 내려다보았다.", "切薩雷低頭看著我的手腕。")
+    assert gate_proposal(props["1"], item1)["accepted"] is True
+
+    item2 = ReviewItem("2", "그녀가 웃었다.", "他看著他。")
+    rej_ambig = gate_proposal(props["2"], item2)
+    assert rej_ambig["accepted"] is False and rej_ambig["failed"] == ["fragment_not_found"]
+
+    bad_residue = parse_review_reply('{"id": "1", "dst": "체사레 看著自己的手腕。"}', items_by_id={"1": "切薩雷低頭看著我的手腕。"})[0]
+    assert gate_proposal(bad_residue, item1)["accepted"] is False
+
+    bad_gl = parse_review_reply('{"id": "1", "dst": "齊薩雷低頭看著自己的手腕。"}', items_by_id={"1": "切薩雷低頭看著我的手腕。"})[0]
+    gl_rej = gate_proposal(bad_gl, item1, glossary=[{"src": "체사레", "dst": "切薩雷"}])
+    assert gl_rej["accepted"] is False and gl_rej["failed"] == ["glossary_dropped"]
+
+    bad_num = parse_review_reply('{"id": "3", "dst": "來了30個人。"}', items_by_id={"3": "來了三個人。"})[0]
+    num_rej = gate_proposal(bad_num, ReviewItem("3", "세 명이 왔다.", "來了三個人。"))
+    assert num_rej["accepted"] is False and "number_unsupported" in num_rej["failed"]
+
+    # 3. Failure classification taxonomy matches Transoria rules
+    assert classify_failure_type("", "Error code: 429 Too Many Requests")[0] == "rateLimit"
+    assert classify_failure_type("", "Request timed out after 30s")[0] == "timeout"
+    assert classify_failure_type("", "finish_reason='length'")[0] == "outputLimit"
+
+    # 4. API /ai-review & /ai-review/apply preserve original until user accepts
+    db.upsert_user("uid-qc-a", "qca@example.com", "QC User A", "password")
+    txt_src = tmp_path / "ai_rev.txt"
+    txt_out = tmp_path / "ai_rev_translated.txt"
+    txt_src.write_text("체사레는 소매를 걷었다.\n체사레는 제 손목을 내려다보았다.", encoding="utf-8")
+    txt_out.write_text("切薩雷卷起了袖子。\n切薩雷低頭看著我的手腕。", encoding="utf-8")
+    report_path = tmp_path / "ai_rev_translated_quality_report.json"
+    items = [
+        {"index": 0, "original": "체사레는 소매를 걷었다.", "source_text": "체사레는 소매를 걷었다.", "text": "切薩雷卷起了袖子。", "translated_text": "切薩雷卷起了袖子。", "confidence": 1.0, "issue_types": [], "issues": []},
+        {"index": 1, "original": "체사레는 제 손목을 내려다보았다.", "source_text": "체사레는 제 손목을 내려다보았다.", "text": "切薩雷低頭看著我的手腕。", "translated_text": "切薩雷低頭看著我的手腕。", "confidence": 0.75, "issue_types": ["other"], "issues": ["代詞疑似誤用"]},
+    ]
+    report_path.write_text(json.dumps({"report_version": 4, "english_leak_checked": True, "file_type": "txt", "all_paragraphs": items}, ensure_ascii=False), encoding="utf-8")
+    db.create_project(
+        project_id="qc_ai_rev",
+        user_uid="uid-qc-a",
+        filename="ai_rev.txt",
+        file_type="txt",
+        source_lang="ko",
+        target_lang="zh-TW",
+        status="completed",
+        meta={"file_path": str(txt_src), "result_file": str(txt_out)},
+    )
+
+    call_count = {"n": 0}
+
+    class ReviewCompletions:
+        def create(self, **kwargs):
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                raise RuntimeError("429 rate limit")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"id": "1", "old": "我的手腕", "new": "自己的手腕", "issue": "pronoun", "reason": "第三人稱敘事"}'))],
+                usage=SimpleNamespace(total_tokens=55),
+            )
+
+    monkeypatch.setattr("openai.OpenAI", lambda **_kw: SimpleNamespace(base_url="https://api.deepseek.com", chat=SimpleNamespace(completions=ReviewCompletions())))
+    monkeypatch.setattr("time.sleep", lambda *_a: None)
+
+    rev_resp = client.post(
+        "/api/quality-report/qc_ai_rev/ai-review",
+        headers={"Authorization": "Bearer token-qc-a", "X-User-API-Key": "sk-test-qc"},
+        json={"indices": [1]},
+    )
+    assert rev_resp.status_code == 200
+    rev_body = rev_resp.get_json()
+    assert call_count["n"] == 2  # recovered on 429 retry
+    assert len(rev_body["suggestions"]) == 1
+    assert rev_body["suggestions"][0]["suggested_dst"] == "切薩雷低頭看著自己的手腕。"
+    # Original output file must NOT be mutated before explicit apply!
+    assert "我的手腕" in txt_out.read_text(encoding="utf-8")
+
+    apply_resp = client.post(
+        "/api/quality-report/qc_ai_rev/ai-review/apply",
+        headers={"Authorization": "Bearer token-qc-a"},
+        json={"action": "accept", "indices": [1]},
+    )
+    assert apply_resp.status_code == 200
+    assert apply_resp.get_json()["applied_count"] == 1
+    assert "自己的手腕" in txt_out.read_text(encoding="utf-8")
+
+
+def test_smart_translator_inline_boundary_and_recovery_guard():
+    from types import SimpleNamespace
+    from quality.smart_translator import SmartTranslator
+
+    translator = SmartTranslator(client=SimpleNamespace(), model="fake", glossary_dict={})
+    chunk = [{"index": 0, "text": "First\nemphasis\nending.", "inline_slot_count": 3}]
+    translated = [{"index": 0, "text": "前面強調詞結尾。", "issues": [], "issue_types": [], "confidence": 1.0}]
+    failed = translator._check_quality(chunk, translated)
+    assert failed == [0]
+    assert "inline_boundary" in translated[0]["issue_types"]
+    assert translated[0]["confidence"] <= 0.55
+
+    # Recovery must not overwrite an existing usable candidate when retry fails alignment
+    translator._translate_chunk = lambda *_a, **_kw: [{"index": 0, "text": "", "issues": ["批次對齊失敗"], "confidence": 0.0}]
+    kept = translator._retry_failed_items(chunk, translated, [0], [])
+    assert kept[0]["text"] == "前面強調詞結尾。"
+

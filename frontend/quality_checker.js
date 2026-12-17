@@ -43,6 +43,105 @@ let qcBatchStopRequested = false;
 let qcConcurrencySaveTimer = null;
 let qcBatchSizeSaveTimer = null;
 const cardStatusMap = new Map();
+const aiSuggestionsMap = new Map();
+let aiReviewRunning = false;
+let aiReviewStopRequested = false;
+
+const _QC_FAILURE_LABELS = {
+    thinkingRequired: '模型需開啟推理模式',
+    thinkingIgnored: '未遵守關閉推理設定',
+    outputLimit: '超出輸出長度上限 (max_tokens)',
+    contentFilter: '觸發內容審查攔截',
+    rateLimit: '觸發速率限制 (429)',
+    timeout: '請求逾時',
+    connection: '連線或伺服器異常',
+    lineCount: '換行行數不符',
+    format: 'JSON 格式解析失敗',
+    languageMismatch: '目標語言不符',
+    emptyInput: '空白或無有效譯文',
+    unknown: '未知錯誤',
+};
+
+function _qcClassifyFailure(rawErr, explicitType = '') {
+    if (explicitType && _QC_FAILURE_LABELS[explicitType]) {
+        return { type: explicitType, label: _QC_FAILURE_LABELS[explicitType] };
+    }
+    const haystack = String(rawErr || '').toLowerCase();
+    let type = 'unknown';
+    if (haystack.includes('thinking_off_unsupported')) type = 'thinkingRequired';
+    else if (haystack.includes('thinking_off_ignored')) type = 'thinkingIgnored';
+    else if (haystack.includes('length_truncated') || /finish_reason=['"]?(?:length|max_tokens|model_context_window_exceeded)\b/.test(haystack)) type = 'outputLimit';
+    else if (haystack.includes('content_filter')) type = 'contentFilter';
+    else if (haystack.includes('429') || haystack.includes('rate') || haystack.includes('限流') || haystack.includes('too many requests')) type = 'rateLimit';
+    else if (haystack.includes('timeout') || haystack.includes('timed out') || haystack.includes('逾時')) type = 'timeout';
+    else if (haystack.includes('connect') || haystack.includes('network') || haystack.includes('readerror') || haystack.includes('transport') || haystack.includes('502') || haystack.includes('503')) type = 'connection';
+    else if (haystack.includes('line_count') || haystack.includes('line count') || haystack.includes('行數') || haystack.includes('換行')) type = 'lineCount';
+    else if (haystack.includes('json') || haystack.includes('format') || haystack.includes('decode') || haystack.includes('格式') || haystack.includes('invalid review reply')) type = 'format';
+    else if (haystack.includes('source language') || haystack.includes('目標語言') || haystack.includes('未檢測到')) type = 'languageMismatch';
+    else if (haystack.includes('empty') || haystack.includes('no chunks') || haystack.includes('未回傳有效譯文')) type = 'emptyInput';
+    return { type, label: _QC_FAILURE_LABELS[type] };
+}
+
+function buildGlossaryConflictSummary(entries) {
+    const active = (entries || []).filter(e => e && (e.src || e.source_term) && (e.dst || e.target_term));
+    const conflicts = [];
+    const bySource = new Map();
+    active.forEach(e => {
+        const s = String(e.src || e.source_term || '').trim();
+        const d = String(e.dst || e.target_term || '').trim();
+        if (!bySource.has(s)) bySource.set(s, new Set());
+        bySource.get(s).add(d);
+    });
+    bySource.forEach((dstSet, src) => {
+        if (dstSet.size > 1) {
+            conflicts.push({ kind: 'duplicateSource', src, dsts: Array.from(dstSet) });
+        }
+    });
+    const uniqueEntries = [];
+    const seenPairs = new Set();
+    active.forEach(e => {
+        const s = String(e.src || e.source_term || '').trim();
+        const d = String(e.dst || e.target_term || '').trim();
+        const key = `${s}\0${d}`;
+        if (!seenPairs.has(key)) {
+            seenPairs.add(key);
+            uniqueEntries.push({ src: s, dst: d });
+        }
+    });
+    for (let i = 0; i < uniqueEntries.length; i++) {
+        for (let j = i + 1; j < uniqueEntries.length; j++) {
+            const a = uniqueEntries[i];
+            const b = uniqueEntries[j];
+            if (a.src === b.src || a.dst === b.dst) continue;
+            const shorter = a.src.length <= b.src.length ? a : b;
+            const longer = a.src.length <= b.src.length ? b : a;
+            if (shorter.src.length >= 2 && longer.src.includes(shorter.src) && !longer.dst.includes(shorter.dst)) {
+                conflicts.push({ kind: 'overlap', pair: [shorter, longer] });
+            }
+        }
+    }
+    return conflicts;
+}
+
+function _renderGlossaryConflictBanner(glossary) {
+    const banner = document.getElementById('qcGlossaryConflictBanner');
+    if (!banner) return;
+    const conflicts = buildGlossaryConflictSummary(glossary);
+    if (!conflicts.length) {
+        banner.style.display = 'none';
+        banner.innerHTML = '';
+        return;
+    }
+    const samples = conflicts.slice(0, 4).map(c => {
+        if (c.kind === 'duplicateSource') {
+            return `「${escapeHtml(c.src)}」有多個不同譯名：${c.dsts.map(d => escapeHtml(d)).join(' / ')}`;
+        }
+        return `包含詞條衝突：「${escapeHtml(c.pair[0].src)}→${escapeHtml(c.pair[0].dst)}」vs「${escapeHtml(c.pair[1].src)}→${escapeHtml(c.pair[1].dst)}」`;
+    }).join('；');
+    const extra = conflicts.length > 4 ? `（共 ${conflicts.length} 組衝突）` : '';
+    banner.innerHTML = `<strong>術語表潛在衝突提示：</strong>${samples}${escapeHtml(extra)}`;
+    banner.style.display = 'block';
+}
 
 function qcNormalizeConcurrency(val) {
     const n = parseInt(val, 10);
@@ -303,8 +402,10 @@ async function loadQualityReport(preserveDirty = false) {
                 reportChapters = Array.isArray(data.chapters) ? data.chapters : (Array.isArray(qualityReport.chapters) ? qualityReport.chapters : []);
                 const bookTitle = _extractCleanBookTitle(qualityReport.output_file, taskId, 1);
                 bookMetaByTaskId.set(taskId, { volNum: 1, title: bookTitle, fileType: reportFileType });
+                _syncAiSuggestionsFromReport(qualityReport.ai_suggestions, taskId);
                 problemParagraphs = (qualityReport.all_paragraphs || qualityReport.low_quality_paragraphs || [])
                     .map(p => _normalizeReportParagraph(p, taskId, 1, bookTitle));
+                fetchProjectGlossary(taskId).then(gl => _renderGlossaryConflictBanner(gl)).catch(() => {});
                 lastCheckedIndex = null;
                 updateUnsavedBanner();
 
@@ -345,6 +446,7 @@ async function loadQualityReport(preserveDirty = false) {
             const fType = (data.file_type || rep.file_type || 'txt').toLowerCase();
             const title = _extractCleanBookTitle(rep.output_file, tid, volNum);
             bookMetaByTaskId.set(tid, { volNum, title, fileType: fType });
+            _syncAiSuggestionsFromReport(rep.ai_suggestions, tid);
 
             aggTotal += (data.total_items ?? rep.total_items ?? sum.total ?? 0);
             aggProblem += (sum.problem_count ?? sum.low_quality_count ?? 0);
@@ -514,15 +616,22 @@ function _updateFilterCounts() {
     const missedCount = summary.missed_count ?? activeProblems.filter(p => _isMissedType(p)).length;
     const anomalyCount = summary.anomaly_count ?? activeProblems.filter(p => (p.issue_types || []).some(t => t === 'anomaly' || t === 'placeholder')).length;
     const glossaryCount = summary.glossary_count ?? activeProblems.filter(p => (p.issue_types || []).includes('glossary')).length;
+    const lineBreakCount = activeProblems.filter(p => (p.issue_types || []).some(t => t === 'line_break' || t === 'punctuation' || t === 'inline_boundary')).length;
+    const aiSuggCount = Array.from(aiSuggestionsMap.values()).filter(s => s && s.status === 'pending').length;
 
     const cLow = document.getElementById('countLow');
     const cMissed = document.getElementById('countMissed');
     const cAnomaly = document.getElementById('countAnomaly');
     const cGlossary = document.getElementById('countGlossary');
+    const cLineBreak = document.getElementById('countLineBreak');
+    const cAiSugg = document.getElementById('countAiSuggestion');
     if (cLow) cLow.textContent = lowCount;
     if (cMissed) cMissed.textContent = missedCount;
     if (cAnomaly) cAnomaly.textContent = anomalyCount;
     if (cGlossary) cGlossary.textContent = glossaryCount;
+    if (cLineBreak) cLineBreak.textContent = lineBreakCount;
+    if (cAiSugg) cAiSugg.textContent = aiSuggCount;
+    _updateAiReviewBar();
 }
 
 function _populateBookFilter() {
@@ -629,6 +738,17 @@ function applyFilter(filter) {
         filteredParagraphs = allParagraphs
             .filter(p => !p.dismissed && (p.issue_types || []).includes('glossary'))
             .sort((a, b) => _normConf(a) - _normConf(b));
+    } else if (filter === 'line_break') {
+        filteredParagraphs = allParagraphs
+            .filter(p => !p.dismissed && (p.issue_types || []).some(t => t === 'line_break' || t === 'punctuation' || t === 'inline_boundary'))
+            .sort((a, b) => _normConf(a) - _normConf(b));
+    } else if (filter === 'ai_suggestion') {
+        filteredParagraphs = allParagraphs
+            .filter(p => {
+                const u = p._uid || _makeParaUid(p._taskId || taskId, p.index);
+                const s = aiSuggestionsMap.get(u);
+                return s && s.status === 'pending';
+            });
     } else if (filter === 'high') {
         filteredParagraphs = allParagraphs.filter(p => !_isProblemPara(p));
     }
@@ -652,7 +772,10 @@ const _ISSUE_BADGE_MAP = {
     truncated: { label: '疑似嚴重漏翻', cls: 'qc-issue-amber' },
     over_expanded: { label: '譯文異常膨脹', cls: 'qc-issue-amber' },
     placeholder: { label: '佔位符異常', cls: 'qc-issue-amber' },
-    glossary: { label: '術語不一致', cls: 'qc-issue-amber' }
+    glossary: { label: '術語不一致', cls: 'qc-issue-amber' },
+    line_break: { label: '換行漂移', cls: 'qc-issue-amber' },
+    punctuation: { label: '標點差異大', cls: 'qc-issue-amber' },
+    inline_boundary: { label: '行內格式不符', cls: 'qc-issue-amber' }
 };
 
 function _renderIssueBadges(para) {
@@ -785,6 +908,25 @@ function renderParagraphs() {
             : '';
         const cardStatusHtml = `<span class="qc-card-status ${cardStatusCls}" data-status-uid="${uidAttr}" data-status-index="${para.index}" title="${cardStatus ? _escapeAttr(cardStatus.text) : ''}" style="${cardStatus ? '' : 'display:none;'}">${cardStatus ? escapeHtml(cardStatus.text) : ''}</span>`;
 
+        const aiSugg = aiSuggestionsMap.get(uid);
+        const aiBoxHtml = (aiSugg && aiSugg.status === 'pending')
+            ? `
+                <div class="qc-ai-suggestion-box">
+                    <div class="qc-ai-suggestion-head">
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                            <span class="qc-ai-issue-tag">AI 建議 · ${escapeHtml(aiSugg.issue || 'revision')}</span>
+                            <span class="qc-ai-reason">${escapeHtml(aiSugg.reason || '建議修訂譯文')}</span>
+                        </div>
+                    </div>
+                    <div class="qc-ai-suggestion-text">${escapeHtml(aiSugg.suggested_dst || '')}</div>
+                    <div class="qc-ai-suggestion-btns">
+                        <button type="button" class="btn-small btn-save" onclick="acceptAiSuggestion('${uidAttr}')">套用建議</button>
+                        <button type="button" class="btn-small btn-dismiss" onclick="dismissAiSuggestion('${uidAttr}')">略過</button>
+                    </div>
+                </div>
+            `
+            : '';
+
         item.innerHTML = `
             <div class="paragraph-header">
                 <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
@@ -809,6 +951,7 @@ function renderParagraphs() {
                     <textarea data-uid="${uidAttr}" data-index="${para.index}">${escapeHtml(para.text ?? para.translated_text ?? '')}</textarea>
                 </div>
             </div>
+            ${aiBoxHtml}
             <div class="paragraph-actions">
                 <button class="btn-small btn-retry" data-uid="${uidAttr}" data-index="${para.index}">重新翻譯</button>
                 <button class="btn-small btn-save" data-uid="${uidAttr}" data-index="${para.index}">暫存修訂</button>
@@ -1303,6 +1446,7 @@ async function retryParagraph(uidKey) {
                 original: para.original || para.text,
                 context,
                 glossary,
+                report_task_id: targetTaskId,
                 ...cfgPayload
             })
         });
@@ -1345,8 +1489,8 @@ async function retryParagraph(uidKey) {
             _qcShowStoppedBanner(0, 1);
             return;
         }
-        _setCardStatus(uid, '重譯失敗', 'error');
-        showToast(`翻譯失敗: ${error.message}`, 'error');
+        _setCardStatus(uid, `重譯失敗（${_qcClassifyFailure(error.message).label}）`, 'error');
+        showToast(`翻譯失敗（${_qcClassifyFailure(error.message).label}）: ${error.message}`, 'error');
     } finally {
         _setCardRetryBusy(uid, false);
         _qcSetStopState(false);
@@ -1652,7 +1796,8 @@ async function _runBatchRetryForIndices(uids, autoPersist = true) {
                     doneCount += subTrans.length || sub.length;
                     subTrans.forEach(t => {
                         if (t && t.ok === false) {
-                            failedDetails.push(`#${(t.index ?? 0) + 1}: ${t.error || '重譯失敗'}`);
+                            const fInfo = _qcClassifyFailure(t.error, t.failure_type);
+                            failedDetails.push(`#${(t.index ?? 0) + 1} [${fInfo.label}]: ${t.error || '重譯失敗'}`);
                         }
                     });
                     if (data.stopped) {
@@ -1675,10 +1820,11 @@ async function _runBatchRetryForIndices(uids, autoPersist = true) {
                         break;
                     }
                     const errMsg = (subErr && subErr.message) ? subErr.message : '請求失敗';
+                    const fInfo = _qcClassifyFailure(errMsg);
                     sub.forEach(p => {
-                        _setCardStatus(p._uid, `重譯失敗：${errMsg}`, 'error');
+                        _setCardStatus(p._uid, `重譯失敗（${fInfo.label}）：${errMsg}`, 'error');
                         completedParaUids.add(p._uid);
-                        failedDetails.push(`#${p.index + 1}: ${errMsg}`);
+                        failedDetails.push(`#${p.index + 1} [${fInfo.label}]: ${errMsg}`);
                     });
                     failedCount += sub.length;
                     doneCount += sub.length;
@@ -2587,5 +2733,221 @@ async function qcTestApi() {
             btn.disabled = false;
             btn.textContent = '測試 API';
         }
+    }
+}
+
+// ==================== Post-Translation AI Review ====================
+
+function _syncAiSuggestionsFromReport(rawMap, ownerTaskId = taskId) {
+    if (!rawMap || typeof rawMap !== 'object') return;
+    Object.values(rawMap).forEach(s => {
+        if (!s || s.segment_id === undefined) return;
+        const idx = Number.isFinite(Number(s.index)) ? Number(s.index) : Number(s.segment_id);
+        if (!Number.isFinite(idx)) return;
+        const uid = _makeParaUid(ownerTaskId || taskId, idx);
+        aiSuggestionsMap.set(uid, { ...s, _taskId: ownerTaskId || taskId, index: idx });
+    });
+}
+
+function _updateAiReviewBar() {
+    const bar = document.getElementById('qcAiReviewBar');
+    const summaryEl = document.getElementById('qcAiReviewSummary');
+    const acceptAllBtn = document.getElementById('btnAcceptAllAi');
+    const stopBtn = document.getElementById('btnStopAiReview');
+    const runBtn = document.getElementById('aiReviewBtn');
+    if (!bar) return;
+
+    const pendingCount = Array.from(aiSuggestionsMap.values()).filter(s => s && s.status === 'pending').length;
+    if (runBtn) {
+        runBtn.disabled = aiReviewRunning;
+        runBtn.textContent = aiReviewRunning ? 'AI 複核中...' : 'AI 複核建議';
+    }
+    if (!aiReviewRunning && pendingCount === 0) {
+        bar.style.display = 'none';
+        return;
+    }
+    bar.style.display = 'flex';
+    if (summaryEl && !aiReviewRunning) {
+        summaryEl.textContent = `AI 複核待確認建議：${pendingCount} 筆（套用前不會自動覆寫原文）`;
+    }
+    if (acceptAllBtn) {
+        acceptAllBtn.style.display = (!aiReviewRunning && pendingCount > 0) ? 'inline-block' : 'none';
+    }
+    if (stopBtn) {
+        stopBtn.style.display = aiReviewRunning ? 'inline-block' : 'none';
+    }
+}
+
+function stopAiReview() {
+    aiReviewStopRequested = true;
+    showToast('正在停止 AI 複核...', 'info');
+}
+
+async function startAiReview() {
+    if (aiReviewRunning) return;
+    let targetUids = Array.from(selectedIndices);
+    if (targetUids.length === 0) {
+        targetUids = filteredParagraphs
+            .filter(p => !p.dismissed)
+            .slice(0, 60)
+            .map(p => p._uid || _makeParaUid(p._taskId || taskId, p.index));
+    }
+    if (targetUids.length === 0) {
+        showToast('沒有可複核的段落', 'warning');
+        return;
+    }
+
+    const byOwner = new Map();
+    targetUids.forEach(uid => {
+        const p = _findParaByUid(uid);
+        if (!p) return;
+        const owner = p._taskId || taskId;
+        if (!byOwner.has(owner)) byOwner.set(owner, []);
+        byOwner.get(owner).push(p);
+    });
+
+    aiReviewRunning = true;
+    aiReviewStopRequested = false;
+    _updateAiReviewBar();
+    const summaryEl = document.getElementById('qcAiReviewSummary');
+    const headers = _buildRetryHeaders();
+    const cfgPayload = _getQcLlmPayload();
+    let done = 0;
+    let newSuggestions = 0;
+    const total = targetUids.length;
+
+    try {
+        for (const [ownerId, paras] of byOwner.entries()) {
+            const glossary = await fetchProjectGlossary(ownerId);
+            for (let i = 0; i < paras.length; i += 15) {
+                if (aiReviewStopRequested) break;
+                const chunk = paras.slice(i, i + 15);
+                if (summaryEl) {
+                    summaryEl.textContent = `AI 複核進行中：${done} / ${total}（已產生 ${newSuggestions} 筆建議）`;
+                }
+                const overrides = {};
+                chunk.forEach(p => {
+                    overrides[String(p.index)] = p.text ?? p.translated_text ?? '';
+                });
+                const resp = await qcFetch(`${API_BASE}/quality-report/${encodeURIComponent(ownerId)}/ai-review`, {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({
+                        indices: chunk.map(p => p.index),
+                        overrides,
+                        glossary,
+                        ...cfgPayload,
+                    }),
+                });
+                handleAuthRedirect(resp);
+                const data = await parseJsonResponse(resp);
+                if (data.status !== 'success') {
+                    const cls = _qcClassifyFailure(data.error, data.failure_type);
+                    throw new Error(`${cls.label}：${data.error || 'AI 複核失敗'}`);
+                }
+                (data.suggestions || []).forEach(s => {
+                    const uid = _makeParaUid(ownerId, s.index);
+                    aiSuggestionsMap.set(uid, { ...s, _taskId: ownerId });
+                    newSuggestions += 1;
+                });
+                done += chunk.length;
+            }
+            if (aiReviewStopRequested) break;
+        }
+        showToast(`AI 複核完成，共產生 ${newSuggestions} 筆安全建議`, 'success');
+    } catch (err) {
+        showToast(`AI 複核中斷：${err.message}`, 'error');
+    } finally {
+        aiReviewRunning = false;
+        _updateFilterCounts();
+        renderParagraphs();
+    }
+}
+
+async function _resolveAiSuggestions(action, uidList) {
+    const byOwner = new Map();
+    uidList.forEach(uid => {
+        const s = aiSuggestionsMap.get(uid);
+        if (!s || s.status !== 'pending') return;
+        const owner = s._taskId || taskId;
+        if (!byOwner.has(owner)) byOwner.set(owner, []);
+        byOwner.get(owner).push({ uid, index: s.index, s });
+    });
+    if (byOwner.size === 0) return;
+
+    const headers = _buildRetryHeaders();
+    for (const [ownerId, entries] of byOwner.entries()) {
+        const resp = await qcFetch(`${API_BASE}/quality-report/${encodeURIComponent(ownerId)}/ai-review/apply`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+                action,
+                indices: entries.map(e => e.index),
+            }),
+        });
+        handleAuthRedirect(resp);
+        const data = await parseJsonResponse(resp);
+        if (data.status !== 'success') {
+            throw new Error(data.error || '套用失敗');
+        }
+        const updatedMap = new Map((data.updated_paragraphs || []).map(p => [p.index, p]));
+        entries.forEach(({ uid, index, s }) => {
+            s.status = action === 'accept' ? 'accepted' : 'dismissed';
+            aiSuggestionsMap.set(uid, s);
+            if (action === 'accept') {
+                const updated = updatedMap.get(index);
+                const newText = updated ? (updated.text ?? updated.translated_text) : s.suggested_dst;
+                const applyToArr = (arr) => {
+                    const target = arr.find(p => (p._taskId || taskId) === ownerId && p.index === index);
+                    if (!target) return;
+                    target.text = newText;
+                    target.translated_text = newText;
+                    target.edited = true;
+                    if (updated) {
+                        target.confidence = updated.confidence;
+                        target.issue_types = updated.issue_types || [];
+                        target.issues = updated.issues || [];
+                    }
+                };
+                applyToArr(allParagraphs);
+                applyToArr(problemParagraphs);
+                dirtyIndices.delete(uid);
+                dirtyOverrides.delete(uid);
+                _setCardStatus(uid, '已套用 AI 建議', 'success');
+            }
+        });
+    }
+    _recomputeLiveReportSummary();
+    updateUnsavedBanner();
+    renderParagraphs();
+}
+
+async function acceptAiSuggestion(uid) {
+    try {
+        await _resolveAiSuggestions('accept', [uid]);
+        showToast('已套用並寫入 AI 建議', 'success');
+    } catch (err) {
+        showToast(`套用失敗: ${err.message}`, 'error');
+    }
+}
+
+async function dismissAiSuggestion(uid) {
+    try {
+        await _resolveAiSuggestions('dismiss', [uid]);
+    } catch (err) {
+        showToast(`略過失敗: ${err.message}`, 'error');
+    }
+}
+
+async function acceptAllAiSuggestions() {
+    const pendingUids = Array.from(aiSuggestionsMap.entries())
+        .filter(([, s]) => s && s.status === 'pending')
+        .map(([uid]) => uid);
+    if (!pendingUids.length) return;
+    try {
+        await _resolveAiSuggestions('accept', pendingUids);
+        showToast(`已套用 ${pendingUids.length} 筆 AI 建議`, 'success');
+    } catch (err) {
+        showToast(`批量套用失敗: ${err.message}`, 'error');
     }
 }

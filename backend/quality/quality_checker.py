@@ -4,8 +4,14 @@ Translation quality checker - detects missed translations, mistranslations,
 and leftover source-language text.
 """
 
+from collections import Counter
+from dataclasses import dataclass
+import json
+import random
 import re
-from typing import List, Dict, Tuple
+import time
+import unicodedata
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 class QualityChecker:
     """Translation quality checker"""
@@ -21,11 +27,14 @@ class QualityChecker:
 
     # AI filler/boilerplate patterns
     AI_NONSENSE_PATTERNS = [
-        r"^\s*(?:translation|translated text)\s*[:：]",
-        r"^\s*(?:譯文|翻譯結果|翻譯)\s*[:：]",
-        r"^\s*(?:as an ai|i'm sorry|i cannot)",
-        r"^\s*(?:作爲|作爲一個)(?:AI|人工智能)",
+        r"^\s*(?:translation|translated text|target text)\s*[:：]",
+        r"^\s*(?:譯文|译文|翻譯結果|翻译结果|翻譯|翻译|目標文本|目标文本)\s*[:：]",
+        r"^\s*(?:here is|here's)\b.{0,40}\btranslation\b",
+        r"^\s*(?:以下是|下面是).{0,16}(?:譯文|译文|翻譯|翻译)",
+        r"^\s*(?:as an ai|i(?:'|’)m sorry|i cannot)",
+        r"^\s*(?:作為|作為一個|作為一位)(?:AI|人工智能)",
         r"^\s*(?:對不起|抱歉|很抱歉)",
+        r"```",
     ]
 
     def __init__(self, source_lang="ko", target_lang="zh"):
@@ -212,7 +221,7 @@ class QualityChecker:
     def _check_ai_nonsense(self, translation: str) -> str:
         """Check for AI filler/boilerplate text"""
         for pattern in self.AI_NONSENSE_PATTERNS:
-            if re.search(pattern, translation, re.IGNORECASE):
+            if re.search(pattern, translation, re.IGNORECASE | re.MULTILINE):
                 return "包含AI廢話或格式標記"
         return None
 
@@ -227,6 +236,439 @@ class QualityChecker:
             i for i, result in enumerate(results)
             if not result["is_valid"] or result["confidence"] < confidence_threshold
         ]
+
+
+# ==================== Failure Classification Taxonomy (from Transoria failureType.ts) ====================
+
+FAILURE_LABELS = {
+    "thinkingRequired": "模型強制要求開啟推理模式",
+    "thinkingIgnored": "模型未遵守關閉推理設定",
+    "outputLimit": "超出模型輸出長度上限 (max_tokens)",
+    "contentFilter": "觸發內容審查攔截 (content_filter)",
+    "rateLimit": "請求過於頻繁，觸發限流 (429)",
+    "timeout": "API 請求逾時 (Timeout)",
+    "connection": "網路或伺服器連線異常",
+    "lineCount": "譯文換行／段落行數與原文不符",
+    "format": "模型回應格式解析失敗 (JSON)",
+    "languageMismatch": "偵測語言或目標語言不符",
+    "emptyInput": "空白輸入或模型未回傳有效譯文",
+    "unknown": "其他翻譯錯誤",
+}
+
+
+def classify_failure_type(code: str, message: str) -> Tuple[str, str]:
+    """Classify an API/parsing/validation error into (failure_type, localized_label)."""
+    haystack = f"{code or ''} {message or ''}".lower()
+    if "thinking_off_unsupported" in haystack:
+        kind = "thinkingRequired"
+    elif "thinking_off_ignored" in haystack:
+        kind = "thinkingIgnored"
+    elif (
+        "length_truncated" in haystack
+        or re.search(r"finish_reason=['\"]?(?:length|max_tokens|model_context_window_exceeded)\b", haystack)
+    ):
+        kind = "outputLimit"
+    elif "content_filter" in haystack:
+        kind = "contentFilter"
+    elif any(k in haystack for k in ("429", "rate", "限流", "too many requests")):
+        kind = "rateLimit"
+    elif any(k in haystack for k in ("timeout", "timed out", "逾時")):
+        kind = "timeout"
+    elif any(k in haystack for k in ("connect", "network", "readerror", "transport", "502", "503", "504")):
+        kind = "connection"
+    elif any(k in haystack for k in ("line_count", "line count", "行數", "換行")):
+        kind = "lineCount"
+    elif any(k in haystack for k in ("json", "format", "decode", "格式", "invalid review reply")):
+        kind = "format"
+    elif any(k in haystack for k in ("source language", "configured source", "源語言", "未檢測到", "目標語言")):
+        kind = "languageMismatch"
+    elif any(k in haystack for k in ("empty", "no chunks", "no usable", "空", "未回傳有效譯文")):
+        kind = "emptyInput"
+    else:
+        kind = "unknown"
+    return kind, FAILURE_LABELS[kind]
+
+
+# ==================== Post-Translation AI Review & Quality Gate ====================
+
+AI_REVIEW_ISSUE_TYPES: Tuple[str, ...] = (
+    "name",
+    "gender",
+    "pronoun",
+    "omission",
+    "mistranslation",
+    "address",
+    "style",
+    "residue",
+    "other",
+)
+
+_PLACEHOLDER_SYMBOL_RE = re.compile(r"[-]|\[\[T\d+\]\]|\{\{[A-Z0-9_]+\}\}|[□■○●◯◇◆△▲☐]{2,}")
+_NAME_PAUSE_RE = re.compile(r"[\s…‥·・.,，、\-—~～]+")
+
+
+@dataclass(frozen=True)
+class ReviewItem:
+    segment_id: str
+    src: str
+    dst: str
+
+
+@dataclass(frozen=True)
+class ReviewProposal:
+    segment_id: str
+    dst: str
+    issue: str
+    reason: str
+    unplaced: str = ""
+    term: str = ""
+    term_to: str = ""
+    quotes: Tuple[str, ...] = ()
+
+
+def apply_fragment(dst: str, old: str, new: str) -> str:
+    """Replace an exact single occurrence of `old` in `dst`; raises ValueError if missing or ambiguous."""
+    count = dst.count(old) if old else 0
+    if count == 0:
+        raise ValueError("fragment_not_found")
+    if count > 1:
+        raise ValueError("fragment_ambiguous")
+    return dst.replace(old, new, 1)
+
+
+def _target_lang_label(output_language: str) -> str:
+    low = (output_language or "zh-TW").lower()
+    if "cn" in low or "hans" in low or low == "simplified":
+        return "簡體中文"
+    if "hk" in low:
+        return "繁體中文（香港書面語）"
+    return "繁體中文"
+
+
+def build_review_prompts(
+    items: Sequence[ReviewItem],
+    *,
+    context_items: Sequence[ReviewItem] = (),
+    glossary: Sequence[Mapping[str, object]] = (),
+    source_lang: str = "ko",
+    target_lang: str = "zh-TW",
+    custom_brief: str = "",
+) -> Tuple[str, str]:
+    """Build Transoria-aligned system + user prompts for post-translation AI review."""
+    tgt_label = _target_lang_label(target_lang)
+    brief_block = f"\nAdditional style/domain rules:\n{custom_brief.strip()}\n" if custom_brief.strip() else ""
+    system_prompt = (
+        f"You are a senior literary translation proofreader reviewing translated passages ({source_lang} -> {tgt_label}).\n"
+        f"{brief_block}\n"
+        "Output format (strict JSONL, one JSON object per line):\n"
+        '- For each real defect found in [Review], output one JSON object per line:\n'
+        '  {"id": "<id>", "old": "<wrong exact substring copied verbatim from dst>", "new": "<correction>", "issue": "<issue>", "reason": "<short reason>"}\n'
+        '- <old> MUST occur verbatim and uniquely in that item\'s dst (include a few neighbouring chars if needed).\n'
+        '- Before reporting an omission, verify the meaning is not already expressed in the sentence or adjacent context.\n'
+        f'- <issue> must be one of: {", ".join(AI_REVIEW_ISSUE_TYPES)}.\n'
+        '- For a name issue, also include "term" (exact name in source) and "term_to" (corrected name).\n'
+        f'- Write <reason> concisely in {tgt_label}.\n'
+        '- Output nothing (or OK) for accurate translations. Do not invent facts or extra sentences.'
+    )
+
+    sections: List[str] = []
+    if glossary:
+        gl_lines = []
+        for g in glossary:
+            s = str(g.get("src") or g.get("source_term") or "").strip()
+            d = str(g.get("dst") or g.get("target_term") or "").strip()
+            info = str(g.get("info") or g.get("category") or g.get("sibling_note") or "").strip()
+            if s and d:
+                gl_lines.append(f"{s} -> {d}" + (f" ({info})" if info else ""))
+        if gl_lines:
+            sections.append("[Glossary]\n" + "\n".join(gl_lines))
+
+    if context_items:
+        ctx_lines = [
+            json.dumps({"id": c.segment_id, "src": c.src, "dst": c.dst}, ensure_ascii=False)
+            for c in context_items
+        ]
+        sections.append("[Context] read-only\n" + "\n".join(ctx_lines))
+
+    rev_lines = [
+        json.dumps({"id": it.segment_id, "src": it.src, "dst": it.dst}, ensure_ascii=False)
+        for it in items
+    ]
+    sections.append("[Review]\n" + "\n".join(rev_lines))
+    return system_prompt, "\n\n".join(sections)
+
+
+def _strip_code_fences(raw: str) -> str:
+    text = str(raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    return text.strip()
+
+
+def parse_review_reply(raw: str, *, items_by_id: Mapping[str, str]) -> List[ReviewProposal]:
+    """Parse JSONL/JSON model review reply safely; one malformed line never discards valid proposals."""
+    cleaned = _strip_code_fences(raw)
+    proposals: Dict[str, ReviewProposal] = {}
+
+    candidate_objects: List[Mapping] = []
+    for line in cleaned.splitlines():
+        s = line.strip().rstrip(",")
+        if not s or not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, Mapping):
+                candidate_objects.append(obj)
+        except ValueError:
+            continue
+
+    if not candidate_objects and cleaned.startswith("["):
+        try:
+            arr = json.loads(cleaned)
+            if isinstance(arr, list):
+                candidate_objects = [o for o in arr if isinstance(o, Mapping)]
+        except ValueError:
+            pass
+
+    for parsed in candidate_objects:
+        segment_id = str(parsed.get("id", "")).strip()
+        if segment_id not in items_by_id:
+            continue
+        issue = str(parsed.get("issue", "")).strip().lower()
+        reason = str(parsed.get("reason", "")).strip()
+        earlier = proposals.get(segment_id)
+        if earlier is not None and earlier.unplaced:
+            continue
+
+        old, new, dst = parsed.get("old"), parsed.get("new"), parsed.get("dst")
+        quotes = earlier.quotes if earlier is not None else ()
+        if isinstance(old, str) and isinstance(new, str):
+            base = earlier.dst if earlier is not None else items_by_id[segment_id]
+            try:
+                text = apply_fragment(base, old, new)
+                unplaced = ""
+                quotes = (*quotes, old)
+            except ValueError:
+                text = base
+                unplaced = old
+        elif isinstance(dst, str):
+            text = dst
+            unplaced = ""
+        else:
+            continue
+
+        term = str(parsed.get("term") or "").strip()
+        term_to = str(parsed.get("term_to") or "").strip()
+        proposals[segment_id] = ReviewProposal(
+            segment_id=segment_id,
+            dst=text,
+            issue=earlier.issue if earlier is not None else (issue if issue in AI_REVIEW_ISSUE_TYPES else "other"),
+            reason="；".join(part for part in (earlier.reason if earlier else "", reason) if part),
+            unplaced=unplaced,
+            term=earlier.term if earlier is not None and earlier.term else term,
+            term_to=earlier.term_to if earlier is not None and earlier.term_to else term_to,
+            quotes=quotes,
+        )
+    return list(proposals.values())
+
+
+def _split_sentences_norm(text: str) -> List[str]:
+    parts = re.split(r"[。!?！？…\n]+|(?<!\d)\.|\.(?!\d)", unicodedata.normalize("NFKC", text or ""))
+    out = []
+    for p in parts:
+        c = re.sub(r"""[\s,，、:：;；“”‘’「」『』"']+""", "", p)
+        if c:
+            out.append(c)
+    return out
+
+
+def _duplicates_translated_sentence(original: str, suggested: str, source: str) -> bool:
+    if len(suggested) <= len(original) or not original.strip():
+        return False
+    before, after = _split_sentences_norm(original), _split_sentences_norm(suggested)
+    if len(after) <= len(before):
+        return False
+    old_c, new_c = Counter(before), Counter(after)
+    retained = old_c & new_c
+    added = new_c - old_c
+    if not any(len(line) >= 10 and line in retained for line in added):
+        return False
+    src_lines = _split_sentences_norm(source)
+    return len(src_lines) < len(after) and len(src_lines) == len(set(src_lines))
+
+
+def gate_proposal(
+    proposal: ReviewProposal,
+    item: ReviewItem,
+    *,
+    glossary: Sequence[Mapping[str, object]] = (),
+    source_lang: str = "ko",
+    target_lang: str = "zh-TW",
+) -> Optional[Dict[str, object]]:
+    """Validate an AI review proposal with deterministic safety checks before surfacing to user."""
+    from quality.epub_quality_report import evaluate_translation_quality
+
+    suggested = proposal.dst
+    base_dict: Dict[str, object] = {
+        "segment_id": item.segment_id,
+        "original_dst": item.dst,
+        "suggested_dst": suggested,
+        "issue": proposal.issue,
+        "reason": proposal.reason,
+    }
+    if proposal.term and proposal.term_to:
+        base_dict["term"] = proposal.term
+        base_dict["term_to"] = proposal.term_to
+    if proposal.quotes:
+        base_dict["quotes"] = list(proposal.quotes)
+
+    if proposal.unplaced:
+        return {**base_dict, "accepted": False, "failed": ["fragment_not_found"]}
+
+    if suggested.strip() == item.dst.strip():
+        return None
+
+    reference = item.src or item.dst
+    if suggested.count("\n") != reference.count("\n"):
+        return {**base_dict, "accepted": False, "failed": ["line_count"]}
+
+    if _duplicates_translated_sentence(item.dst, suggested, item.src):
+        return {**base_dict, "accepted": False, "failed": ["duplicate_translation"]}
+
+    ev = evaluate_translation_quality(
+        reference,
+        suggested,
+        glossary=list(glossary) if glossary else None,
+        source_lang=source_lang,
+        target_lang=target_lang,
+    )
+    blocking = [
+        t for t in (ev.get("issue_types") or [])
+        if t in ("untranslated", "empty", "anomaly", "placeholder", "line_break")
+    ]
+    if blocking:
+        return {**base_dict, "accepted": False, "failed": blocking}
+
+    # Ensure existing correctly-applied glossary terms aren't accidentally dropped by AI edit
+    for g in glossary or ():
+        g_src = str(g.get("src") or g.get("source_term") or "").strip()
+        g_dst = str(g.get("dst") or g.get("target_term") or "").strip()
+        if g_src and g_dst and g_src in item.src and g_dst in item.dst and g_dst not in suggested:
+            return {**base_dict, "accepted": False, "failed": ["glossary_dropped"], "dropped_term": g_dst}
+
+    # Placeholder & invented number guards
+    if len(_PLACEHOLDER_SYMBOL_RE.findall(suggested)) < len(_PLACEHOLDER_SYMBOL_RE.findall(item.dst)):
+        return {**base_dict, "accepted": False, "failed": ["placeholder_filled"]}
+
+    sugg_nums = Counter(re.findall(r"\d+", unicodedata.normalize("NFKC", suggested)))
+    orig_nums = Counter(re.findall(r"\d+", unicodedata.normalize("NFKC", item.dst)))
+    src_nums = Counter(re.findall(r"\d+", unicodedata.normalize("NFKC", item.src)))
+    if any(sugg_nums[n] > src_nums[n] for n in (sugg_nums - orig_nums)):
+        return {**base_dict, "accepted": False, "failed": ["number_unsupported"]}
+
+    # Name fix evidence check
+    if proposal.issue == "name" and proposal.term and proposal.term_to:
+        bare = lambda t: _NAME_PAUSE_RE.sub("", t or "")
+        b_term, b_to = bare(proposal.term), bare(proposal.term_to)
+        if not (b_term and b_to):
+            return {**base_dict, "accepted": False, "failed": ["name_unsupported"]}
+        before = bare(item.dst).count(b_to)
+        after = bare(suggested).count(b_to)
+        if after <= before:
+            return {**base_dict, "accepted": False, "failed": ["name_mismatch"]}
+        if item.src and b_term not in bare(item.src):
+            return {**base_dict, "accepted": False, "failed": ["name_unsupported"]}
+        if before and (not item.src or after > bare(item.src).count(b_term)):
+            return {**base_dict, "accepted": False, "failed": ["name_collision"]}
+
+    return {**base_dict, "accepted": True, "status": "pending"}
+
+
+def run_ai_review_batch(
+    client,
+    model: str,
+    items: Sequence[ReviewItem],
+    *,
+    context_items: Sequence[ReviewItem] = (),
+    glossary: Sequence[Mapping[str, object]] = (),
+    source_lang: str = "ko",
+    target_lang: str = "zh-TW",
+    custom_brief: str = "",
+    max_retries: int = 2,
+) -> Dict[str, object]:
+    """Call LLM once (with backoff retries on transient errors) and return gated AI review suggestions."""
+    if not items:
+        return {"suggestions": [], "rejected": [], "reviewed_ids": [], "usage": {"total_tokens": 0}}
+
+    sys_prompt, user_prompt = build_review_prompts(
+        items,
+        context_items=context_items,
+        glossary=glossary,
+        source_lang=source_lang,
+        target_lang=target_lang,
+        custom_brief=custom_brief,
+    )
+    items_by_id = {it.segment_id: it.dst for it in items}
+    item_lookup = {it.segment_id: it for it in items}
+
+    last_exc = None
+    raw_reply = ""
+    usage_tokens = 0
+    for attempt in range(max_retries + 1):
+        try:
+            resp = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=0.1,
+                max_tokens=2048,
+            )
+            raw_reply = (resp.choices[0].message.content or "").strip()
+            usage = getattr(resp, "usage", None)
+            usage_tokens = int(getattr(usage, "total_tokens", 0) or 0) if usage else 0
+            last_exc = None
+            break
+        except Exception as exc:
+            last_exc = exc
+            ftype, _ = classify_failure_type("", str(exc))
+            if attempt < max_retries and ftype in ("rateLimit", "timeout", "connection"):
+                time.sleep((0.8 * (2 ** attempt)) + random.uniform(0.05, 0.35))
+                continue
+            raise
+
+    if last_exc is not None:
+        raise last_exc
+
+    proposals = parse_review_reply(raw_reply, items_by_id=items_by_id)
+    suggestions: List[Dict[str, object]] = []
+    rejected: List[Dict[str, object]] = []
+    for prop in proposals:
+        it = item_lookup.get(prop.segment_id)
+        if not it:
+            continue
+        gated = gate_proposal(
+            prop,
+            it,
+            glossary=glossary,
+            source_lang=source_lang,
+            target_lang=target_lang,
+        )
+        if gated is None:
+            continue
+        if gated.get("accepted"):
+            suggestions.append(gated)
+        else:
+            rejected.append(gated)
+
+    return {
+        "suggestions": suggestions,
+        "rejected": rejected,
+        "reviewed_ids": [it.segment_id for it in items],
+        "usage": {"total_tokens": usage_tokens},
+    }
 
 
 if __name__ == "__main__":
