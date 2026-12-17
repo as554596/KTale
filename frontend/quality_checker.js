@@ -179,6 +179,7 @@ async function qcFetch(url, options = {}) {
         }
     }
     return fetch(url, {
+        cache: 'no-store',
         ...options,
         headers,
         credentials: 'include'

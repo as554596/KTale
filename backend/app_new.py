@@ -178,22 +178,22 @@ app.register_blueprint(quality_bp)
 @app.route('/')
 def index():
     """Serve the frontend homepage"""
-    return send_from_directory(FRONTEND_DIR, 'index_final.html')
+    return send_from_directory(FRONTEND_DIR, 'index_final.html', max_age=0)
 
 
 @app.route('/css/<path:filename>')
 def serve_css_asset(filename):
-    return send_from_directory(os.path.join(FRONTEND_DIR, 'css'), filename)
+    return send_from_directory(os.path.join(FRONTEND_DIR, 'css'), filename, max_age=0)
 
 
 @app.route('/js/<path:filename>')
 def serve_js_asset(filename):
-    return send_from_directory(os.path.join(FRONTEND_DIR, 'js'), filename)
+    return send_from_directory(os.path.join(FRONTEND_DIR, 'js'), filename, max_age=0)
 
 
 @app.route('/default_prompts.js')
 def serve_default_prompts():
-    return send_from_directory(FRONTEND_DIR, 'default_prompts.js')
+    return send_from_directory(FRONTEND_DIR, 'default_prompts.js', max_age=0)
 
 
 @app.route('/default_prompts.local.js')
@@ -201,18 +201,27 @@ def serve_local_prompts():
     """Serve the uncommitted local prompt override, if present (git-ignored)"""
     local_path = os.path.join(FRONTEND_DIR, 'default_prompts.local.js')
     if os.path.exists(local_path):
-        return send_from_directory(FRONTEND_DIR, 'default_prompts.local.js')
+        return send_from_directory(FRONTEND_DIR, 'default_prompts.local.js', max_age=0)
     return '', 204
 
 
 @app.route('/quality_checker.html')
 def serve_quality_checker():
-    return send_from_directory(FRONTEND_DIR, 'quality_checker.html')
+    return send_from_directory(FRONTEND_DIR, 'quality_checker.html', max_age=0)
 
 
 @app.route('/quality_checker.js')
 def serve_quality_checker_js():
-    return send_from_directory(FRONTEND_DIR, 'quality_checker.js')
+    return send_from_directory(FRONTEND_DIR, 'quality_checker.js', max_age=0)
+
+
+@app.after_request
+def _disable_stale_client_cache(response):
+    path = request.path or ''
+    if path == '/' or path.startswith('/api/') or path.endswith(('.html', '.js', '.css')):
+        if 'Cache-Control' not in response.headers:
+            response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+    return response
 
 
 @app.route('/favicon.ico')
