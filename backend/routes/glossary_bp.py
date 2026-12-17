@@ -1,0 +1,875 @@
+# -*- coding: utf-8 -*-
+"""Glossary extraction, review, manual edit, unification, and global glossary routes."""
+import inspect
+import os
+import threading
+import time
+
+from flask import Blueprint, g, jsonify, request
+
+import db
+from app_state import (
+    _build_openai_client,
+    _resolve_llm_config,
+    _resolve_prompt,
+    rate_limit,
+    tasks,
+)
+from language.traditional_converter import normalize_output_language
+
+glossary_bp = Blueprint('glossary_bp', __name__)
+
+
+def _parse_pos_int(val, default, min_val=1):
+    try:
+        parsed = int(val)
+        return max(min_val, parsed)
+    except (TypeError, ValueError):
+        return default
+
+
+def _start_extract_task(
+    task_id,
+    files,
+    api_key,
+    base_url,
+    model,
+    custom_prompt='',
+    output_language='zh-HK',
+    concurrency=1,
+    batch_size=3000,
+    user_uid=None,
+    project_id=None,
+    resume=False,
+):
+    """Launch or resume a glossary extraction task preserving chunk checkpoints."""
+    existing = tasks.get(task_id) if resume else None
+    checkpoint = (existing.get('checkpoint') or {}) if existing else {}
+    checkpoint.setdefault('completed_indices', [])
+    checkpoint.setdefault('raw_candidates', [])
+    checkpoint.setdefault('total_chunks', 0)
+
+    concurrency = _parse_pos_int(concurrency, 1)
+    batch_size = _parse_pos_int(batch_size, 3000, min_val=100)
+    norm_lang = normalize_output_language(output_language)
+
+    cancel_event = (existing.get('cancel_event') if existing else None) or threading.Event()
+    cancel_event.clear()
+
+    prev_done = len(checkpoint.get('completed_indices', []))
+    prev_total = checkpoint.get('total_chunks') or (100 if not resume else prev_done)
+    init_progress = {
+        'current': prev_done,
+        'total': prev_total,
+        'percent': int((prev_done / prev_total) * 100) if prev_total else 0,
+        'found': len(checkpoint.get('raw_candidates', [])),
+        'message': f'恢復提取術語 ({prev_done}/{prev_total})...' if resume else '準備中...',
+    }
+
+    tasks[task_id] = {
+        'stage': 'extract',
+        'user_uid': user_uid,
+        'project_id': project_id,
+        'status': 'running' if resume else 'processing',
+        'cancel_event': cancel_event,
+        'progress': init_progress,
+        'result': existing.get('result') if existing else None,
+        'error': None,
+        'params': {
+            'files': list(files),
+            'project_id': project_id,
+            'custom_prompt': custom_prompt,
+            'output_language': norm_lang,
+            'concurrency': concurrency,
+            'batch_size': batch_size,
+        },
+        'checkpoint': checkpoint,
+    }
+
+    def extract_task():
+        try:
+            from glossary_extractor_llm import extract_glossary_with_llm
+
+            def progress_callback(prog):
+                tasks[task_id]['progress'] = prog
+
+            sig_params = inspect.signature(extract_glossary_with_llm).parameters
+            kwargs = {'callback': progress_callback}
+            if 'should_stop' in sig_params:
+                kwargs['should_stop'] = cancel_event.is_set
+            if 'skip_indices' in sig_params:
+                kwargs['skip_indices'] = list(checkpoint.get('completed_indices', []))
+            if 'initial_candidates' in sig_params:
+                kwargs['initial_candidates'] = list(checkpoint.get('raw_candidates', []))
+            if 'checkpoint_out' in sig_params:
+                kwargs['checkpoint_out'] = checkpoint
+            if 'custom_prompt' in sig_params:
+                kwargs['custom_prompt'] = custom_prompt
+            if 'concurrency' in sig_params:
+                kwargs['concurrency'] = concurrency
+            if 'batch_size' in sig_params:
+                kwargs['batch_size'] = batch_size
+            if 'output_language' in sig_params:
+                kwargs['output_language'] = norm_lang
+
+            glossary = extract_glossary_with_llm(
+                files,
+                api_key,
+                base_url,
+                model,
+                **kwargs,
+            )
+
+            if user_uid and glossary:
+                db.save_glossary(user_uid, project_id, glossary, replace=True)
+
+            if cancel_event.is_set():
+                prev_prog = tasks[task_id].get('progress') or {}
+                done = len(checkpoint.get('completed_indices', [])) or prev_prog.get('current', 0)
+                total = checkpoint.get('total_chunks') or prev_prog.get('total', done)
+                tasks[task_id]['status'] = 'stopped'
+                tasks[task_id]['result'] = glossary
+                tasks[task_id]['progress'] = {
+                    'current': done,
+                    'total': total,
+                    'percent': int((done / total) * 100) if total else 0,
+                    'found': len(glossary),
+                    'message': f'已手動停止（已完成 {done}/{total}，已保留目前進度）',
+                }
+                return
+
+            print(f"Extraction completed. Found {len(glossary)} terms")
+
+            tasks[task_id]['status'] = 'completed'
+            tasks[task_id]['result'] = glossary
+            total_chunks = checkpoint.get('total_chunks') or len(glossary)
+            tasks[task_id]['progress'] = {
+                'current': total_chunks,
+                'total': total_chunks,
+                'percent': 100,
+                'found': len(glossary),
+                'message': f'提取完成，共 {len(glossary)} 個術語',
+            }
+
+        except Exception as e:
+            print(f"Error during extraction: {str(e)}")
+            import traceback
+            traceback.print_exc()
+            tasks[task_id]['status'] = 'error'
+            tasks[task_id]['error'] = str(e)
+
+    thread = threading.Thread(target=extract_task)
+    thread.daemon = True
+    thread.start()
+
+
+@glossary_bp.route('/api/extract_glossary', methods=['POST'])
+@rate_limit
+def extract_glossary():
+    """Start a glossary extraction task (async, with real per-batch progress callbacks)"""
+    from routes.translate_bp import _resume_in_memory_or_project_task
+
+    print("=== Extract Glossary API Called ===")
+
+    data = request.get_json(silent=True) or {}
+    resume_id = (data.get('resume_task_id') or '').strip()
+    if resume_id:
+        return _resume_in_memory_or_project_task(resume_id, data)
+
+    task_id = data.get('task_id') or f'extract_{int(time.time() * 1000)}'
+    project_id = data.get('project_id')
+    user_uid = g.current_user['uid'] if g.current_user else None
+
+    project_row = None
+    if project_id:
+        if not user_uid:
+            return jsonify({'status': 'error', 'error': 'Unauthorized'}), 401
+        ownership = db.check_project_ownership(project_id, user_uid)
+        if ownership == 'forbidden':
+            return jsonify({'status': 'error', 'error': '無權訪問該專案'}), 403
+        if ownership == 'not_found':
+            if not data.get('files'):
+                return jsonify({'status': 'error', 'error': '專案不存在'}), 404
+            project_id = None
+        else:
+            project_row = db.get_project(project_id, user_uid=user_uid)
+
+    files = [f for f in (data.get('files') or []) if f]
+    if not files and project_row:
+        saved_path = (project_row.get('meta') or {}).get('file_path')
+        if saved_path:
+            files = [saved_path]
+    api_key, base_url, model = _resolve_llm_config(data, user_uid=user_uid, role='extract')
+    custom_prompt = _resolve_prompt(data, user_uid=user_uid, category='glossary')
+    output_language = normalize_output_language(data.get('output_language', 'zh-HK'))
+    concurrency = _parse_pos_int(data.get('concurrency', data.get('max_workers')), 1)
+    batch_size = _parse_pos_int(data.get('batch_size', data.get('chunk_size')), 3000, min_val=100)
+
+    if not files:
+        return jsonify({'status': 'error', 'error': '沒有文件'}), 400
+
+    if not api_key:
+        err = 'API key required in guest mode' if not user_uid else '需要 API Key'
+        return jsonify({'status': 'error', 'error': err}), 400
+
+    if not base_url.startswith('http'):
+        return jsonify({'status': 'error', 'error': 'API URL 格式錯誤（應以 http 開頭）'}), 400
+
+    for filepath in files:
+        if not os.path.exists(filepath):
+            return jsonify({'status': 'error', 'error': f'文件不存在: {os.path.basename(filepath)}'}), 400
+
+        if os.path.getsize(filepath) == 0:
+            return jsonify({'status': 'error', 'error': f'文件為空: {os.path.basename(filepath)}'}), 400
+
+    _start_extract_task(
+        task_id=task_id,
+        files=files,
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+        custom_prompt=custom_prompt,
+        output_language=output_language,
+        concurrency=concurrency,
+        batch_size=batch_size,
+        user_uid=user_uid,
+        project_id=project_id,
+        resume=False,
+    )
+
+    return jsonify({'status': 'success', 'task_id': task_id})
+
+
+def _preserve_glossary_metadata(converted_glossary, source_glossary):
+    """Preserve frequency, category, contexts, and structured review fields after Traditional/Simplified conversion."""
+    by_src = {}
+    for t in source_glossary or []:
+        src = (t.get('src') or t.get('source') or '').strip()
+        if src and src not in by_src:
+            by_src[src] = t
+
+    out = []
+    for item in converted_glossary or []:
+        src = (item.get('src') or item.get('source') or '').strip()
+        orig = by_src.get(src, {})
+        merged = dict(orig)
+        merged.update(item)
+        cat = item.get('info') or orig.get('category') or orig.get('info') or ''
+        merged['info'] = cat
+        merged['category'] = cat
+        if 'frequency' in orig:
+            merged['frequency'] = orig['frequency']
+        if 'contexts' in orig:
+            merged['contexts'] = list(orig.get('contexts') or [])[:10]
+        for field in ('review_action', 'review_reason', 'original_translation', 'sibling_note', 'approved'):
+            if field in orig and field not in item:
+                merged[field] = orig[field]
+        out.append(merged)
+    return out
+
+
+def _enrich_glossary_contexts(glossary, file_paths=None):
+    """Enrich glossary entries with book-wide frequency and up to 10 diverse source contexts without dropping terms."""
+    valid_paths = [fp for fp in (file_paths or []) if fp and os.path.exists(fp)]
+    if not valid_paths or not glossary:
+        return glossary
+    try:
+        from glossary_review_engine import extract_text_chunks_from_file, recount_glossary_entries
+    except ImportError:
+        from glossary.glossary_review_engine import extract_text_chunks_from_file, recount_glossary_entries
+
+    chunks = []
+    for fp in valid_paths:
+        chunks.extend(extract_text_chunks_from_file(fp))
+    if not chunks:
+        return glossary
+    return recount_glossary_entries(glossary, chunks, max_contexts=10, max_chars=200, drop_zero=False)
+
+
+def _start_review_task(
+    task_id,
+    glossary,
+    api_key,
+    base_url,
+    model,
+    novel_background='',
+    custom_prompt='',
+    output_language='zh-HK',
+    concurrency=1,
+    batch_size=10,
+    user_uid=None,
+    project_id=None,
+    resume=False,
+    source_files=None,
+):
+    """Launch or resume a glossary review task preserving batch checkpoints."""
+    existing = tasks.get(task_id) if resume else None
+    checkpoint = (existing.get('checkpoint') or {}) if existing else {}
+    checkpoint.setdefault('reviewed_indices', [])
+    checkpoint.setdefault('reviewed_terms', [])
+    checkpoint.setdefault('modifications', [])
+    checkpoint.setdefault('total', len(glossary))
+
+    norm_lang = normalize_output_language(output_language)
+    concurrency = _parse_pos_int(concurrency, 1)
+    batch_size = _parse_pos_int(batch_size, 10)
+
+    cancel_event = (existing.get('cancel_event') if existing else None) or threading.Event()
+    cancel_event.clear()
+
+    prev_done = len(checkpoint.get('reviewed_indices', []))
+    prev_total = checkpoint.get('total') or len(glossary)
+
+    tasks[task_id] = {
+        'stage': 'review',
+        'user_uid': user_uid,
+        'project_id': project_id,
+        'status': 'running' if resume else 'processing',
+        'cancel_event': cancel_event,
+        'progress': {
+            'current': prev_done,
+            'total': prev_total,
+            'percent': int((prev_done / prev_total) * 100) if prev_total else 0,
+            'message': f'恢復校對術語 ({prev_done}/{prev_total})...' if resume else '準備中...',
+        },
+        'result': existing.get('result') if existing else None,
+        'error': None,
+        'params': {
+            'glossary': list(glossary),
+            'novel_background': novel_background,
+            'custom_prompt': custom_prompt,
+            'output_language': norm_lang,
+            'concurrency': concurrency,
+            'batch_size': batch_size,
+            'project_id': project_id,
+            'source_files': list(source_files or []),
+        },
+        'checkpoint': checkpoint,
+    }
+
+    def review_task():
+        try:
+            from glossary_review_engine import GlossaryReviewEngine
+            from traditional_converter import s2t_glossary, unified_glossary
+
+            def progress_callback(prog):
+                tasks[task_id]['progress'] = prog
+
+            enriched_glossary = list(glossary)
+            files_for_ctx = list(source_files or [])
+            if not files_for_ctx and user_uid and project_id:
+                proj = db.get_project(project_id, user_uid=user_uid)
+                fp = (proj.get('meta') or {}).get('file_path') if proj else None
+                if fp:
+                    files_for_ctx = [fp]
+
+            needs_enrich = any(
+                len(t.get('contexts') or []) == 0 or int(t.get('frequency') or 1) <= 1
+                for t in enriched_glossary
+            )
+            if files_for_ctx and needs_enrich and not resume:
+                tasks[task_id]['progress'] = {
+                    'current': 0,
+                    'total': len(enriched_glossary),
+                    'percent': 0,
+                    'message': '正在掃描原文語境與詞頻...',
+                }
+                enriched_glossary = _enrich_glossary_contexts(enriched_glossary, files_for_ctx)
+
+            client = _build_openai_client(api_key, base_url)
+            engine_kwargs = {
+                'should_stop': cancel_event.is_set,
+                'custom_prompt': custom_prompt,
+            }
+            if 'output_language' in inspect.signature(GlossaryReviewEngine.__init__).parameters:
+                engine_kwargs['output_language'] = norm_lang
+            engine = GlossaryReviewEngine(client, model, **engine_kwargs)
+
+            sig_params = inspect.signature(engine.first_round_review).parameters
+            kwargs = {
+                'callback': progress_callback,
+                'should_stop': cancel_event.is_set,
+            }
+            if 'skip_indices' in sig_params:
+                kwargs['skip_indices'] = list(checkpoint.get('reviewed_indices', []))
+            if 'initial_reviewed' in sig_params:
+                kwargs['initial_reviewed'] = list(checkpoint.get('reviewed_terms', []))
+            if 'initial_modifications' in sig_params:
+                kwargs['initial_modifications'] = list(checkpoint.get('modifications', []))
+            if 'checkpoint_out' in sig_params:
+                kwargs['checkpoint_out'] = checkpoint
+            if 'output_language' in sig_params:
+                kwargs['output_language'] = norm_lang
+            if 'batch_size' in sig_params:
+                kwargs['batch_size'] = batch_size
+            if 'concurrency' in sig_params:
+                kwargs['concurrency'] = concurrency
+
+            reviewed_glossary, _ = engine.first_round_review(
+                enriched_glossary,
+                novel_background,
+                **kwargs,
+            )
+
+            # Never silently delete "drop" items: preserve all items with review_action & review_reason
+            if norm_lang == 'simplified':
+                converted = s2t_glossary(reviewed_glossary, to_simplified=True)
+            else:
+                converted = unified_glossary(reviewed_glossary, target_lang=norm_lang)
+            final_glossary = _preserve_glossary_metadata(converted, reviewed_glossary)
+
+            kept_count = sum(1 for t in final_glossary if (t.get('review_action') or 'keep') == 'keep')
+            modified_count = sum(1 for t in final_glossary if t.get('review_action') == 'modify')
+            drop_suggested_count = sum(1 for t in final_glossary if t.get('review_action') == 'drop')
+
+            if user_uid and final_glossary:
+                db.save_glossary(user_uid, project_id, final_glossary, replace=True)
+
+            if cancel_event.is_set():
+                prev_prog = tasks[task_id].get('progress') or {}
+                done = len(checkpoint.get('reviewed_indices', [])) or prev_prog.get('current', len(reviewed_glossary))
+                total = len(enriched_glossary)
+                tasks[task_id]['status'] = 'stopped'
+                tasks[task_id]['result'] = {
+                    'glossary': final_glossary,
+                    'original_count': len(enriched_glossary),
+                    'reviewed_count': len(final_glossary),
+                    'deleted_count': 0,
+                    'kept_count': kept_count,
+                    'modified_count': modified_count,
+                    'drop_suggested_count': drop_suggested_count,
+                }
+                tasks[task_id]['progress'] = {
+                    'current': done,
+                    'total': total,
+                    'percent': int((done / total) * 100) if total else 0,
+                    'message': f'已手動停止（已完成 {done}/{total}，已保留目前進度）',
+                }
+                return
+
+            tasks[task_id]['status'] = 'completed'
+            tasks[task_id]['result'] = {
+                'glossary': final_glossary,
+                'original_count': len(enriched_glossary),
+                'reviewed_count': len(final_glossary),
+                'deleted_count': 0,
+                'kept_count': kept_count,
+                'modified_count': modified_count,
+                'drop_suggested_count': drop_suggested_count,
+            }
+            tasks[task_id]['progress'] = {
+                'current': len(enriched_glossary),
+                'total': len(enriched_glossary),
+                'percent': 100,
+                'fixed': modified_count + drop_suggested_count,
+                'message': '校對完成！',
+            }
+
+        except Exception as e:
+            print(f"Error during review: {str(e)}")
+            import traceback
+            traceback.print_exc()
+            tasks[task_id]['status'] = 'error'
+            tasks[task_id]['error'] = str(e)
+
+    thread = threading.Thread(target=review_task)
+    thread.daemon = True
+    thread.start()
+
+
+@glossary_bp.route('/api/review_glossary', methods=['POST'])
+@rate_limit
+def review_glossary():
+    """Start a glossary review task (async, with real per-batch progress callbacks)"""
+    from routes.translate_bp import _resume_in_memory_or_project_task
+
+    data = request.get_json(silent=True) or {}
+    resume_id = (data.get('resume_task_id') or '').strip()
+    if resume_id:
+        return _resume_in_memory_or_project_task(resume_id, data)
+
+    task_id = data.get('task_id') or f'review_{int(time.time() * 1000)}'
+    project_id = data.get('project_id')
+    user_uid = g.current_user['uid'] if g.current_user else None
+
+    project_row = None
+    if project_id:
+        if not user_uid:
+            return jsonify({'status': 'error', 'error': 'Unauthorized'}), 401
+        ownership = db.check_project_ownership(project_id, user_uid)
+        if ownership == 'forbidden':
+            return jsonify({'status': 'error', 'error': '無權訪問該專案'}), 403
+        if ownership == 'not_found':
+            project_id = None
+        else:
+            project_row = db.get_project(project_id, user_uid=user_uid)
+
+    glossary = data.get('glossary', [])
+    source_files = [f for f in (data.get('files') or []) if f]
+    if not source_files and project_row:
+        saved_path = (project_row.get('meta') or {}).get('file_path')
+        if saved_path:
+            source_files = [saved_path]
+
+    api_key, base_url, model = _resolve_llm_config(data, user_uid=user_uid, role='review')
+    custom_prompt = _resolve_prompt(data, user_uid=user_uid, category='glossary')
+    novel_background = data.get('novel_background', '')
+    output_language = normalize_output_language(data.get('output_language', 'zh-HK'))
+    concurrency = _parse_pos_int(data.get('concurrency', data.get('max_workers')), 1)
+    batch_size = _parse_pos_int(data.get('batch_size'), 10)
+
+    if not api_key:
+        err = 'API key required in guest mode' if not user_uid else '需要 API Key'
+        return jsonify({'status': 'error', 'error': err}), 400
+
+    if not glossary:
+        return jsonify({'status': 'error', 'error': '術語表為空'}), 400
+
+    _start_review_task(
+        task_id=task_id,
+        glossary=glossary,
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+        novel_background=novel_background,
+        custom_prompt=custom_prompt,
+        output_language=output_language,
+        concurrency=concurrency,
+        batch_size=batch_size,
+        user_uid=user_uid,
+        project_id=project_id,
+        resume=False,
+        source_files=source_files,
+    )
+
+    return jsonify({'status': 'success', 'task_id': task_id})
+
+
+@glossary_bp.route('/api/glossary/recount', methods=['POST'])
+def recount_glossary_route():
+    """Recount book-wide frequencies and extract up to 10 diverse contexts for an existing glossary."""
+    data = request.get_json(silent=True) or {}
+    user_uid = g.current_user['uid'] if g.current_user else None
+    project_id = data.get('project_id')
+    project_row = None
+
+    if project_id:
+        if not user_uid:
+            return jsonify({'status': 'error', 'error': 'Unauthorized'}), 401
+        ownership = db.check_project_ownership(project_id, user_uid)
+        if ownership == 'not_found':
+            return jsonify({'status': 'error', 'error': '專案不存在'}), 404
+        if ownership == 'forbidden':
+            return jsonify({'status': 'error', 'error': '無權訪問該專案'}), 403
+        project_row = db.get_project(project_id, user_uid=user_uid)
+
+    glossary = data.get('glossary')
+    if glossary is None and user_uid and project_id:
+        glossary = db.to_translator_glossary(db.get_glossary(user_uid, project_id))
+
+    if not glossary:
+        return jsonify({'status': 'success', 'glossary': [], 'count': 0})
+
+    file_paths = [f for f in (data.get('files') or []) if f]
+    if not file_paths and project_row:
+        saved_path = (project_row.get('meta') or {}).get('file_path')
+        if saved_path:
+            file_paths = [saved_path]
+
+    recounted = _enrich_glossary_contexts(glossary, file_paths)
+    if user_uid and project_id and recounted:
+        db.save_glossary(user_uid, project_id, recounted, replace=True)
+
+    return jsonify({
+        'status': 'success',
+        'glossary': recounted,
+        'count': len(recounted),
+    })
+
+
+@glossary_bp.route('/api/glossary-review-round1', methods=['POST'])
+@rate_limit
+def glossary_review_round1():
+    """Round 1 review: basic check"""
+    data = request.get_json(silent=True) or {}
+    glossary = data.get('glossary', [])
+    novel_background = data.get('novel_background', '')
+    user_uid = g.current_user['uid'] if g.current_user else None
+    api_key, base_url, model = _resolve_llm_config(data, user_uid=user_uid, role='review')
+    output_language = normalize_output_language(data.get('output_language', 'zh-HK'))
+    concurrency = _parse_pos_int(data.get('concurrency', data.get('max_workers')), 1)
+    batch_size = _parse_pos_int(data.get('batch_size'), 10)
+
+    if not glossary or not api_key:
+        err = 'API key required in guest mode' if not user_uid and not api_key else '缺少必要參數或 API Key'
+        return jsonify({'status': 'error', 'error': err}), 400
+
+    try:
+        from glossary_review_engine import GlossaryReviewEngine
+        from traditional_converter import s2t_glossary, unified_glossary
+
+        client = _build_openai_client(api_key, base_url)
+        engine_kwargs = {}
+        if 'output_language' in inspect.signature(GlossaryReviewEngine.__init__).parameters:
+            engine_kwargs['output_language'] = output_language
+        engine = GlossaryReviewEngine(client, model, **engine_kwargs)
+
+        def progress_callback(prog):
+            pass
+
+        r1_params = inspect.signature(engine.first_round_review).parameters
+        r1_kwargs = {'callback': progress_callback}
+        if 'batch_size' in r1_params:
+            r1_kwargs['batch_size'] = batch_size
+        if 'concurrency' in r1_params:
+            r1_kwargs['concurrency'] = concurrency
+        reviewed_glossary, modifications = engine.first_round_review(
+            glossary, novel_background, **r1_kwargs
+        )
+
+        if output_language == 'simplified':
+            converted = s2t_glossary(reviewed_glossary, to_simplified=True)
+        else:
+            converted = unified_glossary(reviewed_glossary, target_lang=output_language)
+        final_glossary = _preserve_glossary_metadata(converted, reviewed_glossary)
+
+        kept_count = sum(1 for t in final_glossary if (t.get('review_action') or 'keep') == 'keep')
+        modified_count = sum(1 for t in final_glossary if t.get('review_action') == 'modify')
+        drop_suggested_count = sum(1 for t in final_glossary if t.get('review_action') == 'drop')
+
+        return jsonify({
+            'status': 'success',
+            'reviewed_glossary': final_glossary,
+            'modifications': modifications,
+            'kept_count': kept_count,
+            'modified_count': modified_count,
+            'drop_suggested_count': drop_suggested_count,
+        })
+
+    except Exception as e:
+        return jsonify({'status': 'error', 'error': str(e)}), 500
+
+
+@glossary_bp.route('/api/glossary-review-round2', methods=['POST'])
+@rate_limit
+def glossary_review_round2():
+    """Round 2 review: consistency check"""
+    data = request.get_json(silent=True) or {}
+    glossary = data.get('glossary', [])
+    novel_background = data.get('novel_background', '')
+    user_uid = g.current_user['uid'] if g.current_user else None
+    api_key, base_url, model = _resolve_llm_config(data, user_uid=user_uid, role='review')
+    output_language = data.get('output_language', 'traditional')
+
+    if not glossary or not api_key:
+        err = 'API key required in guest mode' if not user_uid and not api_key else '缺少必要參數或 API Key'
+        return jsonify({'status': 'error', 'error': err}), 400
+
+    try:
+        from glossary_review_engine import GlossaryReviewEngine
+        from traditional_converter import s2t_glossary, unified_glossary
+
+        client = _build_openai_client(api_key, base_url)
+        engine = GlossaryReviewEngine(client, model)
+
+        def progress_callback(prog):
+            pass
+
+        final_glossary, modifications = engine.second_round_review(
+            glossary, novel_background, callback=progress_callback
+        )
+
+        if output_language == 'traditional':
+            final_glossary = unified_glossary(final_glossary)
+        elif output_language == 'simplified':
+            final_glossary = s2t_glossary(final_glossary, to_simplified=True)
+
+        return jsonify({
+            'status': 'success',
+            'final_glossary': final_glossary,
+            'modifications': modifications,
+        })
+
+    except Exception as e:
+        return jsonify({'status': 'error', 'error': str(e)}), 500
+
+
+@glossary_bp.route('/api/glossary-apply-manual-edits', methods=['POST'])
+def glossary_apply_manual_edits():
+    """Apply manual edits"""
+    data = request.json
+    glossary = data.get('glossary', [])
+    edits = data.get('edits', [])
+
+    if not glossary or not edits:
+        return jsonify({'status': 'error', 'error': '缺少必要參數'}), 400
+
+    try:
+        from glossary_review_engine import GlossaryReviewEngine
+
+        engine = GlossaryReviewEngine(None, None)
+        updated_glossary, manual_modifications = engine.apply_manual_edits(
+            glossary, edits
+        )
+
+        return jsonify({
+            'status': 'success',
+            'updated_glossary': updated_glossary,
+            'manual_modifications': manual_modifications,
+        })
+
+    except Exception as e:
+        return jsonify({'status': 'error', 'error': str(e)}), 500
+
+
+@glossary_bp.route('/api/glossary/unify-names', methods=['POST'])
+@rate_limit
+def unify_glossary_names_route():
+    """Standalone related-name clustering + one-shot AI unification proposals."""
+    data = request.get_json(silent=True) or {}
+    glossary = data.get('glossary', [])
+    project_id = data.get('project_id')
+    output_language = normalize_output_language(data.get('output_language', 'zh-HK'))
+    batch_size = _parse_pos_int(data.get('batch_size', data.get('chunk_size')), 30)
+    concurrency = _parse_pos_int(data.get('concurrency', data.get('max_workers')), 1)
+    user_uid = g.current_user['uid'] if g.current_user else None
+
+    if not isinstance(glossary, list) or not glossary:
+        return jsonify({'success': False, 'status': 'error', 'error': '缺少術語表'}), 400
+
+    if project_id:
+        if not user_uid:
+            return jsonify({'success': False, 'status': 'error', 'error': 'Unauthorized'}), 401
+        ownership = db.check_project_ownership(project_id, user_uid)
+        if ownership == 'not_found':
+            return jsonify({'success': False, 'status': 'error', 'error': '專案不存在'}), 404
+        if ownership == 'forbidden':
+            return jsonify({'success': False, 'status': 'error', 'error': '無權訪問該專案'}), 403
+
+    api_key, base_url, model = _resolve_llm_config(data, user_uid=user_uid, role='review')
+    if not api_key:
+        err = 'API key required in guest mode' if not user_uid else '缺少必要參數或 API Key'
+        return jsonify({'success': False, 'status': 'error', 'error': err}), 400
+
+    try:
+        try:
+            from name_unifier import find_related_name_clusters, unify_related_names
+        except ImportError:
+            from glossary.name_unifier import find_related_name_clusters, unify_related_names
+
+        clusters_preview = find_related_name_clusters(glossary)
+        if not clusters_preview:
+            return jsonify({
+                'success': True,
+                'cluster_count': 0,
+                'proposals': [],
+                'message': '未偵測到需要檢查的關聯詞群或撞名衝突',
+            })
+
+        # Enrich missing contexts (up to 5) for clustered terms when a saved project or file path is provided
+        enriched_glossary = list(glossary)
+        clustered_sources = {
+            e['src']
+            for c in clusters_preview
+            for e in c.get('entries', [])
+        }
+        needs_ctx = [
+            t for t in enriched_glossary
+            if (t.get('src') or t.get('source') or '').strip() in clustered_sources
+            and len(t.get('contexts') or []) == 0
+        ]
+        if needs_ctx:
+            file_paths = [fp for fp in (data.get('files') or []) if isinstance(fp, str) and fp and os.path.exists(fp)]
+            if not file_paths and user_uid and project_id:
+                proj = db.get_project(project_id, user_uid=user_uid)
+                fp = (proj.get('meta') or {}).get('file_path') if proj else None
+                if fp and os.path.exists(fp):
+                    file_paths = [fp]
+            if file_paths:
+                ctx_enriched = _enrich_glossary_contexts(needs_ctx, file_paths)
+                by_src = {(t.get('src') or t.get('source') or '').strip(): t for t in ctx_enriched}
+                merged_list = []
+                for t in enriched_glossary:
+                    s = (t.get('src') or t.get('source') or '').strip()
+                    if s in by_src and len(t.get('contexts') or []) == 0:
+                        copy_t = dict(t)
+                        copy_t['contexts'] = list(by_src[s].get('contexts') or [])[:5]
+                        merged_list.append(copy_t)
+                    else:
+                        merged_list.append(t)
+                enriched_glossary = merged_list
+
+        client = _build_openai_client(api_key, base_url)
+        unify_params = inspect.signature(unify_related_names).parameters
+        unify_kwargs = {
+            'client': client,
+            'model': model,
+            'output_language': output_language,
+            'chunk_size': batch_size,
+        }
+        if 'concurrency' in unify_params:
+            unify_kwargs['concurrency'] = concurrency
+        result = unify_related_names(enriched_glossary, **unify_kwargs)
+        return jsonify({
+            'success': True,
+            'cluster_count': result['cluster_count'],
+            'proposals': result['proposals'],
+            'message': result['message'],
+        })
+    except Exception as e:
+        return jsonify({'success': False, 'status': 'error', 'error': str(e)}), 500
+
+
+@glossary_bp.route('/api/glossary-unify-traditional', methods=['POST'])
+def glossary_unify_traditional():
+    """Unify the glossary to Traditional Chinese"""
+    data = request.json
+    glossary = data.get('glossary', [])
+
+    if not glossary:
+        return jsonify({'status': 'error', 'error': '缺少術語表'}), 400
+
+    try:
+        from traditional_converter import check_mixed_chars, unified_glossary
+
+        unified = unified_glossary(glossary)
+
+        fixed_terms = []
+        for orig, unif in zip(glossary, unified):
+            if orig.get('dst') != unif.get('dst') or orig.get('info') != unif.get('info'):
+                mixed_info = check_mixed_chars(orig.get('dst', ''))
+                fixed_terms.append({
+                    'src': orig['src'],
+                    'original_dst': orig.get('dst', ''),
+                    'unified_dst': unif.get('dst', ''),
+                    'simplified_chars': mixed_info.get('simplified_chars', []),
+                })
+
+        return jsonify({
+            'status': 'success',
+            'unified_glossary': unified,
+            'fixed_count': len(fixed_terms),
+            'fixed_terms': fixed_terms,
+        })
+
+    except Exception as e:
+        return jsonify({'status': 'error', 'error': str(e)}), 500
+
+
+@glossary_bp.route('/api/glossary', methods=['GET', 'PUT'])
+def api_global_glossary():
+    user_uid = g.current_user['uid']
+    if request.method == 'GET':
+        rows = db.get_glossary(user_uid, None)
+        return jsonify({
+            'status': 'success',
+            'glossary': db.to_translator_glossary(rows),
+        })
+    data = request.get_json(silent=True) or {}
+    entries = data.get('glossary', [])
+    saved = db.save_glossary(user_uid, None, entries, replace=True)
+    return jsonify({
+        'status': 'success',
+        'glossary': db.to_translator_glossary(saved),
+        'count': len(saved),
+    })

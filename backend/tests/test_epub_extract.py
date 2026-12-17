@@ -16,79 +16,60 @@ def test_epub_parsing(epub_path):
     print("=" * 60)
 
     # 1. Check whether the file exists
-    if not os.path.exists(epub_path):
-        print(f"❌ 文件不存在: {epub_path}")
-        return False
+    assert os.path.exists(epub_path), f"文件不存在: {epub_path}"
 
     file_size = os.path.getsize(epub_path)
     print(f"✓ 文件大小: {file_size} bytes")
 
     # 2. Test the EPUB parser
-    try:
-        from enhanced_epub_parser import EnhancedEPUBParser
-        print("✓ EnhancedEPUBParser 導入成功")
+    from enhanced_epub_parser import EnhancedEPUBParser
+    print("✓ EnhancedEPUBParser 導入成功")
 
-        parser = EnhancedEPUBParser()
-        nodes = parser.extract_text_from_epub(epub_path)
+    parser = EnhancedEPUBParser()
+    nodes = parser.extract_text_from_epub(epub_path)
 
-        print(f"✓ 提取到 {len(nodes)} 個節點")
+    print(f"✓ 提取到 {len(nodes)} 個節點")
+    assert len(nodes) > 0, "沒有提取到任何文本節點"
 
-        if nodes:
-            print("\n前 3 個節點:")
-            for i, node in enumerate(nodes[:3]):
-                text_preview = node['text'][:50] + ('...' if len(node['text']) > 50 else '')
-                print(f"  [{i}] {node['file']} - {text_preview}")
-
-            total_chars = sum(len(n['text']) for n in nodes)
-            print(f"\n總字符數: {total_chars}")
-        else:
-            print("⚠️  沒有提取到任何文本節點")
-            return False
-
-        return True
-
-    except Exception as e:
-        print(f"❌ EPUB 解析失敗: {e}")
-        import traceback
-        traceback.print_exc()
-        return False
+    total_chars = sum(len(n['text']) for n in nodes)
+    print(f"\n總字符數: {total_chars}")
+    assert total_chars > 0
 
 
-def test_glossary_extraction(epub_path, api_key):
-    """Test glossary term extraction"""
-    print("\n" + "=" * 60)
-    print("測試術語提取")
-    print("=" * 60)
+def test_glossary_extraction(epub_path, monkeypatch):
+    """Test glossary term extraction offline using a mocked OpenAI client."""
+    import json
+    from types import SimpleNamespace
+    import openai
+    import glossary_extractor_llm as gel
 
-    try:
-        from glossary_extractor_llm import extract_glossary_with_llm
+    fake_payload = json.dumps([
+        {"src": "노아 레온하르트", "dst": "諾亞·萊因哈特", "info": "主角"},
+        {"src": "에테르 탑", "dst": "乙太之塔", "info": "地名"},
+    ], ensure_ascii=False)
 
-        print(f"API Key: {api_key[:10]}...{api_key[-5:]}")
+    class FakeCompletions:
+        def create(self, **kwargs):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=fake_payload))]
+            )
 
-        glossary = extract_glossary_with_llm(
-            [epub_path],
-            api_key,
-            "https://api.deepseek.com",
-            "deepseek-chat",
-            callback=None
-        )
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(completions=FakeCompletions())
 
-        print(f"\n✓ 提取到 {len(glossary)} 個術語")
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
 
-        if glossary:
-            print("\n前 5 個術語:")
-            for i, term in enumerate(glossary[:5]):
-                print(f"  [{i+1}] {term['src']} → {term.get('dst', '')} ({term['frequency']}次)")
-        else:
-            print("⚠️  沒有提取到任何術語")
-
-        return glossary
-
-    except Exception as e:
-        print(f"❌ 術語提取失敗: {e}")
-        import traceback
-        traceback.print_exc()
-        return None
+    glossary = gel.extract_glossary_with_llm(
+        [epub_path],
+        "test-offline-key",
+        "https://api.deepseek.com",
+        "deepseek-chat",
+        callback=None,
+    )
+    assert isinstance(glossary, list)
+    assert len(glossary) >= 1
+    assert any(term.get("src") == "노아 레온하르트" for term in glossary)
 
 
 if __name__ == '__main__':

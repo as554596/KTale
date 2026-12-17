@@ -5,11 +5,153 @@ Optimizes token usage and translation quality.
 v2.0: added adaptive chunking and a dynamic glossary.
 """
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import os
+import random
+import re
+import threading
 import time
-from typing import List, Dict, Tuple, Callable
+from pathlib import Path
+from typing import Any, List, Dict, Tuple, Callable
 from quality_checker import QualityChecker
 from adaptive_chunker import AdaptiveChunker
+from epub_quality_report import (  # noqa: F401 - re-exported for backward compatibility
+    _strip_for_measure,
+    _normalize_glossary_entries,
+    evaluate_translation_quality,
+    build_quality_report_v2,
+    _collect_xhtml_text_nodes,
+    _iter_epub_chapter_hrefs,
+    _extract_epub_nodes,
+    generate_epub_quality_report,
+    apply_epub_quality_edits,
+)
+
+try:
+    from traditional_converter import get_language_prompt_guidance, normalize_output_language
+except ImportError:
+    from language.traditional_converter import get_language_prompt_guidance, normalize_output_language
+
+
+STAGE3_SYSTEM_PROMPT = (
+    "You are a professional literary translator specializing in fiction. "
+    "Translate accurately into natural target prose while strictly preserving formatting, paragraph order, and provided glossary terms. "
+    "Output strictly valid JSONLINE where each line is {\"index\": <int>, \"text\": \"<translation>\"}."
+)
+
+
+def get_stage3_system_prompt(target_lang: str = "zh-HK") -> str:
+    """Return a static per-job Stage 3 system prompt with zh-HK / zh-TW / simplified guidance."""
+    norm = normalize_output_language(target_lang)
+    guidance = get_language_prompt_guidance(norm, scope="translate")
+    return f"{STAGE3_SYSTEM_PROMPT}\n\n{guidance}"
+
+
+def _extract_http_status(exc: Exception) -> int:
+    code = getattr(exc, "status_code", None)
+    if isinstance(code, int):
+        return code
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        resp_code = getattr(resp, "status_code", None)
+        if isinstance(resp_code, int):
+            return resp_code
+    return 0
+
+
+def _parse_retry_after(exc: Exception) -> float:
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None) if resp is not None else None
+    if not headers:
+        return 0.0
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    if not raw:
+        return 0.0
+    try:
+        return max(0.0, min(float(str(raw).strip()), 30.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _is_retryable_exc(exc: Exception, status_code: int) -> bool:
+    if status_code == 429 or (500 <= status_code < 600):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in (
+        "timeout", "timed out", "connection", "rate limit", "too many requests",
+        "temporarily unavailable", "502", "503", "504", "429"
+    ))
+
+
+class _BatchChunkFlusher:
+    """Decouples worker threads from SQLite by batching completed chunk writes onto one writer thread."""
+
+    def __init__(
+        self,
+        db_mod,
+        project_id: str,
+        user_uid: str = None,
+        db_path: str = None,
+        flush_batch_size: int = 25,
+        flush_interval: float = 1.5,
+    ):
+        self.db_mod = db_mod
+        self.project_id = project_id
+        self.user_uid = user_uid
+        self.db_path = db_path
+        self.flush_batch_size = max(1, int(flush_batch_size))
+        self.flush_interval = max(0.1, float(flush_interval))
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._stop = False
+        self._chunks: List[Dict[str, Any]] = []
+        self._issues: List[Dict[str, Any]] = []
+        self._thread = threading.Thread(target=self._writer_loop, daemon=True)
+        self._thread.start()
+
+    def enqueue(self, chunk_rows: List[Dict[str, Any]], issue_rows: List[Dict[str, Any]] = None) -> None:
+        if not chunk_rows and not issue_rows:
+            return
+        with self._lock:
+            if chunk_rows:
+                self._chunks.extend(chunk_rows)
+            if issue_rows:
+                self._issues.extend(issue_rows)
+            should_wake = len(self._chunks) >= self.flush_batch_size
+        if should_wake:
+            self._wake.set()
+
+    def flush_once(self) -> None:
+        with self._lock:
+            if not self._chunks and not self._issues:
+                return
+            chunks_to_write = self._chunks
+            issues_to_write = self._issues
+            self._chunks = []
+            self._issues = []
+        self.db_mod.flush_translation_batch(
+            self.project_id,
+            chunks_to_write,
+            quality_issues=issues_to_write,
+            user_uid=self.user_uid,
+            db_path=self.db_path,
+        )
+
+    def _writer_loop(self) -> None:
+        while not self._stop:
+            self._wake.wait(timeout=self.flush_interval)
+            self._wake.clear()
+            try:
+                self.flush_once()
+            except Exception as e:
+                print(f"  ⚠️ 批次寫入 SQLite 警告: {e}")
+
+    def close(self) -> None:
+        self._stop = True
+        self._wake.set()
+        self._thread.join(timeout=10.0)
+        self.flush_once()
 
 
 class SmartTranslator:
@@ -26,12 +168,18 @@ class SmartTranslator:
     """
 
     def __init__(self, client, model, glossary_dict,
-                 chunk_size=25,
+                 chunk_size=15,
                  context_lines=3,
                  source_lang="ko", target_lang="zh",
                  custom_prompt="",
                  use_adaptive_chunking=True,
-                 use_dynamic_glossary=True):
+                 use_dynamic_glossary=True,
+                 max_workers=10,
+                 max_batch_chars=1800,
+                 glossary_notes=None,
+                 sibling_notes=None,
+                 glossary_entries=None,
+                 output_language=None):
         """
         Initialize the translator
 
@@ -46,18 +194,58 @@ class SmartTranslator:
             custom_prompt: custom prompt text
             use_adaptive_chunking: whether to use adaptive chunking
             use_dynamic_glossary: whether to use dynamic glossary filtering
+            max_workers: desired concurrency (clamped safely to >= 1)
+            max_batch_chars: soft character ceiling per batch (default 1800)
+            glossary_notes: optional {source: concise_note} mapping
+            sibling_notes: optional {source: sibling_note} mapping
+            glossary_entries: optional full glossary entry dicts containing src, dst, sibling_note
         """
         self.client = client
         self.model = model
-        self.glossary_dict = glossary_dict
+        self.glossary_dict = dict(glossary_dict or {})
+        self.glossary_notes = dict(glossary_notes or {})
+        self.sibling_notes = {
+            str(k): self._clean_sibling_note(v)
+            for k, v in (sibling_notes or {}).items()
+            if self._clean_sibling_note(v)
+        }
+        for entry in (glossary_entries or []):
+            if not isinstance(entry, dict):
+                continue
+            src = (entry.get("src") or entry.get("source") or entry.get("source_term") or "").strip()
+            dst = (entry.get("dst") or entry.get("translation") or entry.get("target_term") or "").strip()
+            if src and dst and src not in self.glossary_dict:
+                self.glossary_dict[src] = dst
+            sib = self._clean_sibling_note(entry.get("sibling_note"))
+            if src and sib:
+                self.sibling_notes[src] = sib
+        self.source_lang = source_lang
+        self.target_lang = target_lang
+        self._explicit_output_language = (
+            output_language is not None
+            or str(target_lang or "zh").strip().lower() not in ("", "zh")
+        )
+        self.output_language = normalize_output_language(output_language or target_lang)
         self.chunk_size = chunk_size
         self.context_lines = context_lines
         self.custom_prompt = custom_prompt
         self.use_adaptive_chunking = use_adaptive_chunking
         self.use_dynamic_glossary = use_dynamic_glossary
+        try:
+            self.max_workers = max(1, min(int(max_workers or 10), 900))
+        except (TypeError, ValueError):
+            self.max_workers = 10
+        self.max_batch_chars = max(200, int(max_batch_chars or 1800))
+        self._stats_lock = threading.Lock()
 
         # Quality checker
-        self.quality_checker = QualityChecker(source_lang, target_lang)
+        qc_target = (
+            "zh"
+            if str(target_lang or "zh").lower().startswith("zh")
+            or str(target_lang or "").lower() in ("traditional", "traditional_hk", "traditional_tw", "simplified")
+            else target_lang
+        )
+        self.quality_checker = QualityChecker(source_lang, qc_target)
 
         # Adaptive chunker
         if use_adaptive_chunking:
@@ -80,23 +268,64 @@ class SmartTranslator:
             "retried": 0,
             "failed": 0,
             "total_tokens": 0,
-            "glossary_filtered_count": 0  # New: number of glossary filter passes
+            "glossary_filtered_count": 0,  # New: number of glossary filter passes
+            "resumed_from_cache": 0
         }
+        self.stopped = False
 
     def translate_paragraphs(self, paragraphs: List[Dict],
-                            callback: Callable = None) -> List[Dict]:
+                            callback: Callable = None,
+                            project_id: str = None,
+                            user_uid: str = None,
+                            chapter_idx: int = 0,
+                            db_path: str = None,
+                            should_stop: Callable = None,
+                            initial_results: List[Dict] = None,
+                            checkpoint_out: Dict = None,
+                            ignore_cache: bool = False) -> List[Dict]:
         """
-        Translate a list of paragraphs (with quality checks and automatic retries)
+        Translate a list of paragraphs (with quality checks, automatic retries, and checkpointing)
 
         Args:
             paragraphs: [{text, index}, ...]
             callback: progress callback
+            project_id: optional SQLite project ID for checkpoint & resume
+            user_uid: optional owner Firebase UID for strict ownership checks
+            chapter_idx: chapter index for chunk checkpoint keys
+            db_path: optional SQLite DB path override
+            should_stop: optional callable returning True to stop cleanly
+            initial_results: optional completed items for in-memory guest/batch resume
+            checkpoint_out: optional dict updated incrementally with completed paragraphs
 
         Returns:
             List[Dict]: the translated paragraphs [{text, index, original, confidence}, ...]
         """
         self.stats["total_paragraphs"] = len(paragraphs)
+        self.stopped = False
         results = []
+        memory_cached = {
+            item['index']: item
+            for item in (initial_results or [])
+            if isinstance(item, dict) and item.get('text') and item.get('confidence', 0) > 0
+        }
+        if checkpoint_out is not None:
+            saved_map = checkpoint_out.setdefault('completed_paragraphs', {})
+            for k, v in memory_cached.items():
+                saved_map.setdefault(k, v)
+            checkpoint_out['total_paragraphs'] = len(paragraphs)
+
+        db_mod = None
+        completed_by_pos = {}
+        completed_by_hash = {}
+        if project_id:
+            try:
+                import db as db_mod  # noqa: N812
+            except ImportError:
+                from backend import db as db_mod  # noqa: N812
+            if not ignore_cache:
+                cached_map = db_mod.get_completed_chunks_map(project_id, user_uid=user_uid, db_path=db_path)
+                completed_by_pos = cached_map.get('by_pos', {})
+                completed_by_hash = cached_map.get('by_hash', {})
 
         # Use adaptive chunking or fixed chunking
         if self.use_adaptive_chunking and self.chunker:
@@ -117,34 +346,220 @@ class SmartTranslator:
                     'end': min(i + self.chunk_size, len(paragraphs))
                 })
 
-        # Translate each chunk
-        for chunk_info in chunks:
-            chunk = chunk_info['paragraphs']
-            context = chunk_info['context']
+        chunks = self._apply_char_ceiling(chunks, paragraphs, max_chars=self.max_batch_chars)
 
-            # Translate this chunk
-            translated_chunk = self._translate_chunk_with_retry(chunk, context)
-            results.extend(translated_chunk)
+        flusher = (
+            _BatchChunkFlusher(db_mod, project_id, user_uid=user_uid, db_path=db_path)
+            if (db_mod and project_id)
+            else None
+        )
+        chunk_cached_maps: Dict[int, Dict[int, Dict]] = {}
+        pending_jobs: List[Tuple[int, Dict, List[Dict], List[Dict]]] = []
 
-            # Update progress
-            self.stats["translated"] = len(results)
-            if callback:
+        try:
+            # 1. Resolve in-memory and DB cache hits upfront without per-chunk SQLite commits
+            cache_backfill_rows = []
+            for chunk_idx, chunk_info in enumerate(chunks):
+                chunk = chunk_info['paragraphs']
+                context = chunk_info['context']
+                cached_results = {}
+                pending_chunk = []
+
+                for p in chunk:
+                    mem_item = memory_cached.get(p['index'])
+                    if mem_item:
+                        cached_results[p['index']] = {
+                            "index": p['index'],
+                            "text": mem_item['text'],
+                            "original": p['text'],
+                            "confidence": mem_item.get('confidence', 1.0),
+                        }
+                        continue
+
+                    if db_mod and project_id:
+                        shash = db_mod.compute_source_hash(p['text'])
+                        cached = completed_by_pos.get((chapter_idx, p['index']))
+                        if not (cached and cached.get('source_hash') == shash and cached.get('translated_text')):
+                            cached = completed_by_hash.get(shash)
+                        if cached and cached.get('translated_text'):
+                            cached_results[p['index']] = {
+                                "index": p['index'],
+                                "text": cached['translated_text'],
+                                "original": p['text'],
+                                "confidence": 1.0,
+                            }
+                            if (chapter_idx, p['index']) not in completed_by_pos:
+                                cache_backfill_rows.append({
+                                    'chapter_idx': chapter_idx,
+                                    'chunk_idx': p['index'],
+                                    'source_text': p['text'],
+                                    'translated_text': cached['translated_text'],
+                                    'status': 'completed',
+                                    'source_hash': shash,
+                                })
+                        else:
+                            pending_chunk.append(p)
+                    else:
+                        pending_chunk.append(p)
+
+                if cached_results:
+                    with self._stats_lock:
+                        self.stats["resumed_from_cache"] += len(cached_results)
+                chunk_cached_maps[chunk_idx] = cached_results
+                if pending_chunk:
+                    pending_jobs.append((chunk_idx, chunk_info, pending_chunk, context))
+
+            if flusher and cache_backfill_rows:
+                flusher.enqueue(cache_backfill_rows)
+
+            chunk_newly_maps: Dict[int, Dict[int, Dict]] = {}
+            progress_lock = threading.Lock()
+            completed_para_count = sum(len(m) for m in chunk_cached_maps.values())
+            total_paras = len(paragraphs)
+
+            def _record_chunk_result(chunk_idx: int, chunk_info: Dict, pending_chunk: List[Dict], newly_translated: List[Dict]):
+                nonlocal completed_para_count
+                newly_map = {item['index']: item for item in newly_translated}
+                chunk_newly_maps[chunk_idx] = newly_map
+
+                if flusher and newly_translated:
+                    src_by_idx = {p['index']: p['text'] for p in pending_chunk}
+                    db_rows = []
+                    db_issues = []
+                    for item in newly_translated:
+                        idx = item['index']
+                        src_text = src_by_idx.get(idx, item.get('original', ''))
+                        conf = item.get('confidence', 1.0)
+                        status = 'failed' if conf == 0.0 else 'completed'
+                        db_rows.append({
+                            'chapter_idx': chapter_idx,
+                            'chunk_idx': idx,
+                            'source_text': src_text,
+                            'translated_text': item.get('text', ''),
+                            'status': status,
+                        })
+                        if conf < 0.7:
+                            db_issues.append({
+                                'chapter_idx': chapter_idx,
+                                'chunk_idx': idx,
+                                'issue_type': 'translation_failed' if conf == 0.0 else 'low_confidence',
+                                'severity': 'high' if conf == 0.0 else 'medium',
+                                'details': f'Paragraph #{idx + 1} confidence={conf:.2f}',
+                            })
+                    flusher.enqueue(db_rows, db_issues)
+
+                if checkpoint_out is not None:
+                    with progress_lock:
+                        saved_map = checkpoint_out.setdefault('completed_paragraphs', {})
+                        for item in newly_translated:
+                            if item.get('text') and item.get('confidence', 0) > 0:
+                                saved_map[item['index']] = item
+                        checkpoint_out['total_paragraphs'] = total_paras
+
+                with progress_lock:
+                    completed_para_count += len(newly_translated)
+                    done_now = min(total_paras, completed_para_count)
+                with self._stats_lock:
+                    self.stats["translated"] = done_now
+                    stats_snapshot = self.stats.copy()
+                if callback:
+                    callback({
+                        "current": done_now,
+                        "processed": done_now,
+                        "total": total_paras,
+                        "percent": int((done_now / total_paras) * 100) if total_paras else 100,
+                        "message": f"翻譯中 {done_now}/{total_paras}",
+                        "stats": stats_snapshot,
+                    })
+
+            def _run_job(job):
+                c_idx, c_info, p_chunk, ctx = job
+                if should_stop and should_stop():
+                    self.stopped = True
+                    return c_idx, c_info, p_chunk, []
+                newly = self._translate_chunk_with_retry(
+                    p_chunk, ctx, should_stop=should_stop
+                )
+                return c_idx, c_info, p_chunk, newly
+
+            # 2. Execute pending chunks: run preflight first (warms HTTP pool & honors early stop), then fan out at full concurrency
+            if self.max_workers > 1 and len(pending_jobs) > 1:
+                first_job = pending_jobs[0]
+                if should_stop and should_stop():
+                    self.stopped = True
+                else:
+                    c_idx, c_info, p_chunk, newly = _run_job(first_job)
+                    if newly:
+                        _record_chunk_result(c_idx, c_info, p_chunk, newly)
+                    if not (self.stopped or (should_stop and should_stop())):
+                        remaining_jobs = pending_jobs[1:]
+                        pool_size = min(self.max_workers, len(remaining_jobs))
+                        with ThreadPoolExecutor(max_workers=pool_size) as executor:
+                            futures = [executor.submit(_run_job, job) for job in remaining_jobs]
+                            for fut in as_completed(futures):
+                                c_idx, c_info, p_chunk, newly = fut.result()
+                                if newly:
+                                    _record_chunk_result(c_idx, c_info, p_chunk, newly)
+                    elif should_stop and should_stop():
+                        self.stopped = True
+            else:
+                for job in pending_jobs:
+                    if should_stop and should_stop():
+                        self.stopped = True
+                        break
+                    c_idx, c_info, p_chunk, newly = _run_job(job)
+                    if self.stopped and not newly:
+                        break
+                    if newly:
+                        _record_chunk_result(c_idx, c_info, p_chunk, newly)
+
+            # 3. Reassemble results in exact paragraph order
+            for chunk_idx, chunk_info in enumerate(chunks):
+                chunk = chunk_info['paragraphs']
+                cached_results = chunk_cached_maps.get(chunk_idx, {})
+                newly_map = chunk_newly_maps.get(chunk_idx, {})
+                if not cached_results and not newly_map and self.stopped:
+                    break
+                translated_chunk = [
+                    cached_results.get(p['index']) or newly_map.get(p['index']) or {
+                        "index": p['index'],
+                        "text": p['text'],
+                        "original": p['text'],
+                        "confidence": 0.0,
+                    }
+                    for p in chunk
+                ]
+                results.extend(translated_chunk)
+                if checkpoint_out is not None:
+                    saved_map = checkpoint_out.setdefault('completed_paragraphs', {})
+                    for item in translated_chunk:
+                        if item.get('text') and item.get('confidence', 0) > 0:
+                            saved_map[item['index']] = item
+                    checkpoint_out['total_paragraphs'] = total_paras
+
+            if not pending_jobs and callback:
+                done_now = len(results)
+                with self._stats_lock:
+                    self.stats["translated"] = done_now
+                    stats_snapshot = self.stats.copy()
                 callback({
-                    "current": len(results),
-                    "total": len(paragraphs),
-                    "percent": int((len(results) / len(paragraphs)) * 100),
-                    "message": f"翻譯中 {len(results)}/{len(paragraphs)}",
-                    "stats": self.stats.copy()
+                    "current": done_now,
+                    "processed": done_now,
+                    "total": total_paras,
+                    "percent": int((done_now / total_paras) * 100) if total_paras else 100,
+                    "message": f"翻譯中 {done_now}/{total_paras}",
+                    "stats": stats_snapshot,
                 })
-
-            # Rate limiting
-            time.sleep(0.3)
+        finally:
+            if flusher:
+                flusher.close()
 
         return results
 
     def _translate_chunk_with_retry(self, chunk: List[Dict],
                                     context: List[Dict],
-                                    max_retries=2) -> List[Dict]:
+                                    max_retries=2,
+                                    should_stop: Callable = None) -> List[Dict]:
         """
         Translate a chunk (with retries)
 
@@ -152,12 +567,18 @@ class SmartTranslator:
             chunk: the paragraphs in the current chunk
             context: the preceding context
             max_retries: maximum number of retries
+            should_stop: optional callable returning True to halt remaining calls
 
         Returns:
             the list of translated paragraphs
         """
+        if should_stop and should_stop():
+            self.stopped = True
+            return []
+
         # First translation pass
-        translated = self._translate_chunk(chunk, context)
+        translated = self._translate_chunk(chunk, context, should_stop=should_stop)
+        translated = self._fill_missing_indices(chunk, translated, context, should_stop=should_stop)
 
         # Quality check
         issues = self._check_quality(chunk, translated)
@@ -165,18 +586,26 @@ class SmartTranslator:
         # Retry if there are issues
         retry_count = 0
         while issues and retry_count < max_retries:
-            self.stats["retried"] += len(issues)
+            if should_stop and should_stop():
+                self.stopped = True
+                break
+            with self._stats_lock:
+                self.stats["retried"] += len(issues)
 
             # Strategy 1: if over 50% have issues, retranslate the whole chunk
             if len(issues) >= len(chunk) * 0.5:
                 print(f"  ⚠️ {len(issues)}/{len(chunk)} 段有問題，整體重譯")
                 translated = self._translate_chunk(chunk, context,
-                                                  retry_hint="SOURCE_RESIDUE")
+                                                  retry_hint="SOURCE_RESIDUE",
+                                                  should_stop=should_stop)
+                translated = self._fill_missing_indices(chunk, translated, context, should_stop=should_stop)
 
             # Strategy 2: otherwise only retranslate the problem paragraphs (micro-batch)
             else:
                 print(f"  🔄 重譯 {len(issues)} 個問題段")
-                translated = self._retry_failed_items(chunk, translated, issues, context)
+                translated = self._retry_failed_items(
+                    chunk, translated, issues, context, should_stop=should_stop
+                )
 
             # Check again
             issues = self._check_quality(chunk, translated)
@@ -184,82 +613,279 @@ class SmartTranslator:
 
         # If issues remain, flag them but stop retrying
         if issues:
-            self.stats["failed"] += len(issues)
+            with self._stats_lock:
+                self.stats["failed"] += len(issues)
             print(f"  ❌ {len(issues)} 段質量仍不理想")
 
         return translated
 
+    def _retry_slice_halving(
+        self,
+        items: List[Dict],
+        context: List[Dict],
+        should_stop: Callable = None,
+        depth: int = 0,
+        max_depth: int = 2,
+    ) -> Dict[int, Dict]:
+        """Recursively split failed/misaligned subsets in half down to single-paragraph fallback."""
+        resolved: Dict[int, Dict] = {}
+        if not items:
+            return resolved
+        if should_stop and should_stop():
+            self.stopped = True
+            return resolved
+
+        if len(items) == 1:
+            p = items[0]
+            for _ in range(2):
+                if should_stop and should_stop():
+                    self.stopped = True
+                    break
+                retried = self._translate_chunk([p], context, retry_hint="LOW_CONFIDENCE", should_stop=should_stop)
+                for r in retried:
+                    if r.get("index") == p["index"] and r.get("text") and r["text"].strip() and r["text"].strip() != p["text"].strip():
+                        resolved[p["index"]] = r
+                        return resolved
+            return resolved
+
+        retried = self._translate_chunk(items, context, retry_hint="LOW_CONFIDENCE", should_stop=should_stop)
+        valid_by_idx = {}
+        for r in (retried or []):
+            ridx = r.get("index")
+            if ridx in {p["index"] for p in items}:
+                src_txt = next((p["text"] for p in items if p["index"] == ridx), "")
+                if r.get("text") and r["text"].strip() and r["text"].strip() != src_txt.strip():
+                    valid_by_idx[ridx] = r
+
+        if len(valid_by_idx) == len(items):
+            return valid_by_idx
+
+        resolved.update(valid_by_idx)
+        still_missing = [p for p in items if p["index"] not in resolved]
+        if not still_missing:
+            return resolved
+
+        if depth >= max_depth and len(still_missing) > 1:
+            for p in still_missing:
+                resolved.update(self._retry_slice_halving([p], context, should_stop=should_stop, depth=depth + 1, max_depth=max_depth))
+            return resolved
+
+        mid = max(1, len(still_missing) // 2)
+        left = still_missing[:mid]
+        right = still_missing[mid:]
+        resolved.update(self._retry_slice_halving(left, context, should_stop=should_stop, depth=depth + 1, max_depth=max_depth))
+        if right and not (should_stop and should_stop()):
+            resolved.update(self._retry_slice_halving(right, context, should_stop=should_stop, depth=depth + 1, max_depth=max_depth))
+        return resolved
+
+    def _fill_missing_indices(self, chunk: List[Dict], translated: List[Dict],
+                              context: List[Dict], should_stop: Callable = None) -> List[Dict]:
+        """Retry dropped, duplicate, or misaligned segments via halving split-and-retry."""
+        chunk_indices = {p["index"] for p in chunk}
+        by_idx: Dict[int, Dict] = {}
+
+        for item in (translated or []):
+            idx = item.get("index")
+            if idx not in chunk_indices or idx in by_idx:
+                continue
+            by_idx[idx] = item
+
+        missing = [p for p in chunk if p["index"] not in by_idx]
+
+        if missing and not (should_stop and should_stop()):
+            recovered = self._retry_slice_halving(missing, context, should_stop=should_stop)
+            by_idx.update(recovered)
+
+        ordered = []
+        for p in chunk:
+            idx = p["index"]
+            if idx in by_idx:
+                ordered.append(by_idx[idx])
+            else:
+                ordered.append({
+                    "index": idx,
+                    "text": p["text"],
+                    "original": p["text"],
+                    "confidence": 0.0,
+                    "issue_types": ["untranslated"],
+                    "issues": ["批次對齊失敗，已保留原文待重譯"],
+                })
+        return ordered
+
+    def _apply_char_ceiling(self, raw_chunks: List[Dict], all_paragraphs: List[Dict],
+                            max_chars: int = 1800) -> List[Dict]:
+        """Split oversized batches under max_chars while preserving paragraph order and context."""
+        if max_chars <= 0:
+            return raw_chunks
+        pos_by_index = {p["index"]: idx for idx, p in enumerate(all_paragraphs)}
+        bounded = []
+        for chunk_info in raw_chunks:
+            paras = chunk_info.get("paragraphs") or []
+            if not paras:
+                continue
+            if sum(len(p.get("text", "")) for p in paras) <= max_chars or len(paras) == 1:
+                bounded.append(chunk_info)
+                continue
+
+            sub_paras = []
+            sub_chars = 0
+            for p in paras:
+                p_len = len(p.get("text", ""))
+                if sub_paras and (sub_chars + p_len > max_chars):
+                    first_pos = pos_by_index.get(sub_paras[0]["index"], 0)
+                    ctx_start = max(0, first_pos - self.context_lines)
+                    bounded.append({
+                        "paragraphs": sub_paras,
+                        "context": all_paragraphs[ctx_start:first_pos] if first_pos > 0 else [],
+                        "start": sub_paras[0]["index"],
+                        "end": sub_paras[-1]["index"] + 1,
+                    })
+                    sub_paras = [p]
+                    sub_chars = p_len
+                else:
+                    sub_paras.append(p)
+                    sub_chars += p_len
+
+            if sub_paras:
+                first_pos = pos_by_index.get(sub_paras[0]["index"], 0)
+                ctx_start = max(0, first_pos - self.context_lines)
+                bounded.append({
+                    "paragraphs": sub_paras,
+                    "context": all_paragraphs[ctx_start:first_pos] if first_pos > 0 else [],
+                    "start": sub_paras[0]["index"],
+                    "end": sub_paras[-1]["index"] + 1,
+                })
+        return bounded
+
+    def _filter_batch_glossary(self, chunk: List[Dict]) -> List[Tuple[str, str, str]]:
+        """Return only glossary entries whose source term appears in this batch."""
+        if not self.glossary_dict:
+            return []
+        batch_text = "\n".join(p.get("text", "") for p in chunk)
+        if not batch_text:
+            return []
+        batch_lower = batch_text.lower()
+        matched = []
+        for src, dst in self.glossary_dict.items():
+            if not src or not dst:
+                continue
+            has_latin = bool(re.search(r"[A-Za-z]", src))
+            is_match = (src.lower() in batch_lower) if has_latin else (src in batch_text)
+            if is_match:
+                note = " ".join(str(self.glossary_notes.get(src, "") or "").split())[:60]
+                matched.append((src, dst, note))
+        return matched
+
     def _translate_chunk(self, chunk: List[Dict], context: List[Dict],
-                        retry_hint: str = None) -> List[Dict]:
+                        retry_hint: str = None, should_stop: Callable = None) -> List[Dict]:
         """
-        Translate a chunk (single API call)
+        Translate a chunk (single API call with 429/5xx backoff)
 
         Args:
             chunk: the paragraphs to translate
             context: the preceding context
             retry_hint: retry hint (SOURCE_RESIDUE, LOW_CONFIDENCE, etc.)
+            should_stop: optional callable returning True to abort backoff early
 
         Returns:
             the translated paragraphs
         """
-        # Build the prompt (uses JSONLINE format to save tokens)
+        # Build the user prompt (static system message for provider prefix caching)
         prompt = self._build_prompt(chunk, context, retry_hint)
 
-        # Call the API
-        try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": "You are a professional translator."},
-                    {"role": "user", "content": prompt}
-                ],
-                temperature=0.3
-            )
+        sys_prompt = (
+            get_stage3_system_prompt(getattr(self, "output_language", self.target_lang))
+            if getattr(self, "_explicit_output_language", False)
+            else STAGE3_SYSTEM_PROMPT
+        )
+        create_kwargs = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": prompt}
+            ],
+            "temperature": 0.3,
+        }
+        if "openrouter.ai" in str(getattr(self.client, "base_url", "") or "").lower():
+            create_kwargs["extra_headers"] = {
+                "HTTP-Referer": os.environ.get("OPENROUTER_REFERER", "http://localhost:5000"),
+                "X-Title": "KTale",
+            }
 
-            # Track token usage
-            if hasattr(response, 'usage'):
-                self.stats["total_tokens"] += response.usage.total_tokens
+        max_api_attempts = 4
+        last_api_error = ""
+        for attempt in range(max_api_attempts):
+            if should_stop and should_stop():
+                self.stopped = True
+                break
+            try:
+                response = self.client.chat.completions.create(**create_kwargs)
 
-            # Parse the result
-            output = response.choices[0].message.content
-            translated = self._parse_jsonline_output(output, chunk)
+                # Track token usage
+                usage = getattr(response, 'usage', None)
+                if usage and getattr(usage, 'total_tokens', None) is not None:
+                    with self._stats_lock:
+                        self.stats["total_tokens"] += usage.total_tokens
 
-            return translated
+                # Parse the result
+                output = response.choices[0].message.content
+                return self._parse_jsonline_output(output, chunk)
 
-        except Exception as e:
-            print(f"  ❌ API 錯誤: {e}")
-            # Fall back to the source text on failure
-            return [{"text": p["text"], "index": p["index"],
-                    "original": p["text"], "confidence": 0.0} for p in chunk]
+            except Exception as e:
+                last_api_error = str(e)
+                status_code = _extract_http_status(e)
+                is_retryable = _is_retryable_exc(e, status_code)
+                if is_retryable and attempt < max_api_attempts - 1:
+                    retry_after = _parse_retry_after(e)
+                    wait_s = retry_after if retry_after > 0 else min(30.0, (2 ** attempt) * 0.5 + random.uniform(0.05, 0.5))
+                    deadline = time.monotonic() + wait_s
+                    while time.monotonic() < deadline:
+                        if should_stop and should_stop():
+                            self.stopped = True
+                            return [{"text": p["text"], "index": p["index"],
+                                     "original": p["text"], "confidence": 0.0,
+                                     "error": "已手動停止"} for p in chunk]
+                        time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+                    continue
+
+                print(f"  ❌ API 錯誤: {e}")
+                break
+
+        return [{"text": p["text"], "index": p["index"],
+                 "original": p["text"], "confidence": 0.0,
+                 **({"error": last_api_error} if last_api_error else {})} for p in chunk]
+
+    @staticmethod
+    def _clean_sibling_note(raw: Any) -> str:
+        text = str(raw or "").strip()
+        while len(text) >= 2 and (
+            (text.startswith("(") and text.endswith(")"))
+            or (text.startswith("（") and text.endswith("）"))
+        ):
+            text = text[1:-1].strip()
+        return text
+
+    def _format_glossary_line(self, src: str, dst: str, note: str = "") -> str:
+        sib = self._clean_sibling_note(self.sibling_notes.get(src, ""))
+        dst_with_sib = f"{dst}({sib})" if sib else dst
+        return f"- {src} -> {dst_with_sib}（{note}）" if note else f"- {src} -> {dst_with_sib}"
 
     def _build_prompt(self, chunk: List[Dict], context: List[Dict],
                      retry_hint: str = None) -> str:
-        """Build the translation prompt (optimized for token usage)"""
+        """Build dynamic per-batch user prompt (omits glossary block if zero terms match)."""
         prompt_parts = []
 
-        # 1. Glossary (dynamically filtered or count-limited)
+        # 1. Per-batch glossary filtering (compact format; omitted entirely if no match)
         if self.glossary_dict:
-            if self.use_dynamic_glossary and self.chunker:
-                # Dynamic filtering: only pass terms that appear in the current chunk
-                chunk_text = " ".join([p['text'] for p in chunk])
-                glossary_list = [{"src": k, "dst": v} for k, v in self.glossary_dict.items()]
-                filtered_glossary = self.chunker.filter_relevant_glossary(chunk_text, glossary_list)
-
-                if filtered_glossary:
-                    glossary_text = "\n".join([
-                        f"- {term['src']} -> {term['dst']}"
-                        for term in filtered_glossary
-                    ])
-                    prompt_parts.append(f"[Glossary]\n{glossary_text}\n")
+            matched_terms = self._filter_batch_glossary(chunk)
+            if matched_terms:
+                lines = [
+                    self._format_glossary_line(src, dst, note)
+                    for src, dst, note in matched_terms
+                ]
+                prompt_parts.append("[Glossary]\n" + "\n".join(lines) + "\n")
+                with self._stats_lock:
                     self.stats["glossary_filtered_count"] += 1
-                    print(f"   📝 術語表過濾: {len(filtered_glossary)}/{len(self.glossary_dict)} 個相關術語")
-            else:
-                # Fixed mode: limit to the first 50
-                glossary_text = "\n".join([
-                    f"- {src} -> {dst}"
-                    for src, dst in list(self.glossary_dict.items())[:50]
-                ])
-                prompt_parts.append(f"[Glossary]\n{glossary_text}\n")
 
         # 2. Context (read-only, not translated)
         if context:
@@ -268,9 +894,11 @@ class SmartTranslator:
                 f"[Context - for reference only, do not translate]\n{context_text}\n"
             )
 
-        # 3. Custom prompt text
-        if self.custom_prompt:
-            prompt_parts.append(f"{self.custom_prompt}\n")
+        # 3. Custom prompt text (strictly Style & Content layer; protocol block below always overrides format)
+        if self.custom_prompt and str(self.custom_prompt).strip():
+            prompt_parts.append(
+                f"[Style & Content Instructions]\n{str(self.custom_prompt).strip()}\n"
+            )
 
         # 4. Retry hint
         if retry_hint == "SOURCE_RESIDUE":
@@ -284,14 +912,20 @@ class SmartTranslator:
                 "Please ensure complete and accurate translation.\n"
             )
 
-        # 5. Translation task (JSONLINE format - condensed system prompt)
+        # 5. Translation task (non-negotiable protocol layer: 1-to-1 paragraph count, [i] markers, JSONLINE)
+        indexed_lines = "\n".join([
+            f"[{local_i}] {p['text']}"
+            for local_i, p in enumerate(chunk)
+        ])
         jsonline_input = "\n".join([
             json.dumps({"index": p["index"], "text": p["text"]}, ensure_ascii=False)
             for p in chunk
         ])
 
         prompt_parts.append(
-            f"[Translate to Chinese]\n"
+            f"[Translate to Chinese — Mandatory Output Protocol]\n"
+            f"Do NOT merge, split, omit, or reorder paragraphs. Preserve exact 1-to-1 paragraph count and [index] alignment.\n"
+            f"Indexed paragraphs (0..{max(0, len(chunk) - 1)}):\n{indexed_lines}\n\n"
             f"Output: JSONLINE format\n"
             f"{jsonline_input}\n"
         )
@@ -300,75 +934,103 @@ class SmartTranslator:
 
     def _parse_jsonline_output(self, output: str, chunk: List[Dict]) -> List[Dict]:
         """
-        Parse the JSONLINE output
-
-        Args:
-            output: the text returned by the API
-            chunk: the original paragraphs (for cross-referencing)
-
-        Returns:
-            the parsed translation results
+        Parse LLM output strictly by explicit index (supports JSONLINE and [i] markers).
+        Never aligns dropped lines by positional array order.
         """
-        results = []
         index_map = {p["index"]: p for p in chunk}
+        local_to_global = {i: p["index"] for i, p in enumerate(chunk)}
+        parsed_by_idx: Dict[int, Dict] = {}
+        seen_raw_indices = set()
+        duplicate_or_extra = False
 
-        # Parse line by line
-        for line in output.strip().split('\n'):
-            line = line.strip()
-            if not line or line.startswith('[') or line.startswith('{'):
-                try:
-                    obj = json.loads(line)
-                    if "index" in obj and "text" in obj:
-                        index = obj["index"]
-                        text = obj["text"]
+        if not output or not str(output).strip():
+            return []
 
-                        results.append({
-                            "index": index,
-                            "text": text,
-                            "original": index_map.get(index, {}).get("text", ""),
-                            "confidence": 1.0  # will be updated by the quality check later
-                        })
-                except:
-                    continue
+        raw_text = str(output).strip()
 
-        # If parsing failed, try parsing as a whole block (fallback)
-        if not results:
+        def _record_item(raw_idx, text_val, allow_local_map=False):
+            nonlocal duplicate_or_extra
             try:
-                # Try treating it as a JSON array
-                objs = json.loads("[" + output.replace("}\n{", "},{") + "]")
+                idx_int = int(raw_idx)
+            except (TypeError, ValueError):
+                duplicate_or_extra = True
+                return
+            target_idx = idx_int
+            if allow_local_map and idx_int not in index_map and idx_int in local_to_global:
+                target_idx = local_to_global[idx_int]
+            if target_idx not in index_map:
+                duplicate_or_extra = True
+                return
+            if target_idx in seen_raw_indices:
+                duplicate_or_extra = True
+                return
+            seen_raw_indices.add(target_idx)
+            parsed_by_idx[target_idx] = {
+                "index": target_idx,
+                "text": str(text_val or ""),
+                "original": index_map[target_idx].get("text", ""),
+                "confidence": 1.0,
+            }
+
+        # 1. Try JSONLINE line by line
+        json_items = []
+        for line in raw_text.split('\n'):
+            line = line.strip()
+            if not line or not (line.startswith('{') or line.startswith('[')):
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict) and "index" in obj and "text" in obj:
+                    json_items.append((obj["index"], obj["text"]))
+                elif isinstance(obj, list):
+                    for sub in obj:
+                        if isinstance(sub, dict) and "index" in sub and "text" in sub:
+                            json_items.append((sub["index"], sub["text"]))
+            except Exception:
+                continue
+        if json_items:
+            parsed_json_indices = []
+            for raw_idx, _ in json_items:
+                try:
+                    parsed_json_indices.append(int(raw_idx))
+                except (TypeError, ValueError):
+                    pass
+            allow_json_local = (
+                bool(parsed_json_indices)
+                and all(0 <= i < len(chunk) for i in parsed_json_indices)
+                and not set(parsed_json_indices).intersection(set(index_map.keys()))
+            )
+            for raw_idx, text_val in json_items:
+                _record_item(raw_idx, text_val, allow_local_map=allow_json_local)
+
+        # 2. Try [i] indexed line/block markers (e.g., "[0] 譯文") when JSONLINE matched nothing
+        if not parsed_by_idx:
+            marker_matches = list(re.finditer(r'(?m)^\[(\d+)\]\s*(.*?)(?=^\[\d+\]\s*|\Z)', raw_text, re.DOTALL))
+            if marker_matches:
+                parsed_local_indices = [int(m.group(1)) for m in marker_matches]
+                use_local_mapping = (
+                    all(0 <= i < len(chunk) for i in parsed_local_indices)
+                    and (not set(parsed_local_indices).issubset(set(index_map.keys())) or set(index_map.keys()) == set(range(len(chunk))))
+                )
+                for m in marker_matches:
+                    _record_item(m.group(1), m.group(2).strip(), allow_local_map=use_local_mapping)
+
+        # 3. Try whole-block JSON array fallback
+        if not parsed_by_idx:
+            try:
+                objs = json.loads("[" + raw_text.replace("}\n{", "},{") + "]")
                 for obj in objs:
-                    if "index" in obj and "text" in obj:
-                        results.append({
-                            "index": obj["index"],
-                            "text": obj["text"],
-                            "original": index_map.get(obj["index"], {}).get("text", ""),
-                            "confidence": 1.0
-                        })
-            except:
+                    if isinstance(obj, dict) and "index" in obj and "text" in obj:
+                        _record_item(obj["index"], obj["text"], allow_local_map=False)
+            except Exception:
                 pass
 
-        # If it still failed, fall back to the source text
-        if not results:
-            results = [
-                {"index": p["index"], "text": p["text"],
-                 "original": p["text"], "confidence": 0.0}
-                for p in chunk
-            ]
-
-        return results
+        # Preserve chunk order for matched items ONLY; never positionally shift unmatched lines
+        return [parsed_by_idx[p["index"]] for p in chunk if p["index"] in parsed_by_idx]
 
     def _check_quality(self, original_chunk: List[Dict],
                        translated_chunk: List[Dict]) -> List[int]:
-        """
-        Check translation quality and return the list of problematic indices
-
-        Args:
-            original_chunk: the source paragraphs
-            translated_chunk: the translated paragraphs
-
-        Returns:
-            List[int]: indices that need to be retranslated
-        """
+        """Check translation quality using 6-layer rules and return indices needing retry."""
         issues = []
         original_map = {p["index"]: p["text"] for p in original_chunk}
 
@@ -377,12 +1039,24 @@ class SmartTranslator:
             src = original_map.get(index, "")
             dst = trans["text"]
 
-            # Quality check
-            result = self.quality_checker.check_translation(src, dst)
-            trans["confidence"] = result["confidence"]
+            if "批次對齊失敗" in " ".join(trans.get("issues") or []):
+                trans["confidence"] = 0.0
+                issues.append(index)
+                continue
 
-            # Record the index if it doesn't pass
-            if not result["is_valid"] or result["confidence"] < 0.7:
+            result = evaluate_translation_quality(
+                src,
+                dst,
+                glossary=self.glossary_dict,
+                source_lang=self.source_lang,
+                target_lang=self.target_lang,
+            )
+            trans["confidence"] = result["confidence"]
+            trans["issue_types"] = result["issue_types"]
+            trans["issues"] = result["issues"]
+
+            # Trigger automatic retranslation only for severe defects (< 0.7), not minor glossary variances (0.85)
+            if result["confidence"] < 0.7:
                 issues.append(index)
                 print(f"    ⚠️ 段落 {index} 質量問題: {', '.join(result['issues'])}")
 
@@ -391,7 +1065,8 @@ class SmartTranslator:
     def _retry_failed_items(self, original_chunk: List[Dict],
                            translated_chunk: List[Dict],
                            failed_indices: List[int],
-                           context: List[Dict]) -> List[Dict]:
+                           context: List[Dict],
+                           should_stop: Callable = None) -> List[Dict]:
         """
         Retranslate only the failed paragraphs (micro-batch strategy)
 
@@ -400,6 +1075,7 @@ class SmartTranslator:
             translated_chunk: the current translated chunk
             failed_indices: the failed indices
             context: the context
+            should_stop: optional callable returning True to stop cleanly
 
         Returns:
             the updated translated chunk
@@ -410,11 +1086,15 @@ class SmartTranslator:
         # Retranslate in small batches (5 per batch)
         micro_batch_size = 5
         for i in range(0, len(failed_items), micro_batch_size):
+            if should_stop and should_stop():
+                self.stopped = True
+                break
             micro_batch = failed_items[i:i + micro_batch_size]
 
             # Retranslate
             retried = self._translate_chunk(micro_batch, context,
-                                           retry_hint="LOW_CONFIDENCE")
+                                           retry_hint="LOW_CONFIDENCE",
+                                           should_stop=should_stop)
 
             # Replace the original results
             for retry_item in retried:
@@ -435,7 +1115,9 @@ def translate_with_quality_check(paragraphs: List[Dict],
                                  client, model, glossary_dict,
                                  callback=None,
                                  chunk_size=20,
-                                 custom_prompt="") -> Tuple[List[Dict], Dict]:
+                                 custom_prompt="",
+                                 sibling_notes=None,
+                                 glossary_entries=None) -> Tuple[List[Dict], Dict]:
     """
     Translate paragraphs (with quality checks)
 
@@ -447,7 +1129,9 @@ def translate_with_quality_check(paragraphs: List[Dict],
         model=model,
         glossary_dict=glossary_dict,
         chunk_size=chunk_size,
-        custom_prompt=custom_prompt
+        custom_prompt=custom_prompt,
+        sibling_notes=sibling_notes,
+        glossary_entries=glossary_entries,
     )
 
     results = translator.translate_paragraphs(paragraphs, callback)

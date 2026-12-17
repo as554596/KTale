@@ -6,15 +6,28 @@
 
 # Python
 __pycache__/
+.pytest_cache/
 *.pyc
 *.pyo
 venv/
 .venv/
 *.egg-info/
 
+# Archives
+*.zip
+
 # Logs and runtime output
 *.log
 backend/backend_run.log
+
+# SQLite database
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Firebase Admin SDK service account credentials (NEVER commit)
+*firebase-adminsdk*.json
 
 # Uploaded / generated novel files (may contain user content)
 *_translated.epub

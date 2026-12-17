@@ -1,340 +1,1557 @@
 // 漏翻校對頁面邏輯
 
 const API_BASE = '/api';
+const STAGE_TRANSLATE_KEY_STORAGE = 'ktale_stage_key_translate';
+const LEGACY_BYOK_STORAGE_KEY = 'ktale_byok_keys';
 
 let qualityReport = null;
+let reportFileType = 'txt';
+let problemParagraphs = [];
 let allParagraphs = [];
 let filteredParagraphs = [];
 let selectedIndices = new Set();
-let currentFilter = 'all';
+let dirtyIndices = new Set();
+const dirtyOverrides = new Map();
+let currentFilter = 'low';
+let allSectionExpanded = false;
+let allTotalItems = 0;
+let allOffset = 0;
+let allHasMore = false;
+let lastCheckedIndex = null;
+let selectedChapter = '';
+let reportChapters = [];
+const contextDrawerCache = new Map();
+const contextParagraphLookup = new Map();
+const expandedContextIndices = new Set();
+let lastDismissedUndo = null;
+const QC_PAGE_LIMIT = 50;
+const qcModelCache = {};
+let qcApiConfigs = [];
+let qcPrompts = [];
+let qcTranslatePromptText = '';
+let qcTranslatePromptId = '';
+let qcTranslatePromptSource = '系統內建「正文翻譯」範本';
+let qcActiveTask = { taskId: null, controller: null, total: 0 };
+const qcActiveBatchControllers = new Map();
+let qcStoppedTask = null;
+const QC_RETRY_SUB_BATCH_SIZE = 1;
+const QC_RETRY_PACING_MS = 250;
+let qcBatchStopRequested = false;
+let qcConcurrencySaveTimer = null;
+const cardStatusMap = new Map();
 
-// 從 URL 獲取 task_id
+function qcNormalizeConcurrency(val) {
+    const n = parseInt(val, 10);
+    return Number.isFinite(n) && n >= 1 ? Math.min(n, 5) : 2;
+}
+
+function qcNormalizeOutputLanguage(lang) {
+    const raw = String(lang || '').trim().toLowerCase().replace(/_/g, '-');
+    if (raw === 'simplified' || raw === 'zh-cn' || raw === 'zh-hans' || raw === 'sc') {
+        return 'simplified';
+    }
+    if (raw === 'zh-tw' || raw === 'traditional-tw' || raw === 'tw') {
+        return 'zh-TW';
+    }
+    return 'zh-HK';
+}
+
+const QC_PROVIDER_PRESETS = {
+    deepseek: 'https://api.deepseek.com',
+    openrouter: 'https://openrouter.ai/api/v1',
+    deepinfra: 'https://api.deepinfra.com/v1/openai'
+};
+
 const urlParams = new URLSearchParams(window.location.search);
-const taskId = urlParams.get('task_id');
+const rawTaskId = urlParams.get('task_id') || urlParams.get('project_id') || '';
+const taskId = (rawTaskId && rawTaskId !== 'undefined' && rawTaskId !== 'null') ? rawTaskId.trim() : '';
 
-// 初始化
-document.addEventListener('DOMContentLoaded', () => {
+function getSessionByokKey() {
+    try {
+        const direct = (sessionStorage.getItem(STAGE_TRANSLATE_KEY_STORAGE) || '').trim();
+        if (direct) return direct;
+        const raw = sessionStorage.getItem(LEGACY_BYOK_STORAGE_KEY);
+        if (!raw) return '';
+        const parsed = JSON.parse(raw);
+        return (parsed.translate || parsed.extract || parsed.review || '').trim();
+    } catch (e) {
+        return '';
+    }
+}
+
+function setQcSessionKey(val) {
+    const trimmed = String(val || '').trim();
+    try {
+        if (trimmed) {
+            sessionStorage.setItem(STAGE_TRANSLATE_KEY_STORAGE, trimmed);
+        } else {
+            sessionStorage.removeItem(STAGE_TRANSLATE_KEY_STORAGE);
+        }
+    } catch (e) {}
+}
+
+function escapeHtml(str) {
+    return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
+
+async function parseJsonResponse(res) {
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('application/json')) {
+        await res.text().catch(() => '');
+        if (res.status === 401) {
+            throw new Error('HTTP 401：請先登入');
+        }
+        if (res.status === 404) {
+            throw new Error('HTTP 404：找不到對應的校對資料');
+        }
+        throw new Error(`HTTP ${res.status}：伺服器回傳非 JSON 回應`);
+    }
+
+    const data = await res.json();
+    if (!res.ok) {
+        const msg = (data && (data.error || data.message)) || '請求失敗';
+        if (res.status === 401) {
+            throw new Error(String(msg).includes('401') ? msg : `HTTP 401：${msg}`);
+        }
+        if (res.status === 404) {
+            throw new Error(String(msg).includes('404') ? msg : `HTTP 404：${msg}`);
+        }
+        throw new Error(`HTTP ${res.status}：${msg}`);
+    }
+    return data;
+}
+
+function showEmptyState(title, message) {
+    const loadingEl = document.getElementById('loading');
+    const emptyEl = document.getElementById('emptyState');
+    const titleEl = document.getElementById('emptyStateTitle');
+    const msgEl = document.getElementById('emptyStateMessage');
+    if (loadingEl) loadingEl.style.display = 'none';
+    if (titleEl && title) titleEl.textContent = title;
+    if (msgEl && message) msgEl.textContent = message;
+    if (emptyEl) emptyEl.style.display = 'block';
+}
+
+async function initFirebaseAuthBridge() {
+    try {
+        const resp = await fetch(`${API_BASE}/auth/config`, { credentials: 'include' });
+        const cfg = await parseJsonResponse(resp);
+        if (window.ktaleFirebase) {
+            const enabled = window.ktaleFirebase.init(cfg);
+            if (enabled) {
+                await Promise.race([
+                    window.ktaleFirebase.waitUntilReady(),
+                    new Promise(resolve => setTimeout(resolve, 4000))
+                ]);
+            }
+        }
+    } catch (e) {
+        console.warn('Auth config init skipped:', e);
+    }
+}
+
+async function qcFetch(url, options = {}) {
+    const headers = new Headers(options.headers || {});
+    if (window.ktaleFirebase) {
+        const token = await window.ktaleFirebase.getIdToken();
+        if (token && !headers.has('Authorization')) {
+            headers.set('Authorization', `Bearer ${token}`);
+        }
+    }
+    return fetch(url, {
+        ...options,
+        headers,
+        credentials: 'include'
+    });
+}
+
+document.addEventListener('DOMContentLoaded', async () => {
+    setupEventListeners();
     if (!taskId) {
-        showToast('錯誤：缺少任務 ID', 'error');
-        document.getElementById('loading').style.display = 'none';
-        document.getElementById('emptyState').style.display = 'block';
+        showEmptyState('尚未選擇校對任務', '請先從主頁選擇已完成的翻譯任務或專案，再進入質量校對');
         return;
     }
 
+    await initFirebaseAuthBridge();
+    await initQcProviderSettings();
     loadQualityReport();
-    setupEventListeners();
 });
 
-// 加載質量報告
-async function loadQualityReport() {
+function handleAuthRedirect(response) {
+    if (response.status === 401) {
+        showToast('HTTP 401：需要登入帳號，正在返回主頁...', 'error');
+        setTimeout(() => { window.location.href = '/'; }, 900);
+    }
+}
+
+function _normalizeReportParagraph(p) {
+    const base = {
+        ...p,
+        original: p.original ?? p.source_text ?? '',
+        text: p.text ?? p.translated_text ?? '',
+        issue_types: Array.isArray(p.issue_types) ? p.issue_types : [],
+        issues: Array.isArray(p.issues) ? p.issues : []
+    };
+    const override = dirtyOverrides.get(base.index);
+    return override ? { ...base, ...override } : base;
+}
+
+function _updateAllToggleButtons() {
+    const toggleBtn = document.getElementById('toggleAllParagraphsBtn');
+    if (toggleBtn) {
+        toggleBtn.textContent = allSectionExpanded
+            ? '收起全部段落'
+            : `展開全部段落（共 ${allTotalItems} 段）`;
+    }
+    const bar = document.getElementById('allPaginationBar');
+    const loadMoreBtn = document.getElementById('loadMoreBtn');
+    if (bar) {
+        bar.style.display = allSectionExpanded ? 'flex' : 'none';
+    }
+    if (loadMoreBtn && allSectionExpanded) {
+        const shown = allParagraphs.length;
+        loadMoreBtn.style.display = allHasMore ? 'inline-block' : 'none';
+        loadMoreBtn.disabled = !allHasMore;
+        loadMoreBtn.textContent = `載入更多（已顯示 ${shown} / ${allTotalItems} 段）`;
+    }
+}
+
+function updateUnsavedBanner() {
+    const banner = document.getElementById('qcUnsavedBanner');
+    const countEl = document.getElementById('qcUnsavedCount');
+    if (!banner) return;
+    const count = dirtyIndices.size;
+    if (countEl) countEl.textContent = count;
+    banner.style.display = count > 0 ? 'flex' : 'none';
+}
+
+function _hideUndoBanner() {
+    const banner = document.getElementById('qcUndoBanner');
+    if (banner) banner.style.display = 'none';
+    lastDismissedUndo = null;
+}
+
+async function loadQualityReport(preserveDirty = false) {
     try {
-        const response = await fetch(`${API_BASE}/quality-report/${taskId}`);
-        const data = await response.json();
+        const response = await qcFetch(`${API_BASE}/quality-report/${encodeURIComponent(taskId)}?mode=problems`);
+        handleAuthRedirect(response);
+        const data = await parseJsonResponse(response);
 
         if (data.status === 'success') {
             qualityReport = data.report;
-            allParagraphs = data.report.all_paragraphs;
-            displayReport();
+            reportFileType = (data.file_type || (qualityReport && qualityReport.file_type) || 'txt').toLowerCase();
+            if (!preserveDirty) {
+                dirtyIndices.clear();
+                dirtyOverrides.clear();
+            }
+            const summary = qualityReport.summary || {};
+            allTotalItems = data.total_items ?? qualityReport.total_items ?? summary.total ?? 0;
+            reportChapters = Array.isArray(data.chapters) ? data.chapters : (Array.isArray(qualityReport.chapters) ? qualityReport.chapters : []);
+            problemParagraphs = (qualityReport.all_paragraphs || qualityReport.low_quality_paragraphs || []).map(_normalizeReportParagraph);
+            lastCheckedIndex = null;
+            updateUnsavedBanner();
+
+            if (allSectionExpanded) {
+                await expandAllParagraphs(true);
+            } else {
+                allParagraphs = [...problemParagraphs];
+                displayReport();
+            }
         } else {
             throw new Error(data.error || '加載失敗');
         }
     } catch (error) {
         console.error('加載質量報告失敗:', error);
         showToast(`加載失敗: ${error.message}`, 'error');
-        document.getElementById('loading').style.display = 'none';
-        document.getElementById('emptyState').style.display = 'block';
+        showEmptyState('無法載入質量報告', error.message || '找不到對應的校對資料');
     }
 }
 
-// 顯示報告
+async function expandAllParagraphs(skipScroll = false) {
+    try {
+        const toggleBtn = document.getElementById('toggleAllParagraphsBtn');
+        if (toggleBtn) {
+            toggleBtn.disabled = true;
+            toggleBtn.textContent = '載入全部段落中...';
+        }
+        const resp = await qcFetch(
+            `${API_BASE}/quality-report/${encodeURIComponent(taskId)}?mode=all&offset=0&limit=${QC_PAGE_LIMIT}`
+        );
+        handleAuthRedirect(resp);
+        const data = await parseJsonResponse(resp);
+        const report = data.report || {};
+        allTotalItems = data.total_items ?? report.total_items ?? allTotalItems;
+        const pageItems = (report.all_paragraphs || []).map(_normalizeReportParagraph);
+        allSectionExpanded = true;
+        currentFilter = 'all';
+        allOffset = pageItems.length;
+        allHasMore = Boolean(data.has_more ?? report.has_more);
+        allParagraphs = pageItems;
+        lastCheckedIndex = null;
+        document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+        displayReport();
+        if (!skipScroll) {
+            document.getElementById('paragraphList')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+    } catch (error) {
+        showToast(`載入全部段落失敗: ${error.message}`, 'error');
+    } finally {
+        const toggleBtn = document.getElementById('toggleAllParagraphsBtn');
+        if (toggleBtn) toggleBtn.disabled = false;
+        _updateAllToggleButtons();
+    }
+}
+
+async function loadMoreAllParagraphs() {
+    if (!allHasMore) return;
+    const loadMoreBtn = document.getElementById('loadMoreBtn');
+    if (loadMoreBtn) {
+        loadMoreBtn.disabled = true;
+        loadMoreBtn.textContent = '載入中...';
+    }
+    try {
+        const resp = await qcFetch(
+            `${API_BASE}/quality-report/${encodeURIComponent(taskId)}?mode=all&offset=${allOffset}&limit=${QC_PAGE_LIMIT}`
+        );
+        handleAuthRedirect(resp);
+        const data = await parseJsonResponse(resp);
+        const report = data.report || {};
+        allTotalItems = data.total_items ?? report.total_items ?? allTotalItems;
+        const nextItems = (report.all_paragraphs || []).map(_normalizeReportParagraph);
+        const existingIdx = new Set(allParagraphs.map(p => p.index));
+        nextItems.forEach(item => {
+            if (!existingIdx.has(item.index)) {
+                allParagraphs.push(item);
+                existingIdx.add(item.index);
+            }
+        });
+        allOffset += nextItems.length;
+        allHasMore = Boolean(data.has_more ?? report.has_more);
+        applyFilter('all');
+    } catch (error) {
+        showToast(`載入更多失敗: ${error.message}`, 'error');
+    } finally {
+        _updateAllToggleButtons();
+    }
+}
+
+function collapseAllParagraphs() {
+    allSectionExpanded = false;
+    allOffset = 0;
+    allHasMore = false;
+    allParagraphs = problemParagraphs.map(_normalizeReportParagraph);
+    lastCheckedIndex = null;
+    if (currentFilter === 'all') {
+        currentFilter = 'low';
+    }
+    document.querySelectorAll('.filter-btn').forEach(b => {
+        b.classList.toggle('active', b.dataset.filter === currentFilter);
+    });
+    _updateAllToggleButtons();
+    applyFilter(currentFilter);
+}
+
+function toggleAllParagraphs() {
+    if (allSectionExpanded) {
+        collapseAllParagraphs();
+    } else {
+        expandAllParagraphs(false);
+    }
+}
+
+function _populateChapterFilter() {
+    const sel = document.getElementById('qcChapterFilter');
+    if (!sel) return;
+    const chapterSet = new Set(reportChapters || []);
+    allParagraphs.forEach(p => {
+        if (p.chapter_href) chapterSet.add(p.chapter_href);
+    });
+    const chapters = Array.from(chapterSet).sort();
+    if (chapters.length === 0) {
+        sel.style.display = 'none';
+        selectedChapter = '';
+        return;
+    }
+    const prev = selectedChapter;
+    sel.innerHTML = '<option value="">全部章節</option>' +
+        chapters.map(ch => {
+            const shortName = ch.split('/').pop() || ch;
+            return `<option value="${escapeHtml(ch)}">${escapeHtml(shortName)}</option>`;
+        }).join('');
+    sel.value = chapters.includes(prev) ? prev : '';
+    selectedChapter = sel.value;
+    sel.style.display = 'inline-block';
+}
+
+function _updateFilterCounts() {
+    const summary = (qualityReport && qualityReport.summary) || {};
+    const activeProblems = problemParagraphs.filter(p => !p.dismissed);
+
+    const lowCount = summary.problem_count ?? summary.low_quality_count ?? activeProblems.length;
+    const missedCount = summary.missed_count ?? activeProblems.filter(p => _isMissedType(p)).length;
+    const anomalyCount = summary.anomaly_count ?? activeProblems.filter(p => (p.issue_types || []).some(t => t === 'anomaly' || t === 'placeholder')).length;
+    const glossaryCount = summary.glossary_count ?? activeProblems.filter(p => (p.issue_types || []).includes('glossary')).length;
+
+    const cLow = document.getElementById('countLow');
+    const cMissed = document.getElementById('countMissed');
+    const cAnomaly = document.getElementById('countAnomaly');
+    const cGlossary = document.getElementById('countGlossary');
+    if (cLow) cLow.textContent = lowCount;
+    if (cMissed) cMissed.textContent = missedCount;
+    if (cAnomaly) cAnomaly.textContent = anomalyCount;
+    if (cGlossary) cGlossary.textContent = glossaryCount;
+}
+
 function displayReport() {
     document.getElementById('loading').style.display = 'none';
 
-    // 顯示統計信息
-    const stats = qualityReport.stats;
-    const summary = qualityReport.summary;
+    const stats = qualityReport.stats || {};
+    const summary = qualityReport.summary || {};
+    const problemCount = summary.problem_count ?? summary.low_quality_count ?? 0;
 
-    document.getElementById('totalCount').textContent = summary.total;
-    document.getElementById('lowQualityCount').textContent = summary.low_quality_count;
+    document.getElementById('totalCount').textContent = summary.total ?? allTotalItems ?? 0;
+    document.getElementById('lowQualityCount').textContent = problemCount;
     document.getElementById('retriedCount').textContent = stats.retried || 0;
     document.getElementById('qualityPercent').textContent =
-        `${(100 - summary.low_quality_percent).toFixed(1)}%`;
+        `${(100 - (summary.low_quality_percent || 0)).toFixed(1)}%`;
 
     document.getElementById('statsBar').style.display = 'block';
     document.getElementById('filterBar').style.display = 'flex';
     document.getElementById('actionBar').style.display = 'flex';
 
-    // 顯示段落列表
+    _updateFilterCounts();
+    _populateChapterFilter();
+
+    const missedBtn = document.getElementById('batchRetryMissedBtn');
+    if (missedBtn) {
+        const missedTotal = summary.missed_count ?? problemParagraphs.filter(p => !p.dismissed && _isMissedType(p)).length;
+        missedBtn.disabled = missedTotal === 0;
+        missedBtn.textContent = missedTotal > 0 ? `批次重譯漏翻段落 (${missedTotal})` : '批次重譯漏翻段落';
+    }
+
+    const dlBtn = document.getElementById('downloadBtn');
+    if (dlBtn) {
+        dlBtn.textContent = reportFileType === 'epub' ? '下載修訂後 EPUB' : '下載修訂後 TXT';
+    }
+
+    updateUnsavedBanner();
+    _updateAllToggleButtons();
     applyFilter(currentFilter);
 }
 
-// 應用篩選
+function _normConf(p) {
+    const raw = p && p.confidence !== undefined && p.confidence !== null ? Number(p.confidence) : 1.0;
+    return raw > 1 ? raw / 100.0 : raw;
+}
+
+function _isMissedType(p) {
+    const types = Array.isArray(p.issue_types) ? p.issue_types : [];
+    return types.some(t => t === 'untranslated' || t === 'hangul_leak' || t === 'empty' || t === 'truncated');
+}
+
+function _isProblemPara(p) {
+    const issues = Array.isArray(p.issues) ? p.issues : [];
+    return issues.length > 0 || _normConf(p) < 0.80;
+}
+
+function onChapterFilterChange(chapterVal) {
+    selectedChapter = chapterVal || '';
+    applyFilter(currentFilter);
+}
+
 function applyFilter(filter) {
     currentFilter = filter;
 
     if (filter === 'all') {
         filteredParagraphs = [...allParagraphs];
     } else if (filter === 'low') {
-        filteredParagraphs = allParagraphs.filter(p => (p.confidence || 1.0) < 0.7);
+        filteredParagraphs = allParagraphs
+            .filter(p => !p.dismissed && _isProblemPara(p))
+            .sort((a, b) => _normConf(a) - _normConf(b));
+    } else if (filter === 'missed') {
+        filteredParagraphs = allParagraphs
+            .filter(p => !p.dismissed && _isMissedType(p))
+            .sort((a, b) => _normConf(a) - _normConf(b));
+    } else if (filter === 'anomaly') {
+        filteredParagraphs = allParagraphs
+            .filter(p => !p.dismissed && (p.issue_types || []).some(t => t === 'anomaly' || t === 'placeholder'))
+            .sort((a, b) => _normConf(a) - _normConf(b));
+    } else if (filter === 'glossary') {
+        filteredParagraphs = allParagraphs
+            .filter(p => !p.dismissed && (p.issue_types || []).includes('glossary'))
+            .sort((a, b) => _normConf(a) - _normConf(b));
     } else if (filter === 'high') {
-        filteredParagraphs = allParagraphs.filter(p => (p.confidence || 1.0) >= 0.7);
+        filteredParagraphs = allParagraphs.filter(p => !_isProblemPara(p));
+    }
+
+    if (selectedChapter) {
+        filteredParagraphs = filteredParagraphs.filter(p => p.chapter_href === selectedChapter);
     }
 
     renderParagraphs();
 }
 
-// 渲染段落列表
+const _ISSUE_BADGE_MAP = {
+    untranslated: { label: '原文未翻譯', cls: 'qc-issue-crimson' },
+    hangul_leak: { label: '韓文殘留', cls: 'qc-issue-crimson' },
+    empty: { label: '譯文空白', cls: 'qc-issue-crimson' },
+    anomaly: { label: '模型異常', cls: 'qc-issue-crimson' },
+    truncated: { label: '疑似嚴重漏翻', cls: 'qc-issue-amber' },
+    over_expanded: { label: '譯文異常膨脹', cls: 'qc-issue-amber' },
+    placeholder: { label: '佔位符異常', cls: 'qc-issue-amber' },
+    glossary: { label: '術語不一致', cls: 'qc-issue-amber' }
+};
+
+function _renderIssueBadges(para) {
+    const types = Array.isArray(para.issue_types) ? para.issue_types : [];
+    const badges = types
+        .map(t => _ISSUE_BADGE_MAP[t])
+        .filter(Boolean)
+        .map(b => `<span class="qc-issue-badge ${b.cls}">${escapeHtml(b.label)}</span>`);
+    if (para.dismissed) {
+        badges.push('<span class="qc-issue-badge qc-issue-sage">已忽略</span>');
+    } else if (para.edited && types.length === 0 && (para.issues || []).length === 0) {
+        badges.push('<span class="qc-issue-badge qc-issue-sage">已修訂</span>');
+    }
+    return badges.join('');
+}
+
+function _renderContextDrawerHtml(centerIndex) {
+    if (!expandedContextIndices.has(centerIndex)) return '';
+    const items = contextDrawerCache.get(centerIndex);
+    if (!items) {
+        return '<div class="qc-context-drawer"><div style="font-size:12px;color:var(--text-muted);">載入前後文中...</div></div>';
+    }
+    if (!items.length) {
+        return '<div class="qc-context-drawer"><div style="font-size:12px;color:var(--text-muted);">無前後文資料</div></div>';
+    }
+    const blockIndices = items.map(it => it.index).filter(idx => idx !== undefined && idx !== null);
+    const rowsHtml = items.map(it => {
+        const isCurr = it.index === centerIndex;
+        const ch = it.chapter_href ? ` · ${escapeHtml(it.chapter_href.split('/').pop() || it.chapter_href)}` : '';
+        return `
+            <div class="qc-context-row ${isCurr ? 'is-current' : ''}">
+                <div class="qc-context-meta">#${it.index + 1}${ch}${isCurr ? '（目前段落）' : ''}</div>
+                <div class="qc-context-grid">
+                    <div style="color:var(--text-muted);">${escapeHtml(it.source_text || '')}</div>
+                    <div>${escapeHtml(it.translated_text || '')}</div>
+                </div>
+            </div>
+        `;
+    }).join('');
+
+    return `
+        <div class="qc-context-drawer">
+            <div class="qc-context-header">
+                <span>前後文預覽（±2 段）</span>
+                <button type="button" class="btn btn-secondary" style="padding:4px 10px;font-size:12px;" onclick="selectContextBlock(${JSON.stringify(blockIndices)})">選取此區間重譯</button>
+            </div>
+            ${rowsHtml}
+        </div>
+    `;
+}
+
 function renderParagraphs() {
     const container = document.getElementById('paragraphList');
     container.innerHTML = '';
 
     if (filteredParagraphs.length === 0) {
-        container.innerHTML = '<div class="empty-state"><p>沒有符合條件的段落</p></div>';
+        const summary = (qualityReport && qualityReport.summary) || {};
+        const problemCount = summary.problem_count ?? summary.low_quality_count ?? 0;
+        if (!allSectionExpanded && problemCount === 0 && currentFilter === 'low' && !selectedChapter) {
+            container.innerHTML = `
+                <div class="qc-clean-state">
+                    <h3>太好了！未發現漏翻或品質問題段落。</h3>
+                    <p>全書共 ${allTotalItems} 個段落皆通過品質檢查。</p>
+                    <button type="button" class="btn btn-secondary" onclick="expandAllParagraphs(false)">展開全部段落（共 ${allTotalItems} 段）</button>
+                </div>
+            `;
+        } else {
+            container.innerHTML = '<div class="empty-state"><p>沒有符合條件的段落</p></div>';
+        }
+        updateSelectedCount();
+        _updateAllToggleButtons();
         return;
     }
 
     filteredParagraphs.forEach(para => {
-        const confidence = para.confidence || 1.0;
-        const isLowQuality = confidence < 0.7;
+        const confidence = _normConf(para);
+        const isProblem = _isProblemPara(para);
+        const isSevere = isProblem && confidence < 0.80;
+        const isWarning = isProblem && confidence >= 0.80;
         const isSelected = selectedIndices.has(para.index);
+        const isDismissed = Boolean(para.dismissed);
 
         const item = document.createElement('div');
-        item.className = `paragraph-item ${isLowQuality ? 'low-quality' : ''} ${isSelected ? 'selected' : ''}`;
+        item.className = [
+            'paragraph-item',
+            isSevere ? 'low-quality' : (isWarning ? 'warning-quality' : ''),
+            isDismissed ? 'dismissed-item' : '',
+            isSelected ? 'selected' : ''
+        ].filter(Boolean).join(' ');
         item.dataset.index = para.index;
+
+        const chapterLabel = para.chapter_href
+            ? `<span class="chapter-tag" title="${escapeHtml(para.chapter_href)}">${escapeHtml(para.chapter_href.split('/').pop() || para.chapter_href)}</span>`
+            : '';
+        const issueBadges = _renderIssueBadges(para);
+        const issueDetailHtml = (para.issues && para.issues.length > 0)
+            ? `<div class="qc-issue-detail">${escapeHtml(para.issues.join('；'))}</div>`
+            : '';
+        const dismissBtnHtml = isProblem && !isDismissed
+            ? `<button type="button" class="btn-small btn-dismiss" data-action="dismiss" data-index="${para.index}">忽略此項</button>`
+            : (isDismissed
+                ? `<button type="button" class="btn-small btn-dismiss" data-action="undismiss" data-index="${para.index}">取消忽略</button>`
+                : '');
+        const ctxOpen = expandedContextIndices.has(para.index);
+        const ctxBtnHtml = `<button type="button" class="btn-small btn-context" data-action="context" data-index="${para.index}">${ctxOpen ? '收起前後文' : '查看前後文'}</button>`;
+        const ctxDrawerHtml = _renderContextDrawerHtml(para.index);
+        const cardStatus = cardStatusMap.get(para.index);
+        const cardStatusCls = cardStatus
+            ? (cardStatus.tone === 'loading' ? 'is-loading' : (cardStatus.tone === 'error' ? 'is-error' : 'is-success'))
+            : '';
+        const cardStatusHtml = `<span class="qc-card-status ${cardStatusCls}" data-status-index="${para.index}" title="${cardStatus ? escapeHtml(cardStatus.text) : ''}" style="${cardStatus ? '' : 'display:none;'}">${cardStatus ? escapeHtml(cardStatus.text) : ''}</span>`;
 
         item.innerHTML = `
             <div class="paragraph-header">
-                <div style="display: flex; align-items: center; gap: 10px;">
+                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
                     <input type="checkbox" class="checkbox" data-index="${para.index}" ${isSelected ? 'checked' : ''}>
                     <span class="paragraph-index">#${para.index + 1}</span>
+                    ${chapterLabel}
+                    ${issueBadges}
                 </div>
                 <span class="confidence-badge confidence-${getConfidenceLevel(confidence)}">
-                    置信度: ${(confidence * 100).toFixed(0)}%
+                    置信度 ${(confidence * 100).toFixed(0)}%
                 </span>
             </div>
+            ${issueDetailHtml}
             <div class="paragraph-content">
                 <div class="text-box original">
                     <label>原文</label>
-                    <textarea readonly>${para.original || para.text}</textarea>
+                    <textarea readonly>${escapeHtml(para.original || para.source_text || para.text)}</textarea>
                 </div>
                 <div class="text-box translation">
                     <label>譯文</label>
-                    <textarea data-index="${para.index}">${para.text}</textarea>
+                    <textarea data-index="${para.index}">${escapeHtml(para.text ?? para.translated_text ?? '')}</textarea>
                 </div>
             </div>
             <div class="paragraph-actions">
-                <button class="btn-small btn-retry" data-index="${para.index}">
-                    🔄 重新翻譯
-                </button>
-                <button class="btn-small btn-save" data-index="${para.index}">
-                    💾 保存修改
-                </button>
+                <button class="btn-small btn-retry" data-index="${para.index}">重新翻譯</button>
+                <button class="btn-small btn-save" data-index="${para.index}">暫存修訂</button>
+                ${ctxBtnHtml}
+                ${dismissBtnHtml}
+                ${cardStatusHtml}
             </div>
+            ${ctxDrawerHtml}
         `;
 
         container.appendChild(item);
     });
 
     updateSelectedCount();
+    _updateAllToggleButtons();
 }
 
-// 獲取置信度級別
 function getConfidenceLevel(confidence) {
     if (confidence >= 0.8) return 'high';
     if (confidence >= 0.5) return 'medium';
     return 'low';
 }
 
-// 設置事件監聽
 function setupEventListeners() {
-    // 篩選按鈕
     document.querySelectorAll('.filter-btn').forEach(btn => {
         btn.addEventListener('click', () => {
+            if (allSectionExpanded) {
+                allSectionExpanded = false;
+                allOffset = 0;
+                allHasMore = false;
+                allParagraphs = problemParagraphs.map(_normalizeReportParagraph);
+                _updateAllToggleButtons();
+            }
             document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
             btn.classList.add('active');
+            lastCheckedIndex = null;
             applyFilter(btn.dataset.filter);
         });
     });
 
-    // 批量重試
     document.getElementById('batchRetryBtn').addEventListener('click', batchRetry);
-
-    // 保存全部
     document.getElementById('saveAllBtn').addEventListener('click', saveAll);
-
-    // 下載文件
     document.getElementById('downloadBtn').addEventListener('click', downloadFile);
 
-    // 段落操作（使用事件委託）
     document.getElementById('paragraphList').addEventListener('click', async (e) => {
         const target = e.target;
 
-        // 複選框
         if (target.classList.contains('checkbox')) {
-            const index = parseInt(target.dataset.index);
-            if (target.checked) {
+            const index = parseInt(target.dataset.index, 10);
+            const shouldCheck = target.checked;
+            if (e.shiftKey && lastCheckedIndex !== null && lastCheckedIndex !== index) {
+                const visible = filteredParagraphs.map(p => p.index);
+                const startPos = visible.indexOf(lastCheckedIndex);
+                const endPos = visible.indexOf(index);
+                if (startPos !== -1 && endPos !== -1) {
+                    const [lo, hi] = startPos < endPos ? [startPos, endPos] : [endPos, startPos];
+                    for (let i = lo; i <= hi; i++) {
+                        if (shouldCheck) {
+                            selectedIndices.add(visible[i]);
+                        } else {
+                            selectedIndices.delete(visible[i]);
+                        }
+                    }
+                }
+            } else if (shouldCheck) {
                 selectedIndices.add(index);
             } else {
                 selectedIndices.delete(index);
             }
+            lastCheckedIndex = index;
             updateSelectedCount();
             renderParagraphs();
         }
 
-        // 重新翻譯按鈕
         if (target.classList.contains('btn-retry')) {
-            const index = parseInt(target.dataset.index);
+            const index = parseInt(target.dataset.index, 10);
             await retryParagraph(index);
         }
 
-        // 保存按鈕
         if (target.classList.contains('btn-save')) {
-            const index = parseInt(target.dataset.index);
+            const index = parseInt(target.dataset.index, 10);
             await saveParagraph(index);
+        }
+
+        if (target.dataset.action === 'context') {
+            const index = parseInt(target.dataset.index, 10);
+            await toggleContextDrawer(index);
+        }
+
+        if (target.dataset.action === 'dismiss') {
+            const index = parseInt(target.dataset.index, 10);
+            await dismissParagraph(index, true);
+        }
+
+        if (target.dataset.action === 'undismiss') {
+            const index = parseInt(target.dataset.index, 10);
+            await dismissParagraph(index, false);
+        }
+    });
+
+    document.getElementById('paragraphList').addEventListener('input', (e) => {
+        const target = e.target;
+        if (target.tagName === 'TEXTAREA' && target.dataset.index !== undefined) {
+            const index = parseInt(target.dataset.index, 10);
+            const para = allParagraphs.find(p => p.index === index);
+            if (!para) return;
+            const newText = target.value;
+            para.text = newText;
+            para.translated_text = newText;
+            dirtyIndices.add(index);
+            dirtyOverrides.set(index, {
+                ...(dirtyOverrides.get(index) || {}),
+                text: newText,
+                translated_text: newText
+            });
+            updateUnsavedBanner();
         }
     });
 }
 
-// 更新選中數量
+function toggleSelectAllVisible(checked) {
+    filteredParagraphs.forEach(p => {
+        if (checked) {
+            selectedIndices.add(p.index);
+        } else {
+            selectedIndices.delete(p.index);
+        }
+    });
+    updateSelectedCount();
+    renderParagraphs();
+}
+
 function updateSelectedCount() {
     const count = selectedIndices.size;
     document.getElementById('selectedCount').textContent =
         count > 0 ? `已選中 ${count} 段` : '';
     document.getElementById('batchRetryBtn').disabled = count === 0;
+    const selectAllCb = document.getElementById('selectAllVisibleCheckbox');
+    if (selectAllCb) {
+        selectAllCb.checked = filteredParagraphs.length > 0 && filteredParagraphs.every(p => selectedIndices.has(p.index));
+    }
+    if (count === 0) {
+        _qcSetResumeState(null);
+    }
 }
 
-// 重新翻譯單個段落
+async function toggleContextDrawer(index) {
+    if (expandedContextIndices.has(index)) {
+        expandedContextIndices.delete(index);
+        renderParagraphs();
+        return;
+    }
+    expandedContextIndices.add(index);
+    if (!contextDrawerCache.has(index)) {
+        renderParagraphs();
+        try {
+            const resp = await qcFetch(
+                `${API_BASE}/quality-report/${encodeURIComponent(taskId)}/context?index=${encodeURIComponent(index)}&radius=2`
+            );
+            handleAuthRedirect(resp);
+            const data = await parseJsonResponse(resp);
+            const items = data.items || [];
+            contextDrawerCache.set(index, items);
+            items.forEach(it => {
+                if (it && it.index !== undefined) {
+                    contextParagraphLookup.set(it.index, {
+                        index: it.index,
+                        chapter_href: it.chapter_href,
+                        original: it.source_text || '',
+                        text: it.translated_text || '',
+                        translated_text: it.translated_text || ''
+                    });
+                }
+            });
+        } catch (err) {
+            expandedContextIndices.delete(index);
+            showToast(`無法載入前後文: ${err.message}`, 'error');
+        }
+    }
+    renderParagraphs();
+}
+
+function selectContextBlock(indices) {
+    (indices || []).forEach(idx => selectedIndices.add(idx));
+    updateSelectedCount();
+    renderParagraphs();
+    showToast(`已選取 ${(indices || []).length} 段前後文加入重譯佇列`, 'info');
+}
+
+async function dismissParagraph(index, dismissed = true) {
+    try {
+        const resp = await qcFetch(`${API_BASE}/quality-report/${encodeURIComponent(taskId)}/dismiss`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ index, dismissed })
+        });
+        handleAuthRedirect(resp);
+        const data = await parseJsonResponse(resp);
+        if (data.status !== 'success') {
+            throw new Error(data.error || '更新忽略狀態失敗');
+        }
+        qualityReport.summary = data.summary || qualityReport.summary;
+
+        const updateItemFlag = (arr) => {
+            const target = arr.find(p => p.index === index);
+            if (target) target.dismissed = dismissed;
+        };
+        updateItemFlag(allParagraphs);
+        updateItemFlag(problemParagraphs);
+
+        if (dismissed) {
+            selectedIndices.delete(index);
+            lastDismissedUndo = index;
+            const undoBanner = document.getElementById('qcUndoBanner');
+            const undoText = document.getElementById('qcUndoText');
+            if (undoText) undoText.textContent = `已忽略段落 #${index + 1}（已從需校對統計中排除）`;
+            if (undoBanner) undoBanner.style.display = 'flex';
+            showToast(`已忽略段落 #${index + 1}`, 'success');
+        } else {
+            _hideUndoBanner();
+            showToast(`已恢復顯示段落 #${index + 1}`, 'success');
+        }
+        displayReport();
+    } catch (err) {
+        showToast(`操作失敗: ${err.message}`, 'error');
+    }
+}
+
+async function undoLastDismiss() {
+    if (lastDismissedUndo === null || lastDismissedUndo === undefined) return;
+    const idx = lastDismissedUndo;
+    await dismissParagraph(idx, false);
+}
+
+async function fetchProjectGlossary() {
+    if (!taskId) return [];
+    try {
+        const token = window.ktaleFirebase ? await window.ktaleFirebase.getIdToken() : null;
+        if (!token) return [];
+        const resp = await qcFetch(`${API_BASE}/projects/${encodeURIComponent(taskId)}/glossary`);
+        const data = await parseJsonResponse(resp);
+        return data.glossary || [];
+    } catch (e) {
+        return [];
+    }
+}
+
+function _qcSetResumeState(info) {
+    const resumeBtn = document.getElementById('resumeQcBtn');
+    const batchBtn = document.getElementById('batchRetryBtn');
+    const hasMore = Boolean(info && info.taskId && (!info.total || info.done < info.total));
+    qcStoppedTask = hasMore ? info : null;
+    if (resumeBtn) {
+        resumeBtn.style.display = hasMore ? 'inline-block' : 'none';
+        resumeBtn.disabled = !hasMore;
+        resumeBtn.textContent = '繼續檢查';
+    }
+    if (batchBtn) {
+        batchBtn.classList.toggle('btn-primary', !hasMore);
+        batchBtn.classList.toggle('btn-secondary', hasMore);
+        batchBtn.textContent = hasMore ? '重新開始' : '批量重譯選中段落';
+    }
+}
+
+function _qcSetStopState(isRunning, total = 0) {
+    const stopBtn = document.getElementById('stopQcBtn');
+    const resumeBtn = document.getElementById('resumeQcBtn');
+    const batchBtn = document.getElementById('batchRetryBtn');
+    const banner = document.getElementById('qcStopBanner');
+    if (stopBtn) {
+        stopBtn.style.display = isRunning ? 'inline-block' : 'none';
+        stopBtn.disabled = !isRunning;
+        stopBtn.textContent = '停止';
+    }
+    if (isRunning && resumeBtn) {
+        resumeBtn.style.display = 'none';
+        resumeBtn.disabled = true;
+    }
+    if (batchBtn) {
+        batchBtn.disabled = isRunning || selectedIndices.size === 0;
+    }
+    if (isRunning && banner) {
+        banner.style.display = 'none';
+        banner.textContent = '';
+    }
+    if (!isRunning) {
+        qcActiveTask = { taskId: null, controller: null, total: 0 };
+    } else {
+        qcActiveTask.total = total;
+    }
+}
+
+function _qcShowStoppedBanner(done, total) {
+    const banner = document.getElementById('qcStopBanner');
+    const msg = `已手動停止（已完成 ${done}/${total}，已保留目前進度）`;
+    if (banner) {
+        banner.textContent = msg;
+        banner.style.display = 'block';
+    }
+    showToast(msg, 'info');
+}
+
+async function qcStopActiveTask() {
+    if (qcActiveBatchControllers.size > 0) {
+        await stopBatchRetry();
+        return;
+    }
+    const stopBtn = document.getElementById('stopQcBtn');
+    if (stopBtn) {
+        stopBtn.textContent = '正在停止...';
+        stopBtn.disabled = true;
+    }
+    const { taskId: activeId, controller } = qcActiveTask;
+    if (activeId) {
+        try {
+            const resp = await qcFetch(`${API_BASE}/tasks/${encodeURIComponent(activeId)}/stop`, { method: 'POST' });
+            if (resp.ok) return;
+        } catch (e) {}
+    }
+    if (controller) {
+        try { controller.abort(); } catch (e) {}
+    }
+}
+
+function _setCardStatus(index, text, tone = 'loading') {
+    if (text) {
+        cardStatusMap.set(index, { text, tone });
+    } else {
+        cardStatusMap.delete(index);
+    }
+    const statusEl = document.querySelector(`.qc-card-status[data-status-index="${index}"]`);
+    if (statusEl) {
+        statusEl.textContent = text || '';
+        statusEl.title = text || '';
+        statusEl.className = `qc-card-status ${tone === 'loading' ? 'is-loading' : (tone === 'error' ? 'is-error' : 'is-success')}`;
+        statusEl.style.display = text ? 'inline-flex' : 'none';
+    }
+}
+
+function _getParagraphContext(index) {
+    const ctx = [];
+    for (let i = index - 3; i < index; i++) {
+        if (i < 0) continue;
+        const p = allParagraphs.find(item => item.index === i) || contextParagraphLookup.get(i);
+        const text = p ? (p.original || p.text || '') : '';
+        if (text) ctx.push(text);
+    }
+    return ctx;
+}
+
+function _buildRetryHeaders() {
+    const headers = { 'Content-Type': 'application/json' };
+    const userKey = getSessionByokKey();
+    if (userKey) {
+        headers['X-User-API-Key'] = userKey;
+    }
+    return headers;
+}
+
+function _sleepWithSignal(ms, signal) {
+    return new Promise((resolve, reject) => {
+        if (signal && signal.aborted) {
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+            return;
+        }
+        const timer = setTimeout(() => {
+            if (signal) signal.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+        const onAbort = () => {
+            clearTimeout(timer);
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+        };
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
+function _isRetryableBatchError(err) {
+    if (!err || err.name === 'AbortError') return false;
+    const msg = String(err.message || '');
+    if (/HTTP\s*(429|500|502|503|504)\b/i.test(msg)) return true;
+    return err instanceof TypeError || /network|failed to fetch|timeout|ECONNRESET/i.test(msg);
+}
+
+function _recomputeLiveReportSummary() {
+    if (!qualityReport) return;
+    const activeProblems = problemParagraphs.filter(p => !p.dismissed && _isProblemPara(p));
+    const problemCount = activeProblems.length;
+    const missedCount = activeProblems.filter(p => _isMissedType(p)).length;
+    const anomalyCount = activeProblems.filter(p => (p.issue_types || []).some(t => t === 'anomaly' || t === 'placeholder')).length;
+    const glossaryCount = activeProblems.filter(p => (p.issue_types || []).includes('glossary')).length;
+    const total = (qualityReport.summary && qualityReport.summary.total) ?? allTotalItems ?? allParagraphs.length;
+    const lowPct = total > 0 ? (problemCount / total) * 100 : 0;
+
+    qualityReport.summary = {
+        ...(qualityReport.summary || {}),
+        total,
+        problem_count: problemCount,
+        low_quality_count: problemCount,
+        missed_count: missedCount,
+        anomaly_count: anomalyCount,
+        glossary_count: glossaryCount,
+        low_quality_percent: lowPct
+    };
+
+    const lowEl = document.getElementById('lowQualityCount');
+    if (lowEl) lowEl.textContent = problemCount;
+    const pctEl = document.getElementById('qualityPercent');
+    if (pctEl) pctEl.textContent = `${(100 - lowPct).toFixed(1)}%`;
+
+    const missedBtn = document.getElementById('batchRetryMissedBtn');
+    if (missedBtn) {
+        missedBtn.textContent = missedCount > 0 ? `批次重譯漏翻段落 (${missedCount})` : '批次重譯漏翻段落';
+        if (qcActiveBatchControllers.size === 0) {
+            missedBtn.disabled = missedCount === 0;
+        }
+    }
+    _updateFilterCounts();
+}
+
+function _setCardRetryBusy(index, isBusy) {
+    const btn = document.querySelector(`.btn-retry[data-index="${index}"]`);
+    if (btn) {
+        btn.disabled = Boolean(isBusy);
+        btn.textContent = isBusy ? '重譯中...' : '重新翻譯';
+    }
+}
+
 async function retryParagraph(index) {
     const para = allParagraphs.find(p => p.index === index);
     if (!para) return;
 
+    const controller = new AbortController();
+    qcActiveTask = { taskId: null, controller, total: 1 };
+    _qcSetStopState(true, 1);
+    _setCardRetryBusy(index, true);
+    _setCardStatus(index, '重譯中...', 'loading');
+
     try {
-        showToast('重新翻譯中...', 'info');
+        showToast(`正在重新翻譯 #${index + 1}...`, 'info');
 
-        // 獲取API配置
-        const apiKey = localStorage.getItem('translate_api_key');
-        const baseUrl = localStorage.getItem('translate_base_url') || 'https://api.deepseek.com';
-        const model = localStorage.getItem('translate_model') || 'deepseek-chat';
+        const headers = _buildRetryHeaders();
+        const context = _getParagraphContext(index);
+        const glossary = await fetchProjectGlossary();
+        const cfgPayload = _getQcLlmPayload();
 
-        if (!apiKey) {
-            showToast('請先在翻譯頁面設置 API Key', 'error');
-            return;
-        }
-
-        // 獲取上下文（前後 3 段）
-        const context = allParagraphs
-            .filter(p => p.index >= index - 3 && p.index < index)
-            .map(p => p.original || p.text);
-
-        const response = await fetch(`${API_BASE}/retry-paragraph`, {
+        const response = await qcFetch(`${API_BASE}/retry-paragraph`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers,
+            signal: controller.signal,
             body: JSON.stringify({
                 original: para.original || para.text,
-                context: context,
-                glossary: JSON.parse(localStorage.getItem('current_glossary') || '[]'),
-                api_key: apiKey,
-                base_url: baseUrl,
-                model: model
+                context,
+                glossary,
+                ...cfgPayload
             })
         });
 
-        const data = await response.json();
+        handleAuthRedirect(response);
+        const data = await parseJsonResponse(response);
 
         if (data.status === 'success') {
-            // 更新段落
             para.text = data.translation;
+            para.translated_text = data.translation;
             para.confidence = data.confidence;
+            para.issue_types = Array.isArray(data.issue_types) ? data.issue_types : [];
+            para.issues = Array.isArray(data.issues) ? data.issues : [];
+            para.edited = true;
+            dirtyIndices.add(para.index);
+            dirtyOverrides.set(para.index, {
+                text: para.text,
+                translated_text: para.translated_text,
+                confidence: para.confidence,
+                issue_types: para.issue_types,
+                issues: para.issues,
+                edited: true
+            });
+            const probTarget = problemParagraphs.find(p => p.index === para.index);
+            if (probTarget) Object.assign(probTarget, dirtyOverrides.get(para.index));
 
-            // 更新 textarea
+            _setCardStatus(index, '已更新', 'success');
             const textarea = document.querySelector(`textarea[data-index="${index}"]`);
             if (textarea) textarea.value = data.translation;
 
-            // 更新置信度徽章
-            const badge = document.querySelector(`[data-index="${index}"]`)
-                .closest('.paragraph-item')
-                .querySelector('.confidence-badge');
-            badge.textContent = `置信度: ${(data.confidence * 100).toFixed(0)}%`;
-            badge.className = `confidence-badge confidence-${getConfidenceLevel(data.confidence)}`;
-
-            showToast('重新翻譯成功', 'success');
+            updateUnsavedBanner();
+            renderParagraphs();
+            showToast(`段落 #${index + 1} 重新翻譯成功`, 'success');
         } else {
             throw new Error(data.error || '翻譯失敗');
         }
     } catch (error) {
-        console.error('重新翻譯失敗:', error);
-        showToast(`翻譯失敗: ${error.message}`, 'error');
-    }
-}
-
-// 批量重試
-async function batchRetry() {
-    if (selectedIndices.size === 0) return;
-
-    const confirmed = confirm(`確定要重新翻譯選中的 ${selectedIndices.size} 個段落嗎？`);
-    if (!confirmed) return;
-
-    try {
-        showToast(`批量重新翻譯 ${selectedIndices.size} 段...`, 'info');
-
-        const apiKey = localStorage.getItem('translate_api_key');
-        const baseUrl = localStorage.getItem('translate_base_url') || 'https://api.deepseek.com';
-        const model = localStorage.getItem('translate_model') || 'deepseek-chat';
-
-        if (!apiKey) {
-            showToast('請先在翻譯頁面設置 API Key', 'error');
+        if (error && error.name === 'AbortError') {
+            _setCardStatus(index, '', 'loading');
+            _qcShowStoppedBanner(0, 1);
             return;
         }
-
-        const paragraphs = Array.from(selectedIndices).map(index => {
-            const para = allParagraphs.find(p => p.index === index);
-            return {
-                index: para.index,
-                original: para.original || para.text
-            };
-        });
-
-        const response = await fetch(`${API_BASE}/batch-retry`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                paragraphs: paragraphs,
-                glossary: JSON.parse(localStorage.getItem('current_glossary') || '[]'),
-                api_key: apiKey,
-                base_url: baseUrl,
-                model: model
-            })
-        });
-
-        const data = await response.json();
-
-        if (data.status === 'success') {
-            // 更新所有段落
-            data.translations.forEach(trans => {
-                const para = allParagraphs.find(p => p.index === trans.index);
-                if (para) {
-                    para.text = trans.translation;
-                    para.confidence = trans.confidence;
-                }
-            });
-
-            // 重新渲染
-            renderParagraphs();
-            showToast(`成功重新翻譯 ${data.translations.length} 段`, 'success');
-
-            // 清空選擇
-            selectedIndices.clear();
-            updateSelectedCount();
-        } else {
-            throw new Error(data.error || '批量翻譯失敗');
-        }
-    } catch (error) {
-        console.error('批量翻譯失敗:', error);
-        showToast(`批量翻譯失敗: ${error.message}`, 'error');
+        _setCardStatus(index, '重譯失敗', 'error');
+        showToast(`翻譯失敗: ${error.message}`, 'error');
+    } finally {
+        _setCardRetryBusy(index, false);
+        _qcSetStopState(false);
     }
 }
 
-// 保存單個段落
+function _updateBatchProgressUI({ visible = true, done = 0, total = 0, succeeded = 0, failed = 0, currentLabel = '', stopping = false }) {
+    const card = document.getElementById('qcBatchProgressCard');
+    const textEl = document.getElementById('qcBatchProgressText');
+    const curEl = document.getElementById('qcBatchCurrentIdx');
+    const barEl = document.getElementById('qcBatchProgressBar');
+    const stopBtn = document.getElementById('stopBatchRetryBtn');
+
+    if (card) card.style.display = visible ? 'block' : 'none';
+    if (!visible) return;
+
+    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    if (textEl) textEl.textContent = `重譯進度：${done} / ${total}（成功 ${succeeded}，失敗 ${failed}）`;
+    if (curEl) curEl.textContent = currentLabel || '';
+    if (barEl) barEl.style.width = `${pct}%`;
+    if (stopBtn) {
+        stopBtn.disabled = stopping || done >= total;
+        stopBtn.textContent = stopping ? '正在停止...' : '停止重譯';
+    }
+}
+
+async function stopBatchRetry() {
+    qcBatchStopRequested = true;
+    const stopBtn = document.getElementById('stopBatchRetryBtn');
+    if (stopBtn) {
+        stopBtn.disabled = true;
+        stopBtn.textContent = '正在停止...';
+    }
+    const pendingStops = [];
+    for (const [subTaskId, controller] of qcActiveBatchControllers.entries()) {
+        if (subTaskId) {
+            pendingStops.push(
+                qcFetch(`${API_BASE}/tasks/${encodeURIComponent(subTaskId)}/stop`, { method: 'POST' }).catch(() => {})
+            );
+        }
+        if (controller) {
+            try { controller.abort(); } catch (e) {}
+        }
+    }
+    const { taskId: activeId, controller } = qcActiveTask;
+    if (activeId && !qcActiveBatchControllers.has(activeId)) {
+        pendingStops.push(
+            qcFetch(`${API_BASE}/tasks/${encodeURIComponent(activeId)}/stop`, { method: 'POST' }).catch(() => {})
+        );
+    }
+    if (controller) {
+        try { controller.abort(); } catch (e) {}
+    }
+    if (pendingStops.length) {
+        await Promise.allSettled(pendingStops);
+    }
+}
+
+function _applySubBatchTranslations(data, persisted) {
+    const translations = Array.isArray(data.translations) ? data.translations : [];
+    translations.forEach(trans => {
+        const updateTarget = (arr) => {
+            const target = arr.find(p => p.index === trans.index);
+            if (!target) return;
+            if (trans.ok !== false) {
+                target.text = trans.translation;
+                target.translated_text = trans.translation;
+                target.confidence = trans.confidence;
+                target.issue_types = Array.isArray(trans.issue_types) ? trans.issue_types : [];
+                target.issues = Array.isArray(trans.issues) ? trans.issues : [];
+                target.edited = true;
+            }
+        };
+        updateTarget(allParagraphs);
+        updateTarget(problemParagraphs);
+
+        if (trans.ok !== false) {
+            selectedIndices.delete(trans.index);
+            if (persisted) {
+                dirtyIndices.delete(trans.index);
+                dirtyOverrides.delete(trans.index);
+            } else {
+                dirtyIndices.add(trans.index);
+                dirtyOverrides.set(trans.index, {
+                    text: trans.translation,
+                    translated_text: trans.translation,
+                    confidence: trans.confidence,
+                    issue_types: Array.isArray(trans.issue_types) ? trans.issue_types : [],
+                    issues: Array.isArray(trans.issues) ? trans.issues : [],
+                    edited: true
+                });
+            }
+            _setCardStatus(trans.index, persisted ? '已更新並保存' : '已更新', 'success');
+        } else {
+            const errDetail = String(trans.error || '').trim();
+            _setCardStatus(trans.index, errDetail ? `重譯失敗：${errDetail}` : '重譯失敗', 'error');
+        }
+    });
+    _recomputeLiveReportSummary();
+    updateUnsavedBanner();
+    updateSelectedCount();
+    renderParagraphs();
+}
+
+async function batchRetryMissed() {
+    const missedParas = problemParagraphs.filter(p => !p.dismissed && _isMissedType(p));
+    if (!missedParas.length) {
+        showToast('目前沒有待重譯的漏翻段落', 'info');
+        return;
+    }
+    selectedIndices = new Set(missedParas.map(p => p.index));
+    updateSelectedCount();
+    await _runBatchRetryForIndices(Array.from(selectedIndices), true);
+}
+
+async function batchRetry() {
+    if (selectedIndices.size === 0) return;
+    if (!confirm(`確定要重新翻譯選中的 ${selectedIndices.size} 個段落嗎？`)) return;
+    await _runBatchRetryForIndices(Array.from(selectedIndices), true);
+}
+
+async function _runBatchRetryForIndices(indices, autoPersist = true) {
+    const totalCount = indices.length;
+    if (!totalCount) return;
+
+    qcBatchStopRequested = false;
+    _qcSetResumeState(null);
+
+    const headers = _buildRetryHeaders();
+    const glossary = await fetchProjectGlossary();
+    const cfgPayload = _getQcLlmPayload();
+    const paragraphs = indices.map(index => {
+        const para = allParagraphs.find(p => p.index === index) || contextParagraphLookup.get(index);
+        return {
+            index: para ? para.index : index,
+            original: para ? (para.original || para.text || '') : '',
+            context: _getParagraphContext(para ? para.index : index)
+        };
+    });
+
+    const missedBtn = document.getElementById('batchRetryMissedBtn');
+    const batchBtn = document.getElementById('batchRetryBtn');
+    if (missedBtn) missedBtn.disabled = true;
+    if (batchBtn) batchBtn.disabled = true;
+
+    let doneCount = 0;
+    let succeededCount = 0;
+    let failedCount = 0;
+    let persistedAny = false;
+    const failedDetails = [];
+    const completedParaIndices = new Set();
+    const concurrency = Math.min(3, qcNormalizeConcurrency(document.getElementById('qcConcurrency')?.value));
+    const subBatches = [];
+    for (let offset = 0; offset < paragraphs.length; offset += QC_RETRY_SUB_BATCH_SIZE) {
+        subBatches.push(paragraphs.slice(offset, offset + QC_RETRY_SUB_BATCH_SIZE));
+    }
+
+    qcActiveBatchControllers.clear();
+    _qcSetStopState(true, totalCount);
+    _updateBatchProgressUI({
+        visible: true,
+        done: 0,
+        total: totalCount,
+        succeeded: 0,
+        failed: 0,
+        currentLabel: `受控並發 ${Math.min(concurrency, subBatches.length)} 啟動中...`,
+        stopping: false
+    });
+
+    try {
+        let nextBatchIdx = 0;
+        const workerCount = Math.min(concurrency, subBatches.length);
+
+        const _sendSubBatchWithRetry = async (sub, subTaskId, controller) => {
+            const retryBackoffs = [600, 1500];
+            let lastErr = null;
+            for (let attempt = 0; attempt <= retryBackoffs.length; attempt++) {
+                if (qcBatchStopRequested || controller.signal.aborted) {
+                    const abortErr = new Error('Aborted');
+                    abortErr.name = 'AbortError';
+                    throw abortErr;
+                }
+                try {
+                    const response = await qcFetch(`${API_BASE}/batch-retry`, {
+                        method: 'POST',
+                        headers,
+                        signal: controller.signal,
+                        body: JSON.stringify({
+                            task_id: `${subTaskId}_a${attempt}`,
+                            report_task_id: taskId,
+                            persist: Boolean(autoPersist && taskId),
+                            batch_size: QC_RETRY_SUB_BATCH_SIZE,
+                            concurrency: 1,
+                            paragraphs: sub,
+                            glossary,
+                            ...cfgPayload
+                        })
+                    });
+                    handleAuthRedirect(response);
+                    const data = await parseJsonResponse(response);
+                    if (data.status !== 'success') {
+                        throw new Error(data.error || '子批次重譯失敗');
+                    }
+                    return data;
+                } catch (err) {
+                    lastErr = err;
+                    if (attempt < retryBackoffs.length && _isRetryableBatchError(err)) {
+                        await _sleepWithSignal(retryBackoffs[attempt], controller.signal);
+                        continue;
+                    }
+                    throw err;
+                }
+            }
+            throw lastErr || new Error('重譯失敗');
+        };
+
+        const runWorker = async (workerSlot) => {
+            if (workerSlot > 0) {
+                try {
+                    await _sleepWithSignal(workerSlot * 150, null);
+                } catch (e) {}
+            }
+            let handledByWorker = 0;
+            while (!qcBatchStopRequested) {
+                const batchIdx = nextBatchIdx++;
+                if (batchIdx >= subBatches.length) break;
+
+                if (handledByWorker > 0 && QC_RETRY_PACING_MS > 0) {
+                    try {
+                        await _sleepWithSignal(QC_RETRY_PACING_MS, null);
+                    } catch (e) {}
+                    if (qcBatchStopRequested) break;
+                }
+                handledByWorker++;
+
+                const sub = subBatches[batchIdx];
+                const subTaskId = `qc_sub_${Date.now()}_${batchIdx}`;
+                const controller = new AbortController();
+                qcActiveTask = { taskId: subTaskId, controller, total: totalCount };
+                qcActiveBatchControllers.set(subTaskId, controller);
+
+                const rangeLabel = sub.length === 1
+                    ? `#${sub[0].index + 1}`
+                    : `#${sub[0].index + 1}–#${sub[sub.length - 1].index + 1}`;
+                sub.forEach(p => _setCardStatus(p.index, '重譯中...', 'loading'));
+                _updateBatchProgressUI({
+                    visible: true,
+                    done: doneCount,
+                    total: totalCount,
+                    succeeded: succeededCount,
+                    failed: failedCount,
+                    currentLabel: `並發 ${workerCount} · 正在重譯 ${rangeLabel}（進行中 ${qcActiveBatchControllers.size} 組）`,
+                    stopping: qcBatchStopRequested
+                });
+
+                try {
+                    const data = await _sendSubBatchWithRetry(sub, subTaskId, controller);
+                    const subTrans = Array.isArray(data.translations) ? data.translations : [];
+                    const subOk = data.succeeded_count ?? subTrans.filter(t => t.ok !== false).length;
+                    const subFail = data.failed_count ?? (sub.length - subOk);
+                    succeededCount += subOk;
+                    failedCount += subFail;
+                    doneCount += subTrans.length || sub.length;
+                    subTrans.forEach(t => {
+                        if (t && t.ok === false) {
+                            failedDetails.push(`#${(t.index ?? 0) + 1}: ${t.error || '重譯失敗'}`);
+                        }
+                    });
+                    if (data.stopped) {
+                        subTrans.forEach(t => {
+                            if (t && typeof t.index === 'number') completedParaIndices.add(t.index);
+                        });
+                        qcBatchStopRequested = true;
+                    } else {
+                        sub.forEach(p => completedParaIndices.add(p.index));
+                    }
+                    if (data.persisted) persistedAny = true;
+
+                    _applySubBatchTranslations(data, Boolean(data.persisted));
+                } catch (subErr) {
+                    if (subErr && subErr.name === 'AbortError') {
+                        sub.forEach(p => _setCardStatus(p.index, '', 'loading'));
+                        qcBatchStopRequested = true;
+                        break;
+                    }
+                    const errMsg = (subErr && subErr.message) ? subErr.message : '請求失敗';
+                    sub.forEach(p => {
+                        _setCardStatus(p.index, `重譯失敗：${errMsg}`, 'error');
+                        completedParaIndices.add(p.index);
+                        failedDetails.push(`#${p.index + 1}: ${errMsg}`);
+                    });
+                    failedCount += sub.length;
+                    doneCount += sub.length;
+                } finally {
+                    qcActiveBatchControllers.delete(subTaskId);
+                }
+
+                _updateBatchProgressUI({
+                    visible: true,
+                    done: doneCount,
+                    total: totalCount,
+                    succeeded: succeededCount,
+                    failed: failedCount,
+                    currentLabel: qcBatchStopRequested
+                        ? '已停止'
+                        : (doneCount >= totalCount ? '已完成' : `並發 ${workerCount} · 已完成 ${rangeLabel}`),
+                    stopping: qcBatchStopRequested
+                });
+            }
+        };
+
+        await Promise.all(Array.from({ length: workerCount }, (_, slot) => runWorker(slot)));
+
+        if (qcBatchStopRequested) {
+            const remainingIndices = paragraphs
+                .filter(p => !completedParaIndices.has(p.index))
+                .map(p => p.index);
+            if (remainingIndices.length > 0) {
+                _qcSetResumeState({
+                    taskId: `qc_resume_${Date.now()}`,
+                    done: doneCount,
+                    total: totalCount,
+                    remainingIndices,
+                    autoPersist
+                });
+            }
+            _qcShowStoppedBanner(doneCount, totalCount);
+            showToast(
+                `已停止重譯（已完成 ${doneCount}/${totalCount}，成功 ${succeededCount}，失敗 ${failedCount}${persistedAny ? '，已保存已完成項目' : ''}）`,
+                'info'
+            );
+        } else {
+            _qcSetResumeState(null);
+            const firstErr = failedDetails.length > 0 ? `（${failedDetails[0]}）` : '';
+            showToast(
+                `批次重譯完成：成功 ${succeededCount} 段，失敗 ${failedCount} 段${firstErr}`,
+                failedCount > 0 ? 'error' : 'success'
+            );
+        }
+
+        if (persistedAny && succeededCount > 0) {
+            await loadQualityReport(dirtyIndices.size > 0);
+        }
+    } finally {
+        _qcSetStopState(false);
+        if (missedBtn) {
+            const summary = (qualityReport && qualityReport.summary) || {};
+            const missedTotal = summary.missed_count ?? problemParagraphs.filter(p => !p.dismissed && _isMissedType(p)).length;
+            missedBtn.disabled = missedTotal === 0;
+        }
+        updateSelectedCount();
+    }
+}
+
+async function qcResumeStoppedTask() {
+    if (!qcStoppedTask) return;
+    const saved = qcStoppedTask;
+    if (Array.isArray(saved.remainingIndices) && saved.remainingIndices.length > 0) {
+        await _runBatchRetryForIndices(saved.remainingIndices, Boolean(saved.autoPersist));
+        return;
+    }
+    if (!saved.taskId) return;
+    const resumeBtn = document.getElementById('resumeQcBtn');
+    if (resumeBtn) {
+        resumeBtn.disabled = true;
+        resumeBtn.textContent = '繼續中...';
+    }
+
+    const controller = new AbortController();
+    qcActiveTask = { taskId: saved.taskId, controller, total: saved.total };
+    _qcSetStopState(true, saved.total);
+
+    try {
+        showToast(`繼續檢查剩餘段落 (${saved.done}/${saved.total})...`, 'info');
+        const headers = { 'Content-Type': 'application/json' };
+        const userKey = getSessionByokKey();
+        if (userKey) headers['X-User-API-Key'] = userKey;
+
+        const glossary = await fetchProjectGlossary();
+        const cfgPayload = _getQcLlmPayload();
+        const response = await qcFetch(`${API_BASE}/tasks/${encodeURIComponent(saved.taskId)}/resume`, {
+            method: 'POST',
+            headers,
+            signal: controller.signal,
+            body: JSON.stringify({
+                paragraphs: saved.paragraphs,
+                glossary,
+                ...cfgPayload
+            })
+        });
+        handleAuthRedirect(response);
+        const data = await parseJsonResponse(response);
+        if (data.status !== 'success') {
+            throw new Error(data.error || '繼續檢查失敗');
+        }
+        _applySubBatchTranslations(data, Boolean(data.persisted));
+        _qcSetResumeState(null);
+    } catch (error) {
+        if (error && error.name === 'AbortError') {
+            _qcSetStopState(false);
+            _qcSetResumeState(saved);
+            _qcShowStoppedBanner(saved.done, saved.total);
+            return;
+        }
+        _qcSetStopState(false);
+        _qcSetResumeState(saved);
+        showToast(`繼續檢查失敗: ${error.message}`, 'error');
+    } finally {
+        _qcSetStopState(false);
+    }
+}
+
 async function saveParagraph(index) {
     const textarea = document.querySelector(`textarea[data-index="${index}"]`);
     if (!textarea) return;
@@ -345,70 +1562,693 @@ async function saveParagraph(index) {
         return;
     }
 
-    // 更新本地數據
     const para = allParagraphs.find(p => p.index === index);
     if (para) {
         para.text = newText;
-        para.confidence = 1.0; // 手動編輯視為高質量
+        para.translated_text = newText;
+        para.confidence = 1.0;
+        para.issue_types = [];
+        para.issues = [];
+        para.edited = true;
+        dirtyIndices.add(para.index);
+        dirtyOverrides.set(para.index, {
+            text: para.text,
+            translated_text: para.translated_text,
+            confidence: para.confidence,
+            issue_types: para.issue_types,
+            issues: para.issues,
+            edited: true
+        });
+        updateUnsavedBanner();
+        renderParagraphs();
     }
 
-    showToast('已保存修改（記得點擊"保存全部修改"）', 'success');
+    showToast('已暫存修改（請點擊「保存全部修改」寫回檔案）', 'success');
 }
 
-// 保存全部修改
 async function saveAll() {
     try {
-        showToast('保存修改中...', 'info');
+        showToast('正在保存修改...', 'info');
 
-        const response = await fetch(`${API_BASE}/update-translation`, {
+        const targets = dirtyIndices.size > 0
+            ? Array.from(dirtyIndices).map(idx => {
+                const ov = dirtyOverrides.get(idx);
+                const found = allParagraphs.find(p => p.index === idx) || problemParagraphs.find(p => p.index === idx);
+                return { index: idx, text: (ov && ov.text) || (found && found.text) || '' };
+            }).filter(p => p.text)
+            : allParagraphs.map(p => ({ index: p.index, text: p.text }));
+
+        const response = await qcFetch(`${API_BASE}/update-translation`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 task_id: taskId,
-                paragraphs: allParagraphs.map(p => ({
-                    index: p.index,
-                    text: p.text
-                }))
+                paragraphs: targets
             })
         });
 
-        const data = await response.json();
+        handleAuthRedirect(response);
+        const data = await parseJsonResponse(response);
 
         if (data.status === 'success') {
-            showToast('保存成功！', 'success');
-            // 重新加載報告
+            showToast('全部修改已保存', 'success');
             await loadQualityReport();
         } else {
             throw new Error(data.error || '保存失敗');
         }
     } catch (error) {
-        console.error('保存失敗:', error);
         showToast(`保存失敗: ${error.message}`, 'error');
     }
 }
 
-// 下載文件
-function downloadFile() {
-    // 觸發下載翻譯結果
-    window.location.href = `${API_BASE}/download-result/${taskId}`;
-    showToast('開始下載...', 'success');
+function _parseContentDispositionFilename(disp, fallbackName) {
+    if (!disp) return fallbackName;
+    const starMatch = disp.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i);
+    if (starMatch && starMatch[1]) {
+        try {
+            return decodeURIComponent(starMatch[1].trim().replace(/^"|"$/g, ''));
+        } catch (e) {}
+    }
+    const plainMatch = disp.match(/filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\r\n]+)/i);
+    if (plainMatch) {
+        const raw = (plainMatch[1] || plainMatch[2] || '').trim();
+        if (raw) {
+            try { return decodeURIComponent(raw); } catch (e) { return raw; }
+        }
+    }
+    return fallbackName;
 }
 
-// Toast 通知
+async function downloadFile() {
+    try {
+        const response = await qcFetch(`${API_BASE}/download-result/${encodeURIComponent(taskId)}`);
+        handleAuthRedirect(response);
+        if (!response.ok) {
+            await parseJsonResponse(response);
+        }
+        const blob = await response.blob();
+        const disp = response.headers.get('Content-Disposition') || '';
+        const fallbackName = reportFileType === 'epub' ? 'translated_novel.zh.epub' : 'translated_novel.zh.txt';
+        const filename = _parseContentDispositionFilename(disp, fallbackName);
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast('開始下載...', 'success');
+    } catch (error) {
+        showToast(`下載失敗: ${error.message}`, 'error');
+    }
+}
+
 function showToast(message, type = 'info') {
     const toast = document.getElementById('toast');
     toast.textContent = message;
     toast.className = 'toast show';
 
     if (type === 'error') {
-        toast.style.background = '#ff6b6b';
+        toast.style.background = '#A63A3A';
     } else if (type === 'success') {
-        toast.style.background = '#51cf66';
+        toast.style.background = '#3A6B4C';
     } else {
-        toast.style.background = '#333';
+        toast.style.background = '#1F1D1A';
     }
 
     setTimeout(() => {
         toast.classList.remove('show');
     }, 3000);
+}
+
+// ==================== 服務商預設與模型選擇 ====================
+
+function _qcNormalizeUrl(url) {
+    return String(url || '').trim().replace(/\/+$/, '');
+}
+
+function _qcDetectPreset(url) {
+    const norm = _qcNormalizeUrl(url).toLowerCase();
+    for (const [k, v] of Object.entries(QC_PROVIDER_PRESETS)) {
+        if (norm === v.toLowerCase()) return k;
+    }
+    return 'custom';
+}
+
+function _getQcLlmPayload() {
+    const baseUrl = _qcNormalizeUrl(document.getElementById('qcApiUrl')?.value);
+    const model = (document.getElementById('qcApiModel')?.value || '').trim();
+    const inlineKey = getSessionByokKey();
+    const apiConfigId = inlineKey ? '' : (document.getElementById('qcApiConfigSelect')?.value || '').trim();
+    const outputLang = qcNormalizeOutputLanguage(document.getElementById('qcOutputLanguage')?.value || 'zh-HK');
+    const concurrency = qcNormalizeConcurrency(document.getElementById('qcConcurrency')?.value);
+    const promptSelVal = document.getElementById('qcPromptSelect')?.value || '';
+    const promptTextVal = (document.getElementById('qcCustomPrompt')?.value || '').trim();
+    const out = {
+        output_language: outputLang,
+        target_lang: outputLang,
+        concurrency,
+        max_workers: concurrency
+    };
+    if (baseUrl) out.base_url = baseUrl;
+    if (model) out.model = model;
+    if (apiConfigId) out.api_config_id = apiConfigId;
+    if (promptSelVal === '__system_only__' || !promptTextVal) {
+        out.use_system_default = true;
+        out.custom_prompt = '';
+    } else {
+        out.custom_prompt = promptTextVal;
+        const matchedPrompt = promptSelVal
+            ? qcPrompts.find(p => String(p.id) === String(promptSelVal))
+            : null;
+        if (matchedPrompt && qcGetPromptUnifiedContent(matchedPrompt).trim() === promptTextVal) {
+            out.prompt_id = matchedPrompt.id;
+        }
+    }
+    return out;
+}
+
+function qcGetPromptUnifiedContent(p) {
+    if (!p || typeof p !== 'object') return '';
+    if (typeof p.content === 'string' && p.content.trim()) return p.content.trim();
+    return [p.system_prompt || '', p.user_prompt || '']
+        .map(s => String(s || '').trim())
+        .filter(Boolean)
+        .join('\n\n');
+}
+
+function _setQcPromptStatus(text) {
+    const el = document.getElementById('qcPromptStatus');
+    if (el) el.textContent = text || '';
+}
+
+function _populateQcPromptSelector() {
+    const sel = document.getElementById('qcPromptSelect');
+    if (!sel) return;
+    const prev = sel.value;
+    const eligible = (qcPrompts || [])
+        .filter(p => p.category === 'translation' || p.category === 'quality')
+        .sort((a, b) => {
+            if (a.category !== b.category) return a.category === 'translation' ? -1 : 1;
+            return (a.name || '').localeCompare(b.name || '');
+        });
+    sel.innerHTML =
+        '<option value="">預設：與「04 正文翻譯」相同</option>' +
+        '<option value="__system_only__">僅使用系統格式保護（無風格提示詞）</option>' +
+        eligible.map(p => {
+            const tag = p.category === 'quality' ? '校對' : '翻譯';
+            const defTag = p.is_default ? ' (預設)' : '';
+            return `<option value="${escapeHtml(p.id)}">[${tag}] ${escapeHtml(p.name)}${defTag}</option>`;
+        }).join('');
+    if (prev && (prev === '__system_only__' || eligible.some(p => String(p.id) === String(prev)))) {
+        sel.value = prev;
+    } else {
+        sel.value = '';
+    }
+}
+
+function qcApplyDefaultTranslationPrompt() {
+    const sel = document.getElementById('qcPromptSelect');
+    const ta = document.getElementById('qcCustomPrompt');
+    if (sel) sel.value = '';
+    if (ta) ta.value = qcTranslatePromptText || '';
+    if (qcTranslatePromptText && qcTranslatePromptText.trim()) {
+        _setQcPromptStatus(`目前預設使用：「04 正文翻譯」提示詞（來源：${qcTranslatePromptSource}）`);
+    } else {
+        _setQcPromptStatus('目前預設使用：「04 正文翻譯」設定（僅系統內建格式保護）');
+    }
+}
+
+function qcOnPromptSelectChange() {
+    const sel = document.getElementById('qcPromptSelect');
+    const ta = document.getElementById('qcCustomPrompt');
+    if (!sel || !ta) return;
+    const val = sel.value;
+    if (!val) {
+        qcApplyDefaultTranslationPrompt();
+        return;
+    }
+    if (val === '__system_only__') {
+        ta.value = '';
+        _setQcPromptStatus('目前使用：僅系統內建格式保護（無額外風格提示詞）');
+        return;
+    }
+    const p = qcPrompts.find(item => String(item.id) === String(val));
+    if (p) {
+        ta.value = qcGetPromptUnifiedContent(p);
+        _setQcPromptStatus(`已套用提示詞庫：「${p.name}」`);
+    }
+}
+
+function qcOnPromptTextInput() {
+    const sel = document.getElementById('qcPromptSelect');
+    const ta = document.getElementById('qcCustomPrompt');
+    if (!ta) return;
+    const val = ta.value.trim();
+    if (!val) {
+        if (sel) sel.value = '__system_only__';
+        _setQcPromptStatus('目前為空：將僅使用系統內建格式保護（可點「同步翻譯提示詞」恢復）');
+        return;
+    }
+    if (sel && sel.value && sel.value !== '__system_only__') {
+        const p = qcPrompts.find(item => String(item.id) === String(sel.value));
+        if (!p || qcGetPromptUnifiedContent(p).trim() !== val) {
+            sel.value = '';
+        }
+    } else if (sel && sel.value === '__system_only__') {
+        sel.value = '';
+    }
+    if (val === (qcTranslatePromptText || '').trim()) {
+        _setQcPromptStatus(`目前預設使用：「04 正文翻譯」提示詞（來源：${qcTranslatePromptSource}）`);
+    } else {
+        _setQcPromptStatus('目前使用：手動編輯的重譯提示詞（本次分頁有效）');
+    }
+}
+
+function qcSyncTranslationPrompt() {
+    qcApplyDefaultTranslationPrompt();
+    showToast('已同步「04 正文翻譯」提示詞', 'success');
+}
+
+function qcUseBuiltinTranslatePrompt() {
+    const builtin = (window.DEFAULT_PROMPTS && window.DEFAULT_PROMPTS.translate) || '';
+    const sel = document.getElementById('qcPromptSelect');
+    const ta = document.getElementById('qcCustomPrompt');
+    if (sel) sel.value = '';
+    if (ta) ta.value = builtin;
+    _setQcPromptStatus('已載入系統預設「正文翻譯」範本');
+    showToast('已載入預設翻譯範本', 'success');
+}
+
+function qcClearPrompt() {
+    const sel = document.getElementById('qcPromptSelect');
+    const ta = document.getElementById('qcCustomPrompt');
+    if (sel) sel.value = '__system_only__';
+    if (ta) ta.value = '';
+    _setQcPromptStatus('已清空：僅使用系統內建格式保護（無額外風格提示詞）');
+}
+
+function qcOnOutputLangChange() {
+    const el = document.getElementById('qcOutputLanguage');
+    if (el) el.value = qcNormalizeOutputLanguage(el.value);
+}
+
+function qcOnConcurrencyChange(commit = false) {
+    const el = document.getElementById('qcConcurrency');
+    if (!el) return;
+    const parsed = parseInt(el.value, 10);
+    if (!Number.isFinite(parsed) || parsed < 1) {
+        if (commit) el.value = '2';
+        return;
+    }
+    const normalized = String(Math.min(parsed, 5));
+    if (commit) el.value = normalized;
+    try {
+        sessionStorage.setItem('ktale_qc_concurrency', normalized);
+    } catch (e) {}
+    try {
+        const guestRaw = localStorage.getItem('ktale_guest_settings');
+        const g = guestRaw ? JSON.parse(guestRaw) : {};
+        g.qc_concurrency = parsed;
+        localStorage.setItem('ktale_guest_settings', JSON.stringify(g));
+    } catch (e) {}
+
+    if (qcConcurrencySaveTimer) clearTimeout(qcConcurrencySaveTimer);
+    qcConcurrencySaveTimer = setTimeout(async () => {
+        try {
+            const token = window.ktaleFirebase ? await window.ktaleFirebase.getIdToken() : null;
+            if (!token) return;
+            await qcFetch(`${API_BASE}/settings`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ settings: { qc_concurrency: parsed } })
+            });
+        } catch (e) {}
+    }, 350);
+}
+
+function qcUpdateKeyNote() {
+    const noteEl = document.getElementById('qcKeyNote');
+    const keyInput = document.getElementById('qcApiKey');
+    if (!noteEl) return;
+    const inlineKey = getSessionByokKey();
+    const cfgId = (document.getElementById('qcApiConfigSelect')?.value || '').trim();
+    const cfg = cfgId ? qcApiConfigs.find(c => c.id === cfgId) : null;
+    if (inlineKey) {
+        if (keyInput) keyInput.placeholder = '貼上 API Key（例如 sk-...）';
+        noteEl.style.color = 'var(--text-muted)';
+        noteEl.textContent = cfg
+            ? `已輸入工作階段金鑰（僅存於目前分頁 sessionStorage，將暫時覆寫「${cfg.label}」）。`
+            : '僅暫存於目前分頁 sessionStorage，不會寫入資料庫。';
+        return;
+    }
+    if (cfg && cfg.masked_key) {
+        if (keyInput) keyInput.placeholder = `已套用已保存金鑰（${cfg.masked_key}），留空即可使用`;
+        noteEl.style.color = 'var(--accent-sage)';
+        noteEl.textContent = `已套用加密配置「${cfg.label}」（${cfg.masked_key}），留空即使用已保存金鑰。`;
+        return;
+    }
+    if (keyInput) keyInput.placeholder = '貼上 API Key（例如 sk-...）';
+    noteEl.style.color = 'var(--text-muted)';
+    noteEl.textContent = '僅暫存於目前分頁 sessionStorage，不會寫入資料庫。';
+}
+
+function qcClearTestStatus() {
+    const el = document.getElementById('qcTestStatus');
+    if (!el) return;
+    el.textContent = '';
+    el.classList.remove('error');
+}
+
+function qcOnKeyInput() {
+    const input = document.getElementById('qcApiKey');
+    setQcSessionKey(input ? input.value : '');
+    qcUpdateKeyNote();
+    qcClearTestStatus();
+}
+
+function qcToggleKeyVisibility(btn) {
+    const input = document.getElementById('qcApiKey');
+    if (!input) return;
+    const isHidden = input.type === 'password';
+    input.type = isHidden ? 'text' : 'password';
+    if (btn) btn.textContent = isHidden ? '隱藏' : '顯示';
+}
+
+function _setQcModelStatus(text, isError = false) {
+    const el = document.getElementById('qcModelStatus');
+    if (!el) return;
+    el.textContent = text || '';
+    el.classList.toggle('error', Boolean(isError));
+}
+
+function _qcApplyConfigToForm(cfg) {
+    if (!cfg) return;
+    const urlInput = document.getElementById('qcApiUrl');
+    const modelInput = document.getElementById('qcApiModel');
+    const presetEl = document.getElementById('qcProviderPreset');
+    const resolvedUrl = cfg.base_url || (cfg.provider && QC_PROVIDER_PRESETS[cfg.provider]) || '';
+    const resolvedModel = cfg.model_name || cfg.model || '';
+    if (urlInput && resolvedUrl) {
+        urlInput.value = _qcNormalizeUrl(resolvedUrl);
+    }
+    if (modelInput && resolvedModel) {
+        modelInput.value = resolvedModel;
+    }
+    if (presetEl) {
+        const byUrl = _qcDetectPreset(urlInput ? urlInput.value : resolvedUrl);
+        presetEl.value = (byUrl !== 'custom')
+            ? byUrl
+            : ((cfg.provider && QC_PROVIDER_PRESETS[cfg.provider]) ? cfg.provider : 'custom');
+    }
+}
+
+async function initQcProviderSettings() {
+    const builtinTranslatePrompt = (window.DEFAULT_PROMPTS && window.DEFAULT_PROMPTS.translate) || '';
+    qcTranslatePromptText = builtinTranslatePrompt;
+    qcTranslatePromptId = '';
+    qcTranslatePromptSource = '系統內建「正文翻譯」範本';
+
+    try {
+        const guestRaw = localStorage.getItem('ktale_guest_settings');
+        if (guestRaw) {
+            const g = JSON.parse(guestRaw);
+            if (g.translate_api_url) document.getElementById('qcApiUrl').value = g.translate_api_url;
+            if (g.translate_api_model) document.getElementById('qcApiModel').value = g.translate_api_model;
+            if (g.output_language && document.getElementById('qcOutputLanguage')) {
+                document.getElementById('qcOutputLanguage').value = qcNormalizeOutputLanguage(g.output_language);
+            }
+            if (Object.prototype.hasOwnProperty.call(g, 'translate_prompt') && typeof g.translate_prompt === 'string') {
+                qcTranslatePromptText = g.translate_prompt;
+                qcTranslatePromptSource = g.translate_prompt.trim()
+                    ? '訪客「04 正文翻譯」設定'
+                    : '訪客「04 正文翻譯」設定（僅系統格式保護）';
+            }
+            if (g.qc_concurrency && document.getElementById('qcConcurrency')) {
+                document.getElementById('qcConcurrency').value = String(qcNormalizeConcurrency(g.qc_concurrency));
+            }
+        }
+    } catch (e) {}
+
+    try {
+        const sessConc = sessionStorage.getItem('ktale_qc_concurrency');
+        if (sessConc && document.getElementById('qcConcurrency')) {
+            document.getElementById('qcConcurrency').value = String(qcNormalizeConcurrency(sessConc));
+        }
+    } catch (e) {}
+
+    const keyInput = document.getElementById('qcApiKey');
+    if (keyInput) keyInput.value = getSessionByokKey();
+
+    const token = window.ktaleFirebase ? await window.ktaleFirebase.getIdToken() : null;
+    if (token) {
+        try {
+            const [sResp, cResp, pResp] = await Promise.all([
+                qcFetch(`${API_BASE}/settings`),
+                qcFetch(`${API_BASE}/api-configs`),
+                qcFetch(`${API_BASE}/prompts`)
+            ]);
+            let savedSettings = {};
+            let savedTranslateCfgId;
+            if (sResp.ok) {
+                const sd = await parseJsonResponse(sResp);
+                const s = sd.settings || {};
+                savedSettings = s;
+                if (Object.prototype.hasOwnProperty.call(s, 'translate_api_config_id')) {
+                    savedTranslateCfgId = s.translate_api_config_id || '';
+                }
+                if (s.translate_api_url) document.getElementById('qcApiUrl').value = s.translate_api_url;
+                if (s.translate_api_model) document.getElementById('qcApiModel').value = s.translate_api_model;
+                if (s.output_language && document.getElementById('qcOutputLanguage')) {
+                    document.getElementById('qcOutputLanguage').value = qcNormalizeOutputLanguage(s.output_language);
+                }
+                if (s.qc_concurrency && document.getElementById('qcConcurrency')) {
+                    document.getElementById('qcConcurrency').value = String(qcNormalizeConcurrency(s.qc_concurrency));
+                }
+            }
+            if (pResp.ok) {
+                const pd = await parseJsonResponse(pResp);
+                qcPrompts = Array.isArray(pd.prompts) ? pd.prompts : [];
+            }
+
+            const savedTranslatePromptId = String(savedSettings.translate_prompt_id || '').trim();
+            const matchedTranslatePrompt = savedTranslatePromptId
+                ? qcPrompts.find(p => String(p.id) === savedTranslatePromptId)
+                : null;
+            const defaultTranslatePrompt = qcPrompts.find(p => p.category === 'translation' && p.is_default);
+
+            if (matchedTranslatePrompt) {
+                qcTranslatePromptId = matchedTranslatePrompt.id;
+                qcTranslatePromptText = qcGetPromptUnifiedContent(matchedTranslatePrompt);
+                qcTranslatePromptSource = `已保存提示詞「${matchedTranslatePrompt.name}」`;
+            } else if (typeof savedSettings.translate_prompt === 'string' && savedSettings.translate_prompt.trim()) {
+                qcTranslatePromptText = savedSettings.translate_prompt;
+                qcTranslatePromptSource = '資料庫「04 正文翻譯」設定';
+            } else if (defaultTranslatePrompt) {
+                qcTranslatePromptId = defaultTranslatePrompt.id;
+                qcTranslatePromptText = qcGetPromptUnifiedContent(defaultTranslatePrompt);
+                qcTranslatePromptSource = `預設翻譯提示詞「${defaultTranslatePrompt.name}」`;
+            } else if (Object.prototype.hasOwnProperty.call(savedSettings, 'translate_prompt') && savedSettings.translate_prompt === '') {
+                qcTranslatePromptText = '';
+                qcTranslatePromptSource = '「04 正文翻譯」設定（僅系統格式保護）';
+            }
+
+            if (cResp.ok) {
+                const cd = await parseJsonResponse(cResp);
+                qcApiConfigs = cd.configs || [];
+                if (qcApiConfigs.length > 0) {
+                    document.getElementById('qcConfigWrap').style.display = 'block';
+                    const sel = document.getElementById('qcApiConfigSelect');
+                    sel.innerHTML = '<option value="">手動輸入</option>' +
+                        qcApiConfigs.map(c => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.label)} (${escapeHtml(c.masked_key)})</option>`).join('');
+                    const defCfg = qcApiConfigs.find(c => c.is_default) || qcApiConfigs[0];
+                    let chosenId = '';
+                    if (savedTranslateCfgId && qcApiConfigs.some(c => String(c.id) === String(savedTranslateCfgId))) {
+                        chosenId = String(savedTranslateCfgId);
+                    } else if (defCfg && savedTranslateCfgId !== '') {
+                        chosenId = String(defCfg.id);
+                    }
+                    sel.value = chosenId;
+                    const chosenCfg = chosenId ? qcApiConfigs.find(c => String(c.id) === String(chosenId)) : null;
+                    if (chosenCfg) {
+                        _qcApplyConfigToForm(chosenCfg);
+                    }
+                }
+            }
+        } catch (e) {}
+    }
+    _populateQcPromptSelector();
+    qcApplyDefaultTranslationPrompt();
+    qcOnUrlInput();
+    qcUpdateKeyNote();
+}
+
+function qcOnProviderPresetChange() {
+    const preset = document.getElementById('qcProviderPreset')?.value || 'custom';
+    const urlInput = document.getElementById('qcApiUrl');
+    if (!urlInput) return;
+    if (QC_PROVIDER_PRESETS[preset]) {
+        urlInput.value = QC_PROVIDER_PRESETS[preset];
+    } else {
+        const curr = _qcNormalizeUrl(urlInput.value).toLowerCase();
+        if (Object.values(QC_PROVIDER_PRESETS).some(u => u.toLowerCase() === curr)) {
+            urlInput.value = '';
+        }
+        urlInput.focus();
+    }
+    qcOnUrlInput();
+}
+
+function qcOnUrlInput() {
+    const url = document.getElementById('qcApiUrl')?.value || '';
+    const presetEl = document.getElementById('qcProviderPreset');
+    if (presetEl) presetEl.value = _qcDetectPreset(url);
+
+    const norm = _qcNormalizeUrl(url);
+    const picker = document.getElementById('qcModelPicker');
+    if (norm && qcModelCache[norm]) {
+        picker?.classList.remove('hidden');
+        qcFilterModels();
+        _setQcModelStatus(`已載入 ${qcModelCache[norm].length} 個模型（工作階段快取）`, false);
+    } else {
+        picker?.classList.add('hidden');
+        _setQcModelStatus('', false);
+    }
+    qcClearTestStatus();
+}
+
+function qcOnApiConfigChange() {
+    const cfgId = document.getElementById('qcApiConfigSelect')?.value || '';
+    const cfg = qcApiConfigs.find(c => c.id === cfgId);
+    if (cfg) {
+        _qcApplyConfigToForm(cfg);
+        qcOnUrlInput();
+    }
+    qcUpdateKeyNote();
+    qcClearTestStatus();
+}
+
+async function qcFetchModels() {
+    const baseUrl = _qcNormalizeUrl(document.getElementById('qcApiUrl')?.value);
+    if (!baseUrl) {
+        _setQcModelStatus('請先輸入 API 端點 URL', true);
+        return;
+    }
+    const userKey = getSessionByokKey();
+    const apiConfigId = userKey ? '' : (document.getElementById('qcApiConfigSelect')?.value || '').trim();
+    const headers = { 'Content-Type': 'application/json' };
+    if (userKey) headers['X-User-API-Key'] = userKey;
+
+    _setQcModelStatus('正在取得可用模型列表...', false);
+    try {
+        const resp = await qcFetch(`${API_BASE}/models/list`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ base_url: baseUrl, api_config_id: apiConfigId || undefined })
+        });
+        const data = await parseJsonResponse(resp);
+        if (data.status !== 'success') {
+            throw new Error(data.error || `取得失敗 (${resp.status})`);
+        }
+        const models = data.models || [];
+        const resolvedBase = _qcNormalizeUrl(data.base_url || baseUrl);
+        qcModelCache[resolvedBase] = models;
+        if (resolvedBase !== baseUrl) qcModelCache[baseUrl] = models;
+        document.getElementById('qcModelPicker')?.classList.remove('hidden');
+        document.getElementById('qcModelSearch').value = '';
+        qcFilterModels();
+        _setQcModelStatus(`已載入 ${models.length} 個模型`, false);
+    } catch (e) {
+        _setQcModelStatus(e.message || '無法取得模型列表', true);
+    }
+}
+
+function qcFilterModels() {
+    const url = _qcNormalizeUrl(document.getElementById('qcApiUrl')?.value);
+    const models = qcModelCache[url] || [];
+    const q = (document.getElementById('qcModelSearch')?.value || '').trim().toLowerCase();
+    const sel = document.getElementById('qcModelSelect');
+    const modelInput = document.getElementById('qcApiModel');
+    if (!sel) return;
+
+    const filtered = q
+        ? models.filter(m => m.id.toLowerCase().includes(q) || (m.name || '').toLowerCase().includes(q))
+        : models;
+
+    if (!filtered.length) {
+        sel.innerHTML = '<option value="">（無符合關鍵字的模型，可直接手動輸入）</option>';
+        return;
+    }
+    const curr = modelInput ? modelInput.value.trim() : '';
+    sel.innerHTML = '<option value="">— 請選擇模型 —</option>' +
+        filtered.map(m => {
+            const labelText = (m.name && m.name !== m.id) ? `${m.id} — ${m.name}` : m.id;
+            return `<option value="${escapeHtml(m.id)}"${m.id === curr ? ' selected' : ''}>${escapeHtml(labelText)}</option>`;
+        }).join('');
+}
+
+function qcSelectModel() {
+    const sel = document.getElementById('qcModelSelect');
+    const modelInput = document.getElementById('qcApiModel');
+    if (sel && modelInput && sel.value) {
+        modelInput.value = sel.value;
+    }
+    qcClearTestStatus();
+}
+
+async function qcTestApi() {
+    const baseUrl = _qcNormalizeUrl(document.getElementById('qcApiUrl')?.value);
+    const model = (document.getElementById('qcApiModel')?.value || '').trim();
+    const btn = document.getElementById('qcTestBtn');
+    const statusEl = document.getElementById('qcTestStatus');
+    if (!statusEl) return;
+
+    if (!baseUrl || !model) {
+        statusEl.classList.add('error');
+        statusEl.textContent = '測試失敗：請先填寫端點 URL 與模型名稱';
+        return;
+    }
+
+    const userKey = getSessionByokKey();
+    const apiConfigId = userKey ? '' : (document.getElementById('qcApiConfigSelect')?.value || '').trim();
+    const headers = { 'Content-Type': 'application/json' };
+    if (userKey) headers['X-User-API-Key'] = userKey;
+
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = '測試中...';
+    }
+    statusEl.classList.remove('error');
+    statusEl.textContent = '';
+
+    try {
+        const resp = await qcFetch(`${API_BASE}/models/test`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ base_url: baseUrl, model, api_config_id: apiConfigId || undefined })
+        });
+        const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+        const data = contentType.includes('application/json')
+            ? await resp.json().catch(() => ({}))
+            : { status_code: resp.status, error: `伺服器回傳非 JSON 回應 (${resp.status})` };
+        if (resp.ok && data.ok) {
+            statusEl.classList.remove('error');
+            statusEl.textContent = `連線成功（${data.latency_ms} ms）`;
+        } else {
+            const code = data.status_code || resp.status;
+            const errMsg = data.error || '連線失敗';
+            const suffix = String(errMsg).includes(String(code)) ? '' : ` (${code})`;
+            statusEl.classList.add('error');
+            statusEl.textContent = `測試失敗：${errMsg}${suffix}`;
+        }
+    } catch (e) {
+        statusEl.classList.add('error');
+        statusEl.textContent = `測試失敗：${e.message || '無法連線'}`;
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = '測試 API';
+        }
+    }
 }

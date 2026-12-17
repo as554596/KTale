@@ -137,12 +137,78 @@ def detect_text_type(text):
         return 'traditional'
 
 
-def unified_to_traditional(text):
+# Regional lexical normalization applied only to clearly unambiguous modern terms
+ZH_HK_LEXICON = {
+    '軟體': '軟件',
+    '網路': '網絡',
+    '信息': '資訊',
+    '視頻': '影片',
+    '打印': '列印',
+}
+
+ZH_TW_LEXICON = {
+    '軟件': '軟體',
+    '網絡': '網路',
+    '信息': '資訊',
+    '視頻': '影片',
+    '打印': '列印',
+    '默認': '預設',
+}
+
+
+def normalize_output_language(output_language):
+    """Normalize output language identifiers to 'zh-HK', 'zh-TW', or 'simplified'."""
+    raw = str(output_language or '').strip().lower().replace('_', '-')
+    if raw in ('simplified', 'zh-cn', 'zh-hans', 'sc', 'chs'):
+        return 'simplified'
+    if raw in ('zh-tw', 'traditional-tw', 'tw', 'hant-tw'):
+        return 'zh-TW'
+    # 'traditional', 'zh-hk', 'traditional_hk', 'hk', 'zh', '' all default to zh-HK
+    return 'zh-HK'
+
+
+def get_output_language_label(output_language):
+    """Return human-readable Traditional/Simplified Chinese label."""
+    norm = normalize_output_language(output_language)
+    if norm == 'simplified':
+        return '簡體中文'
+    if norm == 'zh-TW':
+        return '繁體中文（台灣）'
+    return '繁體中文（香港）'
+
+
+def get_language_prompt_guidance(output_language, scope='general'):
+    """Return region-specific Chinese writing & localization instructions for LLM prompts."""
+    norm = normalize_output_language(output_language)
+    if norm == 'simplified':
+        return (
+            "【简体中文规范】\n"
+            "- 一律使用自然流畅的现代简体中文书面语，避免生硬直译与繁体字混杂。"
+        )
+    if norm == 'zh-TW':
+        return (
+            "【繁體中文（台灣）與台灣讀者本地化規範（務必嚴格遵守）】\n"
+            "1. 目標文體：自然、典雅的「繁體中文書面語」，符合台灣讀者的閱讀與文化習慣。\n"
+            "2. 採用台灣常見書面用詞與譯法（例如：「網路」、「軟體」、「計程車」、「便當」；韓國「수능」可依語境譯為「大學學測／大考／入學試」；「원룸」譯為「套房」）。\n"
+            "3. 嚴禁廣東話／粵語口語字（佢、係、啲、唔、嘅、喺、咗、咁、冇、乜、嘢、嚟），並避免中國內地專用詞與生硬直譯。\n"
+            "4. 確保全部輸出皆為純正繁體中文（零簡體字殘留）。"
+        )
+    return (
+        "【繁體中文（香港）書面語與香港讀者本地化規範（務必嚴格遵守）】\n"
+        "1. 目標文體：自然、典雅的「繁體中文書面語」，符合香港讀者的閱讀與文化習慣。\n"
+        "2. 嚴禁廣東話口語字：絕對不可使用「佢、係、啲、唔、嘅、喺、咗、咁、冇、乜、嘢、嚟」等粵語口語或方言用字。\n"
+        "3. 避免中國內地專用詞與生硬直譯：優先採用香港讀者熟悉的自然繁體書面語（例如：韓國「수능」避免譯作「高考」，應譯為「公開試」「大考」或「大學入學試」；「원룸」避免譯作「單間套房」，應譯為「開放式單位」或「套房」；科技／日常用語如「軟件」「網絡」「資訊」）。\n"
+        "4. 確保全部輸出皆為純正繁體中文（零簡體字殘留）。"
+    )
+
+
+def unified_to_traditional(text, target_lang='zh-HK'):
     """
-    Uniformly convert to traditional Chinese
+    Uniformly convert to traditional Chinese with optional regional lexicon normalization.
 
     Args:
         text: input text (may be mixed)
+        target_lang: 'zh-HK' (default) or 'zh-TW' (also accepts 'traditional')
 
     Returns:
         unified traditional Chinese text
@@ -155,6 +221,11 @@ def unified_to_traditional(text):
     # Replace simplified characters with traditional ones one by one
     for simp, trad in COMMON_MIXED_CHARS.items():
         result = result.replace(simp, trad)
+
+    norm = normalize_output_language(target_lang)
+    lexicon = ZH_TW_LEXICON if norm == 'zh-TW' else ZH_HK_LEXICON
+    for src_term, dst_term in lexicon.items():
+        result = result.replace(src_term, dst_term)
 
     return result
 
@@ -181,25 +252,27 @@ def unified_to_simplified(text):
     return result
 
 
-def batch_unified_to_traditional(texts):
+def batch_unified_to_traditional(texts, target_lang='zh-HK'):
     """
     Batch convert to traditional Chinese
 
     Args:
         texts: list of texts
+        target_lang: 'zh-HK' or 'zh-TW'
 
     Returns:
         list of converted texts
     """
-    return [unified_to_traditional(text) for text in texts]
+    return [unified_to_traditional(text, target_lang=target_lang) for text in texts]
 
 
-def unified_glossary(glossary):
+def unified_glossary(glossary, target_lang='zh-HK'):
     """
     Unify the traditional/simplified characters in the glossary
 
     Args:
         glossary: glossary list [{src, dst, info, ...}, ...]
+        target_lang: 'zh-HK' or 'zh-TW'
 
     Returns:
         the unified glossary
@@ -211,24 +284,25 @@ def unified_glossary(glossary):
 
         # Unify the translation
         if 'dst' in unified_term and unified_term['dst']:
-            unified_term['dst'] = unified_to_traditional(unified_term['dst'])
+            unified_term['dst'] = unified_to_traditional(unified_term['dst'], target_lang=target_lang)
 
         # Unify the category info
         if 'info' in unified_term and unified_term['info']:
-            unified_term['info'] = unified_to_traditional(unified_term['info'])
+            unified_term['info'] = unified_to_traditional(unified_term['info'], target_lang=target_lang)
 
         unified.append(unified_term)
 
     return unified
 
 
-def s2t_glossary(glossary, to_simplified=False):
+def s2t_glossary(glossary, to_simplified=False, target_lang='zh-HK'):
     """
     Convert the glossary between traditional and simplified
 
     Args:
         glossary: glossary list [{src, dst, info, ...}, ...]
         to_simplified: True=convert to simplified, False=convert to traditional
+        target_lang: 'zh-HK' or 'zh-TW'
 
     Returns:
         the converted glossary
@@ -247,9 +321,9 @@ def s2t_glossary(glossary, to_simplified=False):
         else:
             # Convert to traditional
             if 'dst' in converted_term and converted_term['dst']:
-                converted_term['dst'] = unified_to_traditional(converted_term['dst'])
+                converted_term['dst'] = unified_to_traditional(converted_term['dst'], target_lang=target_lang)
             if 'info' in converted_term and converted_term['info']:
-                converted_term['info'] = unified_to_traditional(converted_term['info'])
+                converted_term['info'] = unified_to_traditional(converted_term['info'], target_lang=target_lang)
 
         converted.append(converted_term)
 
@@ -301,16 +375,22 @@ def check_mixed_chars(text):
 try:
     import opencc
     converter = opencc.OpenCC('s2twp.json')  # Simplified to Traditional (Taiwan)
+    try:
+        converter_hk = opencc.OpenCC('s2hk.json')  # Simplified to Traditional (Hong Kong)
+    except Exception:
+        converter_hk = opencc.OpenCC('s2t.json')
 
-    def advanced_to_traditional(text):
-        """Advanced conversion using OpenCC"""
+    def advanced_to_traditional(text, target_lang='zh-HK'):
+        """Advanced conversion using OpenCC with regional variant support."""
         if not text:
             return text
+        norm = normalize_output_language(target_lang)
         try:
-            return converter.convert(text)
-        except:
+            conv = converter if norm == 'zh-TW' else converter_hk
+            return unified_to_traditional(conv.convert(text), target_lang=norm)
+        except Exception:
             # Fall back to basic conversion
-            return unified_to_traditional(text)
+            return unified_to_traditional(text, target_lang=norm)
 
     print("[OK] OpenCC available (advanced conversion)")
     HAS_OPENCC = True
@@ -319,9 +399,9 @@ except ImportError:
     print("[WARNING] OpenCC not installed, using basic conversion")
     HAS_OPENCC = False
 
-    def advanced_to_traditional(text):
+    def advanced_to_traditional(text, target_lang='zh-HK'):
         """Fallback to basic conversion"""
-        return unified_to_traditional(text)
+        return unified_to_traditional(text, target_lang=target_lang)
 
 
 if __name__ == "__main__":

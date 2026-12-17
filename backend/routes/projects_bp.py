@@ -1,0 +1,341 @@
+# -*- coding: utf-8 -*-
+"""Health, upload, download, and saved project CRUD/resume routes."""
+import os
+from pathlib import Path
+import re
+
+from flask import Blueprint, g, jsonify, request, send_file
+from werkzeug.utils import secure_filename
+
+import auth
+import db
+from app_state import (
+    UPLOAD_FOLDER,
+    _get_server_api_key,
+    _is_safe_download_path,
+    _is_server_key_allowed_for_auth_users,
+    _resolve_llm_config,
+    _resolve_prompt,
+    _user_owns_file_path,
+    allowed_file,
+    rate_limit,
+    tasks,
+)
+
+projects_bp = Blueprint('projects_bp', __name__)
+
+
+@projects_bp.route('/api/health', methods=['GET'])
+def health():
+    return jsonify({
+        'status': 'ok',
+        'version': '2.2',
+        'auth_enabled': auth.is_auth_enabled(),
+        'allow_server_key_for_auth_users': _is_server_key_allowed_for_auth_users() and bool(_get_server_api_key()),
+    })
+
+
+@projects_bp.route('/api/upload', methods=['POST'])
+def upload_file():
+    """Upload a file (EPUB or TXT)"""
+    from upload_handler import handle_upload
+
+    if 'file' not in request.files:
+        return jsonify({'status': 'error', 'error': '沒有文件'}), 400
+
+    file = request.files['file']
+
+    if file.filename == '':
+        return jsonify({'status': 'error', 'error': '文件名為空'}), 400
+
+    if not allowed_file(file.filename):
+        return jsonify({'status': 'error', 'error': '不支持的文件格式（僅支持 .epub 和 .txt）'}), 400
+
+    result = handle_upload(file, UPLOAD_FOLDER)
+
+    if result['status'] == 'error':
+        return jsonify(result), 500
+
+    if g.current_user:
+        project = db.create_project(
+            user_uid=g.current_user['uid'],
+            filename=result.get('filename') or secure_filename(file.filename),
+            file_type=result.get('file_type', 'txt'),
+            source_lang=request.form.get('source_lang', 'ko'),
+            target_lang=request.form.get('target_lang', 'zh'),
+            status='uploaded',
+            meta={'file_path': result.get('filepath', '')},
+        )
+        result['project_id'] = project['id']
+    else:
+        result['project_id'] = None
+    return jsonify(result)
+
+
+def _build_zh_download_filename(source_name: str, disk_path: Path) -> str:
+    """Build `<original_title_without_ext>.zh.<ext>` without timestamp prefixes, duplicate extensions, or `.zh` suffixes."""
+    ext = (disk_path.suffix or Path(source_name or '').suffix or '.txt').lower()
+    if ext not in ('.epub', '.txt'):
+        ext = Path(source_name or '').suffix.lower() or '.txt'
+
+    stem = Path(source_name).name if source_name else disk_path.name
+    lower = stem.lower()
+    for sfx in ('.epub', '.txt'):
+        if lower.endswith(sfx):
+            stem = stem[:-len(sfx)]
+            lower = stem.lower()
+            break
+    for sfx in ('_smart_translated', '_translated'):
+        if lower.endswith(sfx):
+            stem = stem[:-len(sfx)]
+            lower = stem.lower()
+    while lower.endswith('.zh') or lower.endswith('.epub') or lower.endswith('.txt'):
+        if lower.endswith('.zh'):
+            stem = stem[:-3]
+        elif lower.endswith('.epub'):
+            stem = stem[:-5]
+        elif lower.endswith('.txt'):
+            stem = stem[:-4]
+        lower = stem.lower()
+
+    stem = re.sub(r'^(?:\d{10,16}[_-]+)+', '', stem).strip() or 'translated_novel'
+    return f"{stem}.zh{ext}"
+
+
+@projects_bp.route('/api/download/<path:filepath>', methods=['GET'])
+def download_file(filepath):
+    """Download the translated file (restricted to guest tasks or current user's files in upload/output folders)"""
+    filepath = Path(filepath)
+    user_uid = g.current_user['uid'] if g.current_user else None
+
+    if not _is_safe_download_path(filepath):
+        return jsonify({'status': 'error', 'error': '無權訪問該文件路徑'}), 403
+
+    if not _user_owns_file_path(user_uid, filepath.resolve()):
+        return jsonify({'status': 'error', 'error': '無權訪問該文件'}), 403
+
+    if not filepath.exists():
+        return jsonify({'status': 'error', 'error': '文件不存在'}), 404
+
+    return send_file(
+        str(filepath),
+        as_attachment=True,
+        download_name=_build_zh_download_filename(filepath.name, filepath),
+    )
+
+
+@projects_bp.route('/api/download-result/<task_id>', methods=['GET'])
+def download_result(task_id):
+    """Download the translated result file by task_id or project_id"""
+    user_uid = g.current_user['uid'] if g.current_user else None
+    result_file = None
+    source_name = None
+    if task_id in tasks:
+        owner = tasks[task_id].get('user_uid')
+        if owner is not None:
+            if not user_uid:
+                return jsonify({'status': 'error', 'error': 'Unauthorized'}), 401
+            if owner != user_uid:
+                return jsonify({'status': 'error', 'error': '無權訪問該任務'}), 403
+        result_file = tasks[task_id].get('result_file')
+        source_name = (
+            tasks[task_id].get('original_filename')
+            or tasks[task_id].get('title')
+            or (Path(tasks[task_id]['file_path']).name if tasks[task_id].get('file_path') else None)
+        )
+    if user_uid:
+        ownership = db.check_project_ownership(task_id, user_uid)
+        if ownership == 'forbidden':
+            return jsonify({'status': 'error', 'error': '無權訪問該專案'}), 403
+        project = db.get_project(task_id, user_uid=user_uid)
+        if project:
+            meta = project.get('meta') or {}
+            preferred_name = (
+                project.get('original_filename')
+                or project.get('title')
+                or meta.get('original_filename')
+                or meta.get('title')
+                or project.get('filename')
+            )
+            if preferred_name:
+                source_name = preferred_name
+            if not result_file:
+                result_file = meta.get('result_file')
+
+    if not result_file:
+        return jsonify({'status': 'error', 'error': '找不到翻譯文件'}), 404
+
+    filepath = Path(result_file)
+    if not _is_safe_download_path(filepath) or not filepath.exists():
+        return jsonify({'status': 'error', 'error': '文件不存在'}), 404
+
+    return send_file(
+        str(filepath),
+        as_attachment=True,
+        download_name=_build_zh_download_filename(source_name or filepath.name, filepath),
+    )
+
+
+@projects_bp.route('/api/projects', methods=['GET'])
+def api_list_projects():
+    projects = db.list_projects(g.current_user['uid'])
+    return jsonify({'status': 'success', 'projects': projects})
+
+
+def _maybe_auto_recount_project_glossary(user_uid, project_id, project_row, glossary_rows):
+    """Auto-recount frequencies and extract up to 10 diverse contexts when an older project lacks them."""
+    if not glossary_rows or not project_row:
+        return glossary_rows
+    all_freq_one = all(int(r.get('frequency') if r.get('frequency') is not None else 1) <= 1 for r in glossary_rows)
+    all_empty_ctx = all(not db._normalize_contexts_list(r.get('contexts')) for r in glossary_rows)
+    if not (all_freq_one or all_empty_ctx):
+        return glossary_rows
+
+    file_path = (project_row.get('meta') or {}).get('file_path')
+    if not file_path or not os.path.exists(file_path):
+        return glossary_rows
+
+    try:
+        try:
+            from glossary_review_engine import extract_text_chunks_from_file, recount_glossary_entries
+        except ImportError:
+            from glossary.glossary_review_engine import extract_text_chunks_from_file, recount_glossary_entries
+        chunks = extract_text_chunks_from_file(file_path)
+        if not chunks:
+            return glossary_rows
+        translator_entries = db.to_translator_glossary(glossary_rows)
+        recounted = recount_glossary_entries(translator_entries, chunks, max_contexts=10, max_chars=200, drop_zero=False)
+        if recounted:
+            return db.save_glossary(user_uid, project_id, recounted, replace=True)
+    except Exception as e:
+        print(f"Auto-recount skipped for {project_id}: {e}")
+    return glossary_rows
+
+
+@projects_bp.route('/api/projects/<project_id>', methods=['GET'])
+def api_get_project(project_id):
+    user_uid = g.current_user['uid']
+    ownership = db.check_project_ownership(project_id, user_uid)
+    if ownership == 'not_found':
+        return jsonify({'status': 'error', 'error': '專案不存在'}), 404
+    if ownership == 'forbidden':
+        return jsonify({'status': 'error', 'error': '無權訪問該專案'}), 403
+
+    project = db.get_project(project_id, user_uid=user_uid)
+    if project is not None:
+        meta = project.get('meta') or {}
+        project = {
+            **project,
+            'original_filename': project.get('filename', ''),
+            'file_id': meta.get('file_path', ''),
+        }
+    glossary_rows = db.get_glossary(user_uid, project_id)
+    glossary_rows = _maybe_auto_recount_project_glossary(user_uid, project_id, project, glossary_rows)
+    issues = db.get_quality_issues(project_id, user_uid=user_uid)
+    return jsonify({
+        'status': 'success',
+        'project': project,
+        'glossary': db.to_translator_glossary(glossary_rows),
+        'glossary_rows': glossary_rows,
+        'quality_issues': issues,
+    })
+
+
+@projects_bp.route('/api/projects/<project_id>/resume', methods=['POST'])
+@rate_limit
+def api_resume_project(project_id):
+    from routes.translate_bp import _start_translation_job
+
+    user_uid = g.current_user['uid']
+    ownership = db.check_project_ownership(project_id, user_uid)
+    if ownership == 'not_found':
+        return jsonify({'status': 'error', 'error': '專案不存在'}), 404
+    if ownership == 'forbidden':
+        return jsonify({'status': 'error', 'error': '無權訪問該專案'}), 403
+
+    project = db.get_project(project_id, user_uid=user_uid)
+    data = request.get_json(silent=True) or {}
+    meta = project.get('meta', {})
+    file_path = data.get('file') or meta.get('file_path')
+    file_type = data.get('file_type') or project.get('file_type')
+
+    if not file_path or not os.path.exists(file_path):
+        return jsonify({'status': 'error', 'error': '源文件不存在，無法繼續翻譯'}), 400
+
+    api_key, base_url, model = _resolve_llm_config(data, user_uid=user_uid, role='translate')
+    if not api_key:
+        return jsonify({'status': 'error', 'error': '需要 API Key（請設置環境變量、保存 API 配置或提供 X-User-API-Key）'}), 400
+
+    glossary = data.get('glossary')
+    if glossary is None:
+        glossary = db.to_translator_glossary(db.get_glossary(user_uid, project_id))
+
+    resolved_prompt = _resolve_prompt(data, user_uid=user_uid, category='translation') or meta.get('custom_prompt', '')
+
+    _start_translation_job(
+        task_id=project_id,
+        project_id=project_id,
+        user_uid=user_uid,
+        file_path=file_path,
+        file_type=file_type,
+        glossary=glossary,
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+        custom_prompt=resolved_prompt,
+        max_workers=data.get('max_workers', meta.get('max_workers', 10)),
+        batch_size=data.get('batch_size', meta.get('batch_size', 20)),
+        delay=data.get('delay', 0.3),
+        use_smart_translator=data.get('use_smart_translator', meta.get('use_smart_translator', True)),
+        source_lang=project.get('source_lang', 'ko'),
+        target_lang=project.get('target_lang', 'zh'),
+    )
+
+    return jsonify({
+        'status': 'success',
+        'task_id': project_id,
+        'project_id': project_id,
+        'message': '已恢復翻譯任務',
+    })
+
+
+@projects_bp.route('/api/projects/<project_id>', methods=['DELETE'])
+def api_delete_project(project_id):
+    user_uid = g.current_user['uid']
+    ownership = db.check_project_ownership(project_id, user_uid)
+    if ownership == 'not_found':
+        return jsonify({'status': 'error', 'error': '專案不存在'}), 404
+    if ownership == 'forbidden':
+        return jsonify({'status': 'error', 'error': '無權刪除該專案'}), 403
+
+    db.delete_project(project_id, user_uid=user_uid)
+    tasks.pop(project_id, None)
+    return jsonify({'status': 'success'})
+
+
+@projects_bp.route('/api/projects/<project_id>/glossary', methods=['GET', 'PUT'])
+def api_project_glossary(project_id):
+    user_uid = g.current_user['uid']
+    ownership = db.check_project_ownership(project_id, user_uid)
+    if ownership == 'not_found':
+        return jsonify({'status': 'error', 'error': '專案不存在'}), 404
+    if ownership == 'forbidden':
+        return jsonify({'status': 'error', 'error': '無權訪問該專案'}), 403
+
+    if request.method == 'GET':
+        project = db.get_project(project_id, user_uid=user_uid)
+        rows = db.get_glossary(user_uid, project_id)
+        rows = _maybe_auto_recount_project_glossary(user_uid, project_id, project, rows)
+        return jsonify({
+            'status': 'success',
+            'glossary': db.to_translator_glossary(rows),
+            'rows': rows,
+        })
+    data = request.get_json(silent=True) or {}
+    entries = data.get('glossary', [])
+    saved = db.save_glossary(user_uid, project_id, entries, replace=True)
+    return jsonify({
+        'status': 'success',
+        'glossary': db.to_translator_glossary(saved),
+        'count': len(saved),
+    })

@@ -9,6 +9,33 @@ import tempfile
 import shutil
 from bs4 import BeautifulSoup, NavigableString, Comment
 from collections import defaultdict
+from pathlib import Path
+
+_MAX_EPUB_ENTRIES = 2000
+_MAX_EPUB_UNCOMPRESSED_BYTES = 150 * 1024 * 1024
+
+
+def _safe_extract_epub(zip_ref, dest_dir):
+    """Safely extract EPUB contents with Zip Slip and Zip Bomb guards."""
+    infos = zip_ref.infolist()
+    if len(infos) > _MAX_EPUB_ENTRIES:
+        raise ValueError(f"EPUB archive exceeds {_MAX_EPUB_ENTRIES} entries")
+    dest_root = Path(dest_dir).resolve()
+    total_size = 0
+    for info in infos:
+        name = info.filename
+        if not name or name.startswith('/') or name.startswith('\\'):
+            raise ValueError(f"Unsafe EPUB member path: {name}")
+        parts = [p for p in name.replace('\\', '/').split('/') if p not in ('', '.')]
+        if '..' in parts or (parts and ':' in parts[0]):
+            raise ValueError(f"Unsafe EPUB member path: {name}")
+        target = dest_root.joinpath(*parts).resolve() if parts else dest_root
+        if target != dest_root and dest_root not in target.parents:
+            raise ValueError(f"EPUB member escapes extraction root: {name}")
+        total_size += max(0, int(info.file_size))
+        if total_size > _MAX_EPUB_UNCOMPRESSED_BYTES:
+            raise ValueError("EPUB uncompressed size exceeds 150MB limit")
+    zip_ref.extractall(dest_dir)
 
 
 class EnhancedEPUBParser:
@@ -177,9 +204,9 @@ class EnhancedEPUBParser:
         temp_dir = tempfile.mkdtemp()
 
         try:
-            # Unpack the EPUB
+            # Unpack the EPUB safely (Zip Slip / Zip Bomb protected)
             with zipfile.ZipFile(epub_path, 'r') as zip_ref:
-                zip_ref.extractall(temp_dir)
+                _safe_extract_epub(zip_ref, temp_dir)
 
             # Process each file
             for filename, trans_list in translations.items():

@@ -84,79 +84,93 @@ class TxtTranslator:
         with open(output_path, 'w', encoding=encoding) as f:
             f.write(content)
 
-    def translate_txt(self, txt_path, client, model, glossary_dict, batch_size=10, custom_prompt="", callback=None):
+    def translate_txt(self, txt_path, client, model, glossary_dict, batch_size=10, custom_prompt="", callback=None,
+                      max_workers=10, should_stop=None):
         """
-        Translate an entire TXT file
-
-        Args:
-            txt_path: Source TXT path
-            client: OpenAI client
-            model: Model name
-            glossary_dict: Glossary dictionary
-            batch_size: Batch size
-            custom_prompt: Custom prompt
-            callback: Progress callback function
-
-        Returns:
-            str: Path to the translated TXT
+        Translate an entire TXT file concurrently using pooled HTTP connections.
         """
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        import threading
         from translator import translate_batch
-        import time
 
-        # Extract paragraphs
         paragraphs = self.extract_paragraphs(txt_path)
         total = len(paragraphs)
 
         if total == 0:
             raise Exception("TXT 文件中沒有找到有效段落")
 
-        # Translate in batches
-        translated_paragraphs = []
+        step = max(1, int(batch_size or 10))
+        batches = [
+            (bi, paragraphs[i:i + step])
+            for bi, i in enumerate(range(0, total, step))
+        ]
+        try:
+            workers = max(1, min(int(max_workers or 10), 900))
+        except (TypeError, ValueError):
+            workers = 10
 
-        for i in range(0, total, batch_size):
-            batch = paragraphs[i:i + batch_size]
+        batch_results = {}
+        progress_lock = threading.Lock()
+        done_count = 0
+
+        def _process_batch(batch_idx, batch):
+            nonlocal done_count
+            if should_stop and should_stop():
+                return batch_idx, [
+                    {'index': p['index'], 'text': p['text'], 'original': p['original']}
+                    for p in batch
+                ]
             texts = [p['text'] for p in batch]
-
-            # Translate this batch
             try:
-                translated_texts = translate_batch(client, model, texts, glossary_dict, custom_prompt)
-
-                # Build translation results
-                for para, trans_text in zip(batch, translated_texts):
-                    translated_paragraphs.append({
-                        'index': para['index'],
-                        'text': trans_text,
-                        'original': para['original']
-                    })
-
-                # Update progress
-                if callback:
-                    callback({
-                        'current': len(translated_paragraphs),
-                        'total': total,
-                        'percent': int((len(translated_paragraphs) / total) * 100),
-                        'message': f'翻譯中... ({len(translated_paragraphs)}/{total})'
-                    })
-
-                # Avoid rate limiting
-                time.sleep(0.5)
-
+                translated_texts = translate_batch(
+                    client, model, texts, glossary_dict, custom_prompt, should_stop=should_stop
+                )
+                out_items = [
+                    {'index': para['index'], 'text': trans_text, 'original': para['original']}
+                    for para, trans_text in zip(batch, translated_texts)
+                ]
             except Exception as e:
                 print(f"Batch translation failed: {e}")
-                # Keep original text on failure
-                for para in batch:
-                    translated_paragraphs.append({
-                        'index': para['index'],
-                        'text': para['text'],
-                        'original': para['original']
-                    })
+                out_items = [
+                    {'index': para['index'], 'text': para['text'], 'original': para['original']}
+                    for para in batch
+                ]
+            with progress_lock:
+                done_count += len(out_items)
+                cur = done_count
+            if callback:
+                callback({
+                    'current': cur,
+                    'total': total,
+                    'percent': int((cur / total) * 100),
+                    'message': f'翻譯中... ({cur}/{total})'
+                })
+            return batch_idx, out_items
 
-        # Generate output file name
+        if workers > 1 and len(batches) > 1:
+            pool_size = min(workers, len(batches))
+            with ThreadPoolExecutor(max_workers=pool_size) as executor:
+                futures = [executor.submit(_process_batch, bi, b) for bi, b in batches]
+                for fut in as_completed(futures):
+                    bi, items = fut.result()
+                    batch_results[bi] = items
+        else:
+            for bi, b in batches:
+                if should_stop and should_stop():
+                    batch_results[bi] = [
+                        {'index': p['index'], 'text': p['text'], 'original': p['original']}
+                        for p in b
+                    ]
+                    continue
+                _, items = _process_batch(bi, b)
+                batch_results[bi] = items
+
+        translated_paragraphs = []
+        for bi in sorted(range(len(batches))):
+            translated_paragraphs.extend(batch_results.get(bi, []))
+
         output_path = txt_path.replace('.txt', '_translated.txt')
-
-        # Write back to file
         self.write_translated(translated_paragraphs, output_path)
-
         return output_path
 
 
@@ -164,31 +178,31 @@ def translate_txt_streaming(txt_path, glossary, api_key, callback=None,
                             base_url="https://api.deepseek.com",
                             model="deepseek-chat",
                             batch_size=10,
-                            custom_prompt=""):
+                            custom_prompt="",
+                            max_workers=10,
+                            should_stop=None):
     """
     Stream-translate a TXT file (compatible with the EPUB translation interface)
-
-    Args:
-        txt_path: Source TXT path
-        glossary: Glossary List[dict]
-        api_key: API key
-        callback: Progress callback function
-        base_url: API endpoint URL
-        model: Model name
-        batch_size: Batch size
-        custom_prompt: Custom translation prompt
-
-    Returns:
-        str: Path to the translated TXT
     """
-    import openai
+    try:
+        workers = max(1, min(int(max_workers or 10), 900))
+    except (TypeError, ValueError):
+        workers = 10
 
-    client = openai.OpenAI(api_key=api_key, base_url=base_url)
+    try:
+        from app_state import _build_openai_client
+        client = _build_openai_client(api_key, base_url, max_concurrency=workers)
+    except Exception:
+        import httpx
+        import openai
+        http_client = httpx.Client(
+            limits=httpx.Limits(max_connections=max(workers + 32, 128), max_keepalive_connections=max(workers, 64)),
+            timeout=httpx.Timeout(120.0, connect=15.0),
+        )
+        client = openai.OpenAI(api_key=api_key, base_url=base_url, http_client=http_client)
 
-    # Build glossary dictionary
     glossary_dict = {term['src']: term['dst'] for term in glossary if term.get('dst')}
 
-    # Use TxtTranslator
     translator = TxtTranslator()
     output_path = translator.translate_txt(
         txt_path,
@@ -197,7 +211,9 @@ def translate_txt_streaming(txt_path, glossary, api_key, callback=None,
         glossary_dict,
         batch_size=batch_size,
         custom_prompt=custom_prompt,
-        callback=callback
+        callback=callback,
+        max_workers=workers,
+        should_stop=should_stop,
     )
 
     return output_path

@@ -51,8 +51,7 @@ def test_epub_parser(epub_path):
     print("\n" + "=" * 80)
     print(f"測試完成！共提取 {len(nodes)} 個文本節點")
     print("=" * 80)
-
-    return nodes
+    assert len(nodes) > 0
 
 
 def compare_with_xpath(epub_path):

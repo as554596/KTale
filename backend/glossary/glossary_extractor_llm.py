@@ -2,10 +2,44 @@
 Glossary extraction engine.
 Uses an LLM API to extract terms (not simple frequency counting).
 """
-import openai
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import os
 import re
+import threading
 from collections import Counter
+from urllib.parse import urlparse
+
+import openai
+
+try:
+    from traditional_converter import (
+        get_language_prompt_guidance,
+        get_output_language_label,
+        normalize_output_language,
+        s2t_glossary,
+        unified_glossary,
+    )
+except ImportError:
+    from language.traditional_converter import (
+        get_language_prompt_guidance,
+        get_output_language_label,
+        normalize_output_language,
+        s2t_glossary,
+        unified_glossary,
+    )
+
+
+def _normalize_base_url(base_url):
+    return (base_url or "https://api.deepseek.com").strip().rstrip("/")
+
+
+def _is_openrouter_url(base_url):
+    try:
+        host = (urlparse(_normalize_base_url(base_url)).hostname or "").lower()
+    except Exception:
+        return False
+    return host == "openrouter.ai" or host.endswith(".openrouter.ai")
 
 
 class GlossaryExtractor:
@@ -13,62 +47,194 @@ class GlossaryExtractor:
     Glossary extractor that uses an LLM to identify terms requiring translation.
     """
 
-    def __init__(self, api_key, base_url="https://api.deepseek.com", model="deepseek-chat"):
-        self.client = openai.OpenAI(api_key=api_key, base_url=base_url)
+    def __init__(self, api_key, base_url="https://api.deepseek.com", model="deepseek-chat",
+                 custom_prompt="", output_language="zh-HK"):
+        normalized_url = _normalize_base_url(base_url)
+        kwargs = {"api_key": api_key, "base_url": normalized_url}
+        if _is_openrouter_url(normalized_url):
+            kwargs["default_headers"] = {
+                "HTTP-Referer": os.environ.get("OPENROUTER_REFERER", "http://localhost:5000"),
+                "X-Title": "KTale",
+            }
+        self.client = openai.OpenAI(**kwargs)
         self.model = model
+        self.custom_prompt = (custom_prompt or "").strip()
+        self.output_language = normalize_output_language(output_language)
+        self.stopped = False
 
-    def extract_from_text_chunks(self, text_chunks, source_lang="韓文", target_lang="繁體中文",
-                                 chunk_char_limit=3000, callback=None):
+    def extract_from_text_chunks(self, text_chunks, source_lang="韓文", target_lang=None,
+                                 chunk_char_limit=3000, callback=None, should_stop=None,
+                                 skip_indices=None, initial_candidates=None, checkpoint_out=None,
+                                 custom_prompt=None, concurrency=1, output_language=None):
         """
         Extract glossary terms from text chunks.
 
         Args:
             text_chunks: List of text chunks
             source_lang: Source language
-            target_lang: Target language
+            target_lang: Target language label or code
             chunk_char_limit: Character limit per chunk
             callback: Progress callback
+            should_stop: Optional callable returning True to stop cleanly
+            skip_indices: Optional set/iterable of completed chunk indices to skip on resume
+            initial_candidates: Optional list of candidate dicts from an earlier stopped run
+            checkpoint_out: Optional dict updated incrementally with completed_indices and raw_candidates
+            custom_prompt: Optional Stage 1 style prompt override
+            concurrency: Worker thread count (>= 1)
+            output_language: Normalized output language code ('zh-HK', 'zh-TW', 'simplified', or 'traditional')
 
         Returns:
             List[dict]: Extracted glossary list [{src, dst, info, frequency}]
         """
-        all_candidates = []
-        total_chunks = len(text_chunks)
+        norm_lang = normalize_output_language(
+            output_language if output_language is not None else (target_lang or getattr(self, "output_language", "zh-HK"))
+        )
+        effective_target_label = target_lang if (target_lang and target_lang not in ("traditional", "zh", "zh-HK", "zh-TW", "simplified", "traditional_hk", "traditional_tw")) else get_output_language_label(norm_lang)
 
-        for i, chunk in enumerate(text_chunks):
+        all_candidates = list(initial_candidates or [])
+        completed_set = set(skip_indices or [])
+        total_chunks = len(text_chunks)
+        self.stopped = False
+        self.completed_chunk_indices = sorted(completed_set)
+        self.raw_candidates = list(all_candidates)
+        try:
+            workers = max(1, int(concurrency or 1))
+        except (TypeError, ValueError):
+            workers = 1
+
+        if checkpoint_out is not None:
+            checkpoint_out['completed_indices'] = list(self.completed_chunk_indices)
+            checkpoint_out['raw_candidates'] = list(all_candidates)
+            checkpoint_out['total_chunks'] = total_chunks
+
+        state_lock = threading.Lock()
+
+        def _emit_progress(done_count, found_count, pct_override=None):
             if callback:
+                pct = pct_override if pct_override is not None else (int((done_count / total_chunks) * 100) if total_chunks else 0)
                 callback({
-                    'current': i,
+                    'current': done_count,
                     'total': total_chunks,
-                    'percent': int((i / total_chunks) * 100),
-                    'message': f'提取術語中... ({i}/{total_chunks})'
+                    'percent': pct,
+                    'found': found_count,
+                    'message': f'提取術語中... ({done_count}/{total_chunks})'
                 })
 
-            try:
-                # Use the LLM to extract terms from this chunk
-                candidates = self._extract_chunk(chunk, source_lang, target_lang)
-                all_candidates.extend(candidates)
+        pending_indices = [i for i in range(total_chunks) if i not in completed_set]
 
-            except Exception as e:
-                print(f"Chunk {i} extraction failed: {e}")
-                continue
+        if workers == 1:
+            for i in pending_indices:
+                if should_stop and should_stop():
+                    self.stopped = True
+                    break
+
+                _emit_progress(len(completed_set), len(all_candidates))
+
+                try:
+                    candidates = self._extract_chunk(
+                        text_chunks[i],
+                        source_lang,
+                        effective_target_label,
+                        custom_prompt=custom_prompt,
+                        output_language=norm_lang,
+                    )
+                    all_candidates.extend(candidates)
+                    completed_set.add(i)
+                    self.completed_chunk_indices = sorted(completed_set)
+                    self.raw_candidates = list(all_candidates)
+                    if checkpoint_out is not None:
+                        checkpoint_out['completed_indices'] = list(self.completed_chunk_indices)
+                        checkpoint_out['raw_candidates'] = list(all_candidates)
+                        checkpoint_out['total_chunks'] = total_chunks
+                except Exception as e:
+                    print(f"Chunk {i} extraction failed: {e}")
+                    continue
+
+                _emit_progress(
+                    len(completed_set),
+                    len(all_candidates),
+                    pct_override=int((len(completed_set) / total_chunks) * 100) if total_chunks else 100,
+                )
+        else:
+            def _run_one(idx):
+                if should_stop and should_stop():
+                    return idx, None
+                cands = self._extract_chunk(
+                    text_chunks[idx],
+                    source_lang,
+                    effective_target_label,
+                    custom_prompt=custom_prompt,
+                    output_language=norm_lang,
+                )
+                return idx, cands
+
+            for wave_start in range(0, len(pending_indices), workers):
+                if should_stop and should_stop():
+                    self.stopped = True
+                    break
+                wave = pending_indices[wave_start:wave_start + workers]
+                with state_lock:
+                    _emit_progress(len(completed_set), len(all_candidates))
+                with ThreadPoolExecutor(max_workers=min(workers, len(wave))) as pool:
+                    futures = {pool.submit(_run_one, idx): idx for idx in wave}
+                    for fut in as_completed(futures):
+                        idx = futures[fut]
+                        try:
+                            _, candidates = fut.result()
+                            if candidates is None:
+                                continue
+                            with state_lock:
+                                all_candidates.extend(candidates)
+                                completed_set.add(idx)
+                                self.completed_chunk_indices = sorted(completed_set)
+                                self.raw_candidates = list(all_candidates)
+                                if checkpoint_out is not None:
+                                    checkpoint_out['completed_indices'] = list(self.completed_chunk_indices)
+                                    checkpoint_out['raw_candidates'] = list(all_candidates)
+                                    checkpoint_out['total_chunks'] = total_chunks
+                                done_now = len(completed_set)
+                                found_now = len(all_candidates)
+                            _emit_progress(
+                                done_now,
+                                found_now,
+                                pct_override=int((done_now / total_chunks) * 100) if total_chunks else 100,
+                            )
+                        except Exception as e:
+                            print(f"Chunk {idx} extraction failed: {e}")
+                if should_stop and should_stop():
+                    self.stopped = True
+                    break
 
         # Merge and normalize
         normalized = self._normalize_candidates(all_candidates)
 
         # Count frequencies
         glossary = self._count_frequencies(normalized, text_chunks)
+        if norm_lang == 'simplified':
+            glossary = s2t_glossary(glossary, to_simplified=True)
+        else:
+            glossary = unified_glossary(glossary, target_lang=norm_lang)
 
         return glossary
 
-    def _extract_chunk(self, text_chunk, source_lang, target_lang):
-        """
-        Use an LLM to extract and translate terms from a single text chunk,
-        including automatic translation and gender inference.
-        """
-        prompt = f"""請從以下{source_lang}文本中提取需要翻譯的術語，並提供{target_lang}翻譯。
+    def build_extract_prompt(self, text_chunk, source_lang="韓文", target_lang="繁體中文",
+                             custom_prompt=None, output_language=None):
+        """Build 2-layer extraction prompt: Style/Content rules first, mandatory JSON protocol last."""
+        norm_lang = normalize_output_language(
+            output_language if output_language is not None else getattr(self, "output_language", target_lang)
+        )
+        effective_target_label = target_lang if (target_lang and target_lang not in ("traditional", "zh", "zh-HK", "zh-TW", "simplified", "traditional_hk", "traditional_tw")) else get_output_language_label(norm_lang)
+        guidance_section = get_language_prompt_guidance(norm_lang, scope="extract")
 
-提取規則：
+        effective_custom = (
+            custom_prompt if custom_prompt is not None else getattr(self, "custom_prompt", "")
+        )
+        effective_custom = str(effective_custom or "").strip()
+
+        if effective_custom:
+            style_section = f"【術語提取風格與選詞指示（Style & Content Layer）】\n{effective_custom}"
+        else:
+            style_section = """提取規則：
 1. **人名**：所有角色名字（請判斷性別：男性人名/女性人名/性別不明）
 2. **地名**：所有地點名稱
 3. **專有名詞**：組織、物品、技能、稱號等
@@ -79,14 +245,21 @@ class GlossaryExtractor:
 - 普通名詞（書、桌子、房間等）
 - 動詞（去、看、說等）
 - 形容詞（大、小、美麗等）
-- 代詞（我、你、他等）
+- 代詞（我、你、他等）"""
+
+        return f"""請從以下{source_lang}文本中提取需要翻譯的術語，並提供{effective_target_label}翻譯。
+
+{guidance_section}
+
+{style_section}
 
 文本：
 {text_chunk}
 
-請返回 JSON 格式的術語列表，每個術語包含：
+【強制輸出協議（不可覆蓋）】
+請嚴格返回 JSON 陣列格式的術語列表，每個術語包含：
 - src: 原文術語
-- dst: {target_lang}翻譯（人名保持音譯，地名/專有名詞提供恰當翻譯）
+- dst: {effective_target_label}翻譯（人名保持音譯，地名/專有名詞提供恰當翻譯）
 - info: 分類（**對於人名，必須標註性別：男性人名/女性人名/性別不明**；其他為：地名/專有名詞等）
 
 格式範例：
@@ -94,15 +267,27 @@ class GlossaryExtractor:
   {{"src": "노아", "dst": "諾亞", "info": "男性人名"}},
   {{"src": "소피아", "dst": "索菲亞", "info": "女性人名"}},
   {{"src": "갤러리", "dst": "畫廊", "info": "地名/場所"}},
-  {{"src": "드래곤 길드", "dst": "龍之公會", "info": "組織"}},
-  ...
+  {{"src": "드래곤 길드", "dst": "龍之公會", "info": "組織"}}
 ]
 
 重要：
 - 人名必須判斷性別（根據文本中的代詞、描述、互動推斷）
 - 如果完全無法判斷性別，標註為「性別不明」
-- 只返回 JSON，不要其他說明
+- 只返回合法的 JSON 陣列，不要 Markdown 表格或其他說明文字
 """
+
+    def _extract_chunk(self, text_chunk, source_lang, target_lang, custom_prompt=None, output_language=None):
+        """
+        Use an LLM to extract and translate terms from a single text chunk,
+        including automatic translation and gender inference.
+        """
+        prompt = self.build_extract_prompt(
+            text_chunk,
+            source_lang,
+            target_lang,
+            custom_prompt=custom_prompt,
+            output_language=output_language,
+        )
 
         try:
             response = self.client.chat.completions.create(
@@ -182,49 +367,38 @@ class GlossaryExtractor:
 
     def _count_frequencies(self, normalized, text_chunks):
         """
-        Count how often each term appears and extract source-text context.
+        Count book-wide occurrences for each term and sample up to 10 diverse contexts.
         """
-        import re
+        try:
+            from glossary_review_engine import recount_glossary_entries
+        except ImportError:
+            from glossary.glossary_review_engine import recount_glossary_entries
 
-        # Merge all text
-        full_text = '\n'.join(text_chunks)
-
-        # Split the text into sentences (used for context extraction)
-        sentences = re.split(r'[。！？\n]+', full_text)
-        sentences = [s.strip() for s in sentences if s.strip()]
-
+        enriched = recount_glossary_entries(
+            normalized,
+            text_chunks,
+            max_contexts=10,
+            max_chars=200,
+            drop_zero=True,
+        )
         glossary = []
-        for term in normalized:
-            src = term['src']
-            # Count occurrences
-            frequency = full_text.count(src)
-
-            if frequency > 0:
-                # Extract sentences containing this term as source-text context (up to 5, preferring longer sentences)
-                contexts = []
-                for sentence in sentences:
-                    if src in sentence:
-                        contexts.append(sentence)
-
-                # Sort by length and keep the 5 longest sentences as context
-                contexts.sort(key=len, reverse=True)
-                contexts = contexts[:5]
-
-                glossary.append({
-                    'src': src,
-                    'dst': term.get('dst', ''),
-                    'info': term.get('info', ''),
-                    'frequency': frequency,
-                    'contexts': contexts  # Source-text context (up to 5 of the longer sentences)
-                })
-
-        # Sort by frequency
+        for item in enriched:
+            cat = item.get('category') or item.get('info', '')
+            glossary.append({
+                'src': item['src'],
+                'dst': item.get('dst', ''),
+                'info': cat,
+                'category': cat,
+                'frequency': item.get('frequency', 1),
+                'contexts': item.get('contexts', []),
+            })
         glossary.sort(key=lambda x: x['frequency'], reverse=True)
-
         return glossary
 
 
-def extract_glossary_with_llm(file_paths, api_key, base_url, model, callback=None):
+def extract_glossary_with_llm(file_paths, api_key, base_url, model, callback=None, should_stop=None,
+                              skip_indices=None, initial_candidates=None, checkpoint_out=None,
+                              custom_prompt="", concurrency=1, batch_size=3000, output_language="zh-HK"):
     """
     Extract a glossary from files using an LLM.
 
@@ -234,6 +408,14 @@ def extract_glossary_with_llm(file_paths, api_key, base_url, model, callback=Non
         base_url: API endpoint
         model: Model name
         callback: Progress callback
+        should_stop: Optional callable returning True to stop cleanly
+        skip_indices: Optional set/iterable of completed chunk indices to skip on resume
+        initial_candidates: Optional list of partial candidate dicts preserved from an earlier run
+        checkpoint_out: Optional dict updated incrementally with checkpoint metadata
+        custom_prompt: Optional custom prompt text
+        concurrency: Worker concurrency (>= 1)
+        batch_size: Max characters per extraction batch
+        output_language: Target language ('zh-HK', 'zh-TW', 'simplified', or legacy 'traditional')
 
     Returns:
         List[dict]: List of glossary terms
@@ -242,12 +424,23 @@ def extract_glossary_with_llm(file_paths, api_key, base_url, model, callback=Non
     print(f"File paths: {file_paths}")
     print(f"API key exists: {bool(api_key)}")
 
-    extractor = GlossaryExtractor(api_key, base_url, model)
+    if should_stop and should_stop():
+        return []
+
+    extractor = GlossaryExtractor(
+        api_key,
+        base_url,
+        model,
+        custom_prompt=custom_prompt,
+        output_language=output_language,
+    )
 
     # Collect all text
     all_text_chunks = []
 
     for filepath in file_paths:
+        if should_stop and should_stop():
+            return []
         print(f"\nProcessing file: {filepath}")
 
         if filepath.endswith('.epub'):
@@ -293,8 +486,11 @@ def extract_glossary_with_llm(file_paths, api_key, base_url, model, callback=Non
         print("WARNING: No text chunks found!")
         return []
 
-    # Extract in chunks (3000 characters per chunk)
-    chunk_limit = 3000
+    # Extract in chunks (configurable char limit per batch, default 3000)
+    try:
+        chunk_limit = max(100, int(batch_size or 3000))
+    except (TypeError, ValueError):
+        chunk_limit = 3000
     batched_chunks = []
     current_batch = ""
 
@@ -314,7 +510,15 @@ def extract_glossary_with_llm(file_paths, api_key, base_url, model, callback=Non
     # Extract terms
     glossary = extractor.extract_from_text_chunks(
         batched_chunks,
-        callback=callback
+        chunk_char_limit=chunk_limit,
+        callback=callback,
+        should_stop=should_stop,
+        skip_indices=skip_indices,
+        initial_candidates=initial_candidates,
+        checkpoint_out=checkpoint_out,
+        custom_prompt=custom_prompt,
+        concurrency=concurrency,
+        output_language=output_language,
     )
 
     print(f"Extracted {len(glossary)} terms")

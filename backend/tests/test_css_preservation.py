@@ -10,8 +10,8 @@ import _paths  # noqa: F401 - registers backend subfolders on sys.path
 
 from bs4 import BeautifulSoup
 
-# Force UTF-8 output
-if sys.platform == 'win32':
+# Force UTF-8 output only when invoked directly as a CLI script
+if __name__ == '__main__' and sys.platform == 'win32' and hasattr(sys.stdout, 'buffer'):
     import codecs
     sys.stdout = codecs.getwriter('utf-8')(sys.stdout.buffer, 'strict')
     sys.stderr = codecs.getwriter('utf-8')(sys.stderr.buffer, 'strict')

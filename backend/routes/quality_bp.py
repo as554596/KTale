@@ -1,0 +1,1068 @@
+# -*- coding: utf-8 -*-
+"""Quality report loading/upgrading, single/batch paragraph retry, and translation writeback routes."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+import zipfile
+
+from flask import Blueprint, g, jsonify, request
+
+import db
+from app_state import (
+    _build_openai_client,
+    _maybe_generate_epub_report,
+    _resolve_existing_report_path,
+    _resolve_llm_config,
+    _resolve_prompt,
+    rate_limit,
+    tasks,
+)
+from language.traditional_converter import normalize_output_language
+
+quality_bp = Blueprint('quality_bp', __name__)
+
+
+def _atomic_write_json(target_path, payload: dict):
+    """Write JSON report atomically so concurrent readers never see truncated files."""
+    target = Path(target_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(suffix='.json.tmp', dir=str(target.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as wf:
+            json.dump(payload, wf, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, str(target))
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+_UNSET = object()
+
+
+def _err_tuple(payload: dict, status: int, flask_response: bool):
+    return (jsonify(payload), status) if flask_response else (payload, status)
+
+
+def _authorize_and_locate_report(task_id: str, user_uid=_UNSET, flask_response: bool = True):
+    """Validate ownership/auth for task_id and resolve task, project, file paths, and report path."""
+    if user_uid is _UNSET:
+        user_uid = g.current_user['uid'] if g.current_user else None
+    task = tasks.get(task_id)
+    if task and task.get('user_uid') is not None:
+        if not user_uid:
+            return None, _err_tuple({'status': 'error', 'error': 'Unauthorized'}, 401, flask_response)
+        if task['user_uid'] != user_uid:
+            return None, _err_tuple({'status': 'error', 'error': '無權訪問該任務'}, 403, flask_response)
+
+    project = None
+    if user_uid:
+        ownership = db.check_project_ownership(task_id, user_uid)
+        if ownership == 'forbidden':
+            return None, _err_tuple({'status': 'error', 'error': '無權訪問該專案'}, 403, flask_response)
+        project = db.get_project(task_id, user_uid=user_uid)
+    elif not task and db.check_project_ownership(task_id, '') != 'not_found':
+        return None, _err_tuple({'status': 'error', 'error': 'Unauthorized'}, 401, flask_response)
+
+    if not task and not project:
+        return None, _err_tuple({'status': 'error', 'error': '任務不存在'}, 404, flask_response)
+
+    status = task['status'] if task else project['status']
+    file_path = (task.get('file_path') if task else None) or (project.get('meta', {}).get('file_path') if project else '')
+    result_file = (task.get('result_file') if task else None) or (project.get('meta', {}).get('result_file') if project else '')
+    file_type = ((task.get('file_type') if task else None) or (project.get('file_type') if project else '') or '').lower()
+    if not file_type and (result_file or file_path).lower().endswith('.epub'):
+        file_type = 'epub'
+    elif not file_type:
+        file_type = 'txt'
+
+    report_path = _resolve_existing_report_path(result_file, file_path)
+    return {
+        'user_uid': user_uid,
+        'task': task,
+        'project': project,
+        'status': status,
+        'file_path': file_path,
+        'result_file': result_file,
+        'file_type': file_type,
+        'report_path': report_path,
+    }, None
+
+
+def _format_quality_report_response(report: dict):
+    """Apply optional mode=problems or mode=all&offset=&limit= slicing without breaking default full responses."""
+    from quality.epub_quality_report import compute_report_summary_and_chapters
+
+    file_type = report.get('file_type', 'txt')
+    all_items = list(report.get('all_paragraphs') or report.get('items') or [])
+    summary, _, chapters = compute_report_summary_and_chapters(all_items)
+    report['summary'] = summary
+    report['chapters'] = chapters
+
+    mode = (request.args.get('mode') or '').strip().lower()
+    problems_only = (request.args.get('problems_only') or '').strip().lower() in ('1', 'true', 'yes')
+    has_limit = 'limit' in request.args
+
+    if not mode and not problems_only and not has_limit:
+        return jsonify({'status': 'success', 'file_type': file_type, 'chapters': chapters, 'report': report})
+
+    total_items = len(all_items)
+
+    def _norm_conf(p):
+        raw = p.get('confidence', 1.0)
+        val = float(raw if raw is not None else 1.0)
+        return val / 100.0 if val > 1.0 else val
+
+    if mode == 'problems' or problems_only:
+        problem_items = [
+            p for p in all_items
+            if not p.get('dismissed', False) and ((p.get('issues') or []) or _norm_conf(p) < 0.80)
+        ]
+        problem_items.sort(key=_norm_conf)
+        sliced_report = {
+            'report_version': report.get('report_version', 4),
+            'file_type': file_type,
+            'output_file': report.get('output_file', ''),
+            'stats': report.get('stats', {}),
+            'chapters': chapters,
+            'summary': summary,
+            'low_quality_paragraphs': problem_items,
+            'all_paragraphs': problem_items,
+            'total_items': total_items,
+            'has_all_items': False,
+        }
+        return jsonify({
+            'status': 'success',
+            'file_type': file_type,
+            'report_version': sliced_report['report_version'],
+            'chapters': chapters,
+            'total_items': total_items,
+            'has_all_items': False,
+            'report': sliced_report,
+        })
+
+    # mode == 'all' or explicit limit pagination
+    try:
+        offset = max(0, int(request.args.get('offset', '0')))
+    except (TypeError, ValueError):
+        offset = 0
+    try:
+        limit = max(1, min(int(request.args.get('limit', '50')), 200))
+    except (TypeError, ValueError):
+        limit = 50
+
+    page_items = all_items[offset: offset + limit]
+    has_more = (offset + limit) < total_items
+    paged_report = {
+        'report_version': report.get('report_version', 4),
+        'file_type': file_type,
+        'output_file': report.get('output_file', ''),
+        'stats': report.get('stats', {}),
+        'chapters': chapters,
+        'summary': summary,
+        'all_paragraphs': page_items,
+        'offset': offset,
+        'limit': limit,
+        'total_items': total_items,
+        'has_more': has_more,
+    }
+    return jsonify({
+        'status': 'success',
+        'file_type': file_type,
+        'report_version': paged_report['report_version'],
+        'chapters': chapters,
+        'offset': offset,
+        'limit': limit,
+        'total_items': total_items,
+        'has_more': has_more,
+        'report': paged_report,
+    })
+
+
+@quality_bp.route('/api/quality-report/<task_id>', methods=['GET'])
+def get_quality_report(task_id):
+    """Get the translation quality report"""
+    ctx, err_resp = _authorize_and_locate_report(task_id)
+    if err_resp:
+        return err_resp
+
+    user_uid = ctx['user_uid']
+    task = ctx['task']
+    project = ctx['project']
+    status = ctx['status']
+    file_path = ctx['file_path']
+    result_file = ctx['result_file']
+    file_type = ctx['file_type']
+    report_path = ctx['report_path']
+
+    if status not in ('completed', 'stopped'):
+        return jsonify({'status': 'error', 'error': '任務尚未完成'}), 400
+
+    if not file_path and not result_file:
+        return jsonify({'status': 'error', 'error': '找不到源文件'}), 404
+
+    if report_path:
+        with open(report_path, 'r', encoding='utf-8') as f:
+            report = json.load(f)
+        resolved_type = report.get('file_type') or file_type
+        report['file_type'] = resolved_type
+
+        ver = int(report.get('report_version') or 1)
+        if ver < 3:
+            old_dismissed = {
+                p.get('index'): bool(p.get('dismissed', False))
+                for p in (report.get('all_paragraphs') or report.get('items') or [])
+                if p.get('index') is not None
+            }
+            proj_glossary = []
+            if user_uid and project:
+                proj_glossary = db.to_translator_glossary(db.get_glossary(user_uid, task_id))
+            elif task:
+                proj_glossary = (task.get('params') or {}).get('glossary') or []
+            src_lang = (project or {}).get('source_lang', 'ko')
+            tgt_lang = (project or {}).get('target_lang', 'zh')
+            candidate_out = result_file or (f"{Path(file_path).with_suffix('')}_translated.epub" if file_path else '')
+            upgraded = None
+            if (
+                resolved_type == 'epub'
+                and file_path
+                and candidate_out
+                and os.path.exists(file_path)
+                and os.path.exists(candidate_out)
+                and zipfile.is_zipfile(file_path)
+                and zipfile.is_zipfile(candidate_out)
+            ):
+                upgraded = _maybe_generate_epub_report(
+                    source_path=file_path,
+                    output_path=candidate_out,
+                    glossary=proj_glossary,
+                    stats=report.get('stats'),
+                    source_lang=src_lang,
+                    target_lang=tgt_lang,
+                )
+            if upgraded is None:
+                from smart_translator import build_quality_report_v2
+                items = report.get('all_paragraphs') or report.get('items') or []
+                upgraded = build_quality_report_v2(
+                    items,
+                    file_type=resolved_type,
+                    output_file=result_file or '',
+                    stats=report.get('stats'),
+                    glossary=proj_glossary,
+                    source_lang=src_lang,
+                    target_lang=tgt_lang,
+                    rescore=True,
+                )
+            if any(old_dismissed.values()):
+                for p in upgraded.get('all_paragraphs', []):
+                    if old_dismissed.get(p.get('index')):
+                        p['dismissed'] = True
+                from quality.epub_quality_report import compute_report_summary_and_chapters
+                s, probs, chs = compute_report_summary_and_chapters(upgraded.get('all_paragraphs', []))
+                upgraded['summary'] = s
+                upgraded['low_quality_paragraphs'] = probs
+                upgraded['chapters'] = chs
+            _atomic_write_json(report_path, upgraded)
+            report = upgraded
+        elif ver == 3:
+            from quality.epub_quality_report import compute_report_summary_and_chapters
+            all_items = report.get('all_paragraphs') or report.get('items') or []
+            s, probs, chs = compute_report_summary_and_chapters(all_items)
+            report['report_version'] = 4
+            report['summary'] = s
+            report['low_quality_paragraphs'] = probs
+            report['chapters'] = chs
+            _atomic_write_json(report_path, report)
+
+        return _format_quality_report_response(report)
+
+    if file_type == 'epub':
+        candidate_out = result_file or (f"{Path(file_path).with_suffix('')}_translated.epub" if file_path else '')
+        if (
+            file_path
+            and candidate_out
+            and os.path.exists(file_path)
+            and os.path.exists(candidate_out)
+            and zipfile.is_zipfile(file_path)
+            and zipfile.is_zipfile(candidate_out)
+        ):
+            proj_glossary = []
+            if user_uid and project:
+                proj_glossary = db.to_translator_glossary(db.get_glossary(user_uid, task_id))
+            elif task:
+                proj_glossary = (task.get('params') or {}).get('glossary') or []
+            proj_stats = (task.get('stats') if task else None) or (project.get('meta', {}).get('stats') if project else {})
+            report = _maybe_generate_epub_report(
+                source_path=file_path,
+                output_path=candidate_out,
+                glossary=proj_glossary,
+                stats=proj_stats,
+                source_lang=(project or {}).get('source_lang', 'ko'),
+                target_lang=(project or {}).get('target_lang', 'zh'),
+            )
+            if report is not None:
+                report['file_type'] = 'epub'
+                return _format_quality_report_response(report)
+
+    if status == 'stopped':
+        return jsonify({'status': 'error', 'error': '任務尚未完成'}), 400
+
+    if user_uid:
+        chunks = db.get_chunks(task_id, user_uid=user_uid)
+        if chunks:
+            from smart_translator import build_quality_report_v2
+            proj_glossary = db.to_translator_glossary(db.get_glossary(user_uid, task_id)) if project else []
+            raw_items = [
+                {
+                    'index': c['chunk_idx'],
+                    'source_text': c['source_text'],
+                    'translated_text': c['translated_text'],
+                }
+                for c in chunks
+            ]
+            report = build_quality_report_v2(
+                raw_items,
+                file_type=file_type,
+                output_file=result_file or '',
+                stats=(project or {}).get('meta', {}).get('stats', {}),
+                glossary=proj_glossary,
+                source_lang=(project or {}).get('source_lang', 'ko'),
+                target_lang=(project or {}).get('target_lang', 'zh'),
+                rescore=True,
+            )
+            return _format_quality_report_response(report)
+
+    if file_type == 'epub':
+        return jsonify({'status': 'error', 'error': 'EPUB 翻譯暫無逐段質量報告，請直接下載譯本 EPUB（TXT 智慧翻譯支援逐段校對）'}), 404
+
+    return jsonify({'status': 'error', 'error': '質量報告不存在'}), 404
+
+
+@quality_bp.route('/api/quality-report/<task_id>/dismiss', methods=['POST'])
+def dismiss_quality_item(task_id):
+    """Persist dismissed=true|false on one or more quality report paragraphs and recalculate summary."""
+    ctx, err_resp = _authorize_and_locate_report(task_id)
+    if err_resp:
+        return err_resp
+
+    report_path = ctx['report_path']
+    if not report_path or not os.path.exists(report_path):
+        return jsonify({'status': 'error', 'error': '質量報告不存在'}), 404
+
+    data = request.get_json(silent=True) or {}
+    raw_indices = data.get('indices')
+    if raw_indices is None and 'index' in data:
+        raw_indices = [data.get('index')]
+
+    if not raw_indices:
+        return jsonify({'status': 'error', 'error': '缺少段落索引'}), 400
+
+    try:
+        target_indices = {int(i) for i in raw_indices}
+    except (TypeError, ValueError):
+        return jsonify({'status': 'error', 'error': '無效的段落索引'}), 400
+
+    dismissed_flag = bool(data.get('dismissed', True))
+
+    with open(report_path, 'r', encoding='utf-8') as f:
+        report = json.load(f)
+
+    all_items = report.get('all_paragraphs') or report.get('items') or []
+    updated_indices = []
+    for item in all_items:
+        if item.get('index') in target_indices:
+            item['dismissed'] = dismissed_flag
+            updated_indices.append(item.get('index'))
+
+    if not updated_indices:
+        return jsonify({'status': 'error', 'error': '找不到對應段落索引'}), 404
+
+    from quality.epub_quality_report import compute_report_summary_and_chapters
+    summary, problems, chapters = compute_report_summary_and_chapters(all_items)
+    report['report_version'] = max(int(report.get('report_version') or 4), 4)
+    report['summary'] = summary
+    report['low_quality_paragraphs'] = problems
+    report['chapters'] = chapters
+
+    _atomic_write_json(report_path, report)
+
+    return jsonify({
+        'status': 'success',
+        'dismissed': dismissed_flag,
+        'updated_indices': updated_indices,
+        'summary': summary,
+        'chapters': chapters,
+    })
+
+
+@quality_bp.route('/api/quality-report/<task_id>/context', methods=['GET'])
+def get_quality_context(task_id):
+    """Return a lightweight ±radius neighbor slice around a paragraph index."""
+    ctx, err_resp = _authorize_and_locate_report(task_id)
+    if err_resp:
+        return err_resp
+
+    raw_idx = request.args.get('index')
+    try:
+        center_index = int(raw_idx)
+    except (TypeError, ValueError):
+        return jsonify({'status': 'error', 'error': '缺少或無效的 index 參數'}), 400
+
+    try:
+        radius = int(request.args.get('radius', '2'))
+    except (TypeError, ValueError):
+        radius = 2
+    radius = max(0, min(radius, 5))
+
+    report_path = ctx['report_path']
+    all_items = []
+    if report_path and os.path.exists(report_path):
+        with open(report_path, 'r', encoding='utf-8') as f:
+            report = json.load(f)
+        all_items = report.get('all_paragraphs') or report.get('items') or []
+    elif ctx['user_uid']:
+        chunks = db.get_chunks(task_id, user_uid=ctx['user_uid'])
+        all_items = [
+            {
+                'index': c['chunk_idx'],
+                'source_text': c['source_text'],
+                'translated_text': c['translated_text'],
+                'confidence': 1.0,
+                'issues': [],
+                'issue_types': [],
+            }
+            for c in chunks
+        ]
+
+    if not all_items:
+        return jsonify({'status': 'error', 'error': '質量報告不存在'}), 404
+
+    pos = next((i for i, item in enumerate(all_items) if item.get('index') == center_index), None)
+    if pos is None:
+        if 0 <= center_index < len(all_items):
+            pos = center_index
+        else:
+            return jsonify({'status': 'error', 'error': '找不到對應段落索引'}), 404
+
+    start = max(0, pos - radius)
+    end = min(len(all_items), pos + radius + 1)
+    slice_items = []
+    for item in all_items[start:end]:
+        slice_items.append({
+            'index': item.get('index'),
+            'chapter_href': item.get('chapter_href'),
+            'source_text': item.get('source_text') if item.get('source_text') is not None else item.get('original', ''),
+            'translated_text': item.get('translated_text') if item.get('translated_text') is not None else item.get('text', ''),
+            'confidence': item.get('confidence', 1.0),
+            'issues': list(item.get('issues') or []),
+            'issue_types': list(item.get('issue_types') or []),
+            'dismissed': bool(item.get('dismissed', False)),
+        })
+
+    return jsonify({
+        'status': 'success',
+        'center_index': center_index,
+        'radius': radius,
+        'total_items': len(all_items),
+        'items': slice_items,
+    })
+
+
+def _resolve_quality_prompt(data, user_uid: str = None) -> str:
+    """Resolve prompt for Quality Checker: explicit prompt_id/custom_prompt, else quality default, else active translation prompt."""
+    data = data or {}
+    prompt_id = (data.get('prompt_id') or '').strip()
+    if prompt_id:
+        return _resolve_prompt(data, user_uid=user_uid, category='quality')
+
+    explicit = (data.get('custom_prompt') or '').strip()
+    if explicit:
+        return explicit
+
+    if data.get('use_system_default'):
+        return ''
+
+    quality_default = _resolve_prompt({}, user_uid=user_uid, category='quality')
+    if quality_default:
+        return quality_default
+
+    if user_uid:
+        user_settings = db.get_all_settings(user_uid) or {}
+        translate_prompt_id = str(user_settings.get('translate_prompt_id') or '').strip()
+        if translate_prompt_id and db.check_prompt_ownership(translate_prompt_id, user_uid) == 'ok':
+            p = db.get_prompt(translate_prompt_id, user_uid)
+            if p:
+                parts = [
+                    part.strip()
+                    for part in (p.get('system_prompt', ''), p.get('user_prompt', ''))
+                    if part and part.strip()
+                ]
+                if parts:
+                    return '\n\n'.join(parts)
+
+        saved_translate_prompt = str(user_settings.get('translate_prompt') or '').strip()
+        if saved_translate_prompt:
+            return saved_translate_prompt
+
+    return _resolve_prompt({}, user_uid=user_uid, category='translation')
+
+
+def _translate_single_paragraph_item(
+    translator,
+    original_text: str,
+    context_paras: list,
+    glossary_dict: dict,
+    output_language: str,
+    para_index: int = 0,
+    retry_hint: str = None,
+    should_stop=None,
+):
+    """Shared single-paragraph translation + quality evaluation helper used by both single and batch retry."""
+    from smart_translator import evaluate_translation_quality
+
+    if not str(original_text or '').strip():
+        return None, '段落原文為空'
+
+    para = {'text': original_text, 'index': para_index}
+    result = translator._translate_chunk(
+        [para],
+        context_paras,
+        retry_hint=retry_hint,
+        should_stop=should_stop,
+    )
+    if not result:
+        return None, '模型未回傳有效譯文'
+
+    item = result[0]
+    translated_text = str(item.get('text') or '')
+    if not translated_text.strip() or (item.get('confidence') == 0.0 and translated_text == original_text):
+        return None, str(item.get('error') or '模型未回傳有效譯文')
+
+    ev = evaluate_translation_quality(
+        original_text,
+        translated_text,
+        glossary=glossary_dict,
+        target_lang=output_language,
+    )
+    return {
+        'index': para_index,
+        'text': translated_text,
+        'confidence': ev['confidence'],
+        'issue_types': ev['issue_types'],
+        'issues': ev['issues'],
+    }, ''
+
+
+@quality_bp.route('/api/retry-paragraph', methods=['POST'])
+@rate_limit
+def retry_paragraph():
+    """Retranslate a single paragraph"""
+    data = request.get_json(silent=True) or {}
+    original_text = data.get('original')
+    context = data.get('context', [])
+    glossary = data.get('glossary', [])
+    user_uid = g.current_user['uid'] if g.current_user else None
+    api_key, base_url, model = _resolve_llm_config(data, user_uid=user_uid, role='translate')
+    custom_prompt = _resolve_quality_prompt(data, user_uid=user_uid)
+    output_language = normalize_output_language(data.get('output_language') or data.get('target_lang') or 'zh-HK')
+
+    if not api_key or not original_text:
+        err = 'API key required in guest mode' if not user_uid and not api_key else '缺少必要參數或 API Key'
+        return jsonify({'status': 'error', 'error': err}), 400
+
+    try:
+        from smart_translator import SmartTranslator
+
+        client = _build_openai_client(api_key, base_url)
+        glossary_dict = {term['src']: term['dst'] for term in glossary if term.get('dst')}
+
+        translator = SmartTranslator(
+            client=client,
+            model=model,
+            glossary_dict=glossary_dict,
+            chunk_size=1,
+            context_lines=len(context),
+            custom_prompt=custom_prompt,
+            target_lang=output_language,
+            output_language=output_language,
+        )
+
+        context_paras = [{'text': c, 'index': -i - 1} for i, c in enumerate(context)]
+        translated_item, err_msg = _translate_single_paragraph_item(
+            translator=translator,
+            original_text=original_text,
+            context_paras=context_paras,
+            glossary_dict=glossary_dict,
+            output_language=output_language,
+            para_index=0,
+        )
+
+        if translated_item is not None:
+            return jsonify({
+                'status': 'success',
+                'translation': translated_item['text'],
+                'confidence': translated_item['confidence'],
+                'issue_types': translated_item['issue_types'],
+                'issues': translated_item['issues'],
+            })
+        return jsonify({'status': 'error', 'error': err_msg or '翻譯失敗'}), 500
+
+    except Exception as e:
+        return jsonify({'status': 'error', 'error': str(e)}), 500
+
+
+_REPORT_PERSIST_LOCKS_GUARD = threading.Lock()
+_REPORT_PERSIST_LOCKS = {}
+
+
+def _get_report_persist_lock(report_task_id: str) -> threading.Lock:
+    key = str(report_task_id or '').strip() or '__default__'
+    with _REPORT_PERSIST_LOCKS_GUARD:
+        lock = _REPORT_PERSIST_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REPORT_PERSIST_LOCKS[key] = lock
+        return lock
+
+
+def _persist_quality_edits(report_task_id: str, updated_paragraphs: list, user_uid=_UNSET, flask_response: bool = True):
+    """Apply edited/retried paragraphs atomically to report JSON, SQLite chunks, and output EPUB/TXT."""
+    with _get_report_persist_lock(report_task_id):
+        return _persist_quality_edits_locked(
+            report_task_id, updated_paragraphs, user_uid=user_uid, flask_response=flask_response
+        )
+
+
+def _persist_quality_edits_locked(report_task_id: str, updated_paragraphs: list, user_uid=_UNSET, flask_response: bool = True):
+    ctx, err_resp = _authorize_and_locate_report(report_task_id, user_uid=user_uid, flask_response=flask_response)
+    if err_resp:
+        return None, err_resp
+
+    user_uid = ctx['user_uid']
+    task = ctx['task']
+    project = ctx['project']
+    result_file = ctx['result_file']
+    file_path = ctx['file_path']
+    is_epub = ctx['file_type'] == 'epub'
+
+    if not result_file or not os.path.exists(result_file):
+        return None, _err_tuple({'status': 'error', 'error': '找不到翻譯文件'}, 404, flask_response)
+
+    report_path = ctx['report_path']
+    if not report_path:
+        return None, _err_tuple({'status': 'error', 'error': '質量報告不存在'}, 404, flask_response)
+
+    with open(report_path, 'r', encoding='utf-8') as f:
+        report = json.load(f)
+
+    from smart_translator import build_quality_report_v2, evaluate_translation_quality
+
+    proj_glossary = []
+    if user_uid and project:
+        proj_glossary = db.to_translator_glossary(db.get_glossary(user_uid, report_task_id))
+    elif task:
+        proj_glossary = (task.get('params') or {}).get('glossary') or []
+    src_lang = (project or {}).get('source_lang', 'ko')
+    tgt_lang = (project or {}).get('target_lang', 'zh')
+
+    all_paras = report.get('all_paragraphs') or report.get('items') or []
+    update_map = {p['index']: p['text'] for p in updated_paragraphs if 'index' in p and 'text' in p}
+    edited_items = []
+
+    for para in all_paras:
+        if para['index'] in update_map:
+            new_text = update_map[para['index']]
+            src_text = para.get('original') or para.get('source_text', '')
+            para['text'] = new_text
+            para['translated_text'] = new_text
+            para['edited'] = True
+            ev = evaluate_translation_quality(
+                src_text, new_text, glossary=proj_glossary, source_lang=src_lang, target_lang=tgt_lang
+            )
+            para['confidence'] = ev['confidence']
+            para['issue_types'] = ev['issue_types']
+            para['issues'] = ev['issues']
+            edited_items.append(para)
+            if project:
+                db.upsert_chunk(
+                    project_id=report_task_id,
+                    chapter_idx=0,
+                    chunk_idx=para['index'],
+                    source_text=src_text,
+                    translated_text=para['text'],
+                    status='completed',
+                    user_uid=user_uid,
+                )
+
+    report = build_quality_report_v2(
+        all_paras,
+        file_type='epub' if is_epub else 'txt',
+        output_file=result_file,
+        stats=report.get('stats'),
+        glossary=proj_glossary,
+        source_lang=src_lang,
+        target_lang=tgt_lang,
+        rescore=False,
+    )
+
+    if is_epub:
+        from smart_translator import apply_epub_quality_edits
+        apply_epub_quality_edits(result_file, edited_items)
+    else:
+        from txt_translator import TxtTranslator
+        translator = TxtTranslator()
+        translator.write_translated(all_paras, result_file)
+
+    _atomic_write_json(report_path, report)
+    return report, None
+
+
+def _execute_quality_batch_retry(
+    batch_task_id,
+    paragraphs,
+    glossary,
+    api_key,
+    base_url,
+    model,
+    custom_prompt='',
+    output_language='zh-HK',
+    batch_size=5,
+    concurrency=1,
+    report_task_id=None,
+    persist=False,
+    user_uid=None,
+    resume=False,
+):
+    """Execute batch paragraph retry in resilient small sub-batches with per-item isolation and optional concurrency."""
+    try:
+        from smart_translator import SmartTranslator, evaluate_translation_quality
+
+        norm_lang = normalize_output_language(output_language)
+        try:
+            sub_batch_size = max(1, min(int(batch_size or 5), 10))
+        except (TypeError, ValueError):
+            sub_batch_size = 5
+        try:
+            workers = max(1, int(concurrency or 1))
+        except (TypeError, ValueError):
+            workers = 1
+
+        existing = tasks.get(batch_task_id) if resume else None
+        checkpoint = (existing.get('checkpoint') or {}) if existing else {}
+        checkpoint.setdefault('completed_paragraphs', {})
+
+        client = _build_openai_client(api_key, base_url, max_concurrency=max(workers, 10))
+        glossary_dict = {term['src']: term['dst'] for term in glossary if term.get('dst')}
+
+        translator = SmartTranslator(
+            client=client,
+            model=model,
+            glossary_dict=glossary_dict,
+            chunk_size=sub_batch_size,
+            context_lines=0,
+            custom_prompt=custom_prompt,
+            max_workers=workers,
+            target_lang=norm_lang,
+            output_language=norm_lang,
+        )
+
+        paras = [{'text': p['original'], 'index': p['index']} for p in paragraphs]
+        context_map = {
+            p['index']: [{'text': c, 'index': -i - 1} for i, c in enumerate(p.get('context') or [])]
+            for p in paragraphs
+            if p.get('context')
+        }
+        cancel_event = (existing.get('cancel_event') if existing else None) or threading.Event()
+        cancel_event.clear()
+
+        completed_map = checkpoint.get('completed_paragraphs', {})
+        prev_done = len(completed_map)
+        tasks[batch_task_id] = {
+            'stage': 'quality_batch',
+            'user_uid': user_uid,
+            'status': 'running' if resume else 'processing',
+            'cancel_event': cancel_event,
+            'progress': {
+                'current': prev_done,
+                'total': len(paras),
+                'percent': int((prev_done / len(paras)) * 100) if paras else 0,
+                'message': f'恢復重譯 ({prev_done}/{len(paras)})...' if resume else '重譯中...',
+            },
+            'params': {
+                'paragraphs': list(paragraphs),
+                'glossary': list(glossary),
+                'custom_prompt': custom_prompt,
+                'output_language': norm_lang,
+                'batch_size': sub_batch_size,
+                'concurrency': workers,
+            },
+            'checkpoint': checkpoint,
+        }
+
+        results_by_idx = dict(completed_map)
+        failed_indices = []
+        errors_by_idx = {}
+        persisted_state = {'any': False}
+        state_lock = threading.Lock()
+
+        def _translate_single_isolated(para_item):
+            single_ctx = context_map.get(para_item['index'], [])
+            last_err = ''
+            retry_delays = (0.4, 1.0)
+            for attempt in range(3):
+                if cancel_event.is_set():
+                    return None, '已手動停止'
+                try:
+                    hint = None if attempt == 0 else 'SOURCE_RESIDUE'
+                    iso_res, iso_err = _translate_single_paragraph_item(
+                        translator=translator,
+                        original_text=para_item['text'],
+                        context_paras=single_ctx,
+                        glossary_dict=glossary_dict,
+                        output_language=norm_lang,
+                        para_index=para_item['index'],
+                        retry_hint=hint,
+                        should_stop=cancel_event.is_set,
+                    )
+                    if iso_res is not None:
+                        return iso_res, ''
+                    last_err = iso_err or '模型未回傳有效譯文'
+                except Exception as exc:
+                    last_err = str(exc)
+                if attempt < len(retry_delays) and not cancel_event.is_set():
+                    time.sleep(retry_delays[attempt])
+            return None, (last_err or '翻譯失敗')
+
+        def _run_sub_batch(sub):
+            if cancel_event.is_set():
+                translator.stopped = True
+                return
+            batch_map = {}
+            sub_err = ''
+            if len(sub) > 1:
+                try:
+                    sub_res = translator._translate_chunk(
+                        sub,
+                        [],
+                        retry_hint='LOW_CONFIDENCE',
+                        should_stop=cancel_event.is_set,
+                    )
+                    for item in (sub_res or []):
+                        if isinstance(item, dict) and 'index' in item:
+                            batch_map[item['index']] = item
+                            if item.get('error') and not sub_err:
+                                sub_err = str(item['error'])
+                except Exception as exc:
+                    sub_err = str(exc)
+
+            local_updates = []
+            for p_item in sub:
+                if cancel_event.is_set():
+                    translator.stopped = True
+                    break
+                idx = p_item['index']
+                cand = batch_map.get(idx) if len(sub) > 1 else None
+                needs_isolated = (
+                    cand is None
+                    or cand.get('confidence', 1.0) == 0.0
+                    or not str(cand.get('text') or '').strip()
+                )
+                err_msg = (cand.get('error') if isinstance(cand, dict) else '') or sub_err
+                if needs_isolated:
+                    iso_item, iso_err = _translate_single_isolated(p_item)
+                    if iso_item is not None:
+                        cand = iso_item
+                        err_msg = ''
+                    else:
+                        err_msg = iso_err or err_msg or '重譯失敗'
+
+                if cand is not None and cand.get('confidence', 1.0) > 0.0 and str(cand.get('text') or '').strip():
+                    if 'issue_types' in cand and 'issues' in cand:
+                        ev = cand
+                    else:
+                        ev = evaluate_translation_quality(
+                            p_item['text'],
+                            cand['text'],
+                            glossary=glossary_dict,
+                            target_lang=norm_lang,
+                        )
+                    entry = {
+                        'index': idx,
+                        'text': cand['text'],
+                        'original': p_item['text'],
+                        'ok': True,
+                        'error': '',
+                        'confidence': ev['confidence'],
+                        'issue_types': ev['issue_types'],
+                        'issues': ev['issues'],
+                    }
+                    with state_lock:
+                        results_by_idx[idx] = entry
+                        completed_map[idx] = entry
+                    local_updates.append({'index': idx, 'text': cand['text']})
+                else:
+                    fail_reason = err_msg or '重譯失敗'
+                    fail_entry = {
+                        'index': idx,
+                        'text': p_item['text'],
+                        'original': p_item['text'],
+                        'ok': False,
+                        'error': fail_reason,
+                        'confidence': 0.0,
+                        'issue_types': ['untranslated'],
+                        'issues': [f'重譯失敗：{fail_reason}'],
+                    }
+                    with state_lock:
+                        failed_indices.append(idx)
+                        errors_by_idx[str(idx)] = fail_reason
+                        results_by_idx[idx] = fail_entry
+
+            with state_lock:
+                done_now = sum(1 for r in results_by_idx.values() if r.get('ok', True))
+                cur_len = len(results_by_idx)
+                fail_len = len(failed_indices)
+                tasks[batch_task_id]['progress'] = {
+                    'current': cur_len,
+                    'total': len(paras),
+                    'percent': int((cur_len / len(paras)) * 100) if paras else 100,
+                    'succeeded': done_now,
+                    'failed': fail_len,
+                    'message': f'重譯進度 {cur_len}/{len(paras)}（成功 {done_now}，失敗 {fail_len}）',
+                }
+
+            if persist and report_task_id and local_updates:
+                _, p_err = _persist_quality_edits(
+                    report_task_id, local_updates, user_uid=user_uid, flask_response=False
+                )
+                if p_err is None:
+                    with state_lock:
+                        persisted_state['any'] = True
+
+        pending_paras = [p for p in paras if p['index'] not in results_by_idx]
+        sub_batches = [
+            pending_paras[start:start + sub_batch_size]
+            for start in range(0, len(pending_paras), sub_batch_size)
+        ]
+
+        if workers > 1 and len(sub_batches) > 1:
+            pool_size = min(workers, len(sub_batches))
+            with ThreadPoolExecutor(max_workers=pool_size) as executor:
+                for start in range(0, len(sub_batches), pool_size):
+                    if cancel_event.is_set():
+                        translator.stopped = True
+                        break
+                    wave = sub_batches[start:start + pool_size]
+                    futures = [executor.submit(_run_sub_batch, sb) for sb in wave]
+                    for fut in futures:
+                        fut.result()
+        else:
+            for sub in sub_batches:
+                if cancel_event.is_set():
+                    translator.stopped = True
+                    break
+                _run_sub_batch(sub)
+
+        persisted_any = persisted_state['any']
+
+        ordered_results = [results_by_idx[p['index']] for p in paras if p['index'] in results_by_idx]
+        succeeded_count = sum(1 for r in ordered_results if r.get('ok', True))
+        failed_count = len(failed_indices)
+
+        is_stopped = bool(cancel_event.is_set() or translator.stopped)
+        tasks[batch_task_id]['status'] = 'stopped' if is_stopped else 'completed'
+
+        return jsonify({
+            'ok': True,
+            'status': 'success',
+            'task_id': batch_task_id,
+            'stopped': is_stopped,
+            'total_count': len(paras),
+            'succeeded_count': succeeded_count,
+            'failed_count': failed_count,
+            'failed_indices': failed_indices,
+            'errors': errors_by_idx,
+            'persisted': persisted_any,
+            'translations': [
+                {
+                    'index': r['index'],
+                    'translation': r['text'],
+                    'ok': r.get('ok', True),
+                    'error': r.get('error', ''),
+                    'confidence': r.get('confidence', 1.0),
+                    'issue_types': r.get('issue_types', []),
+                    'issues': r.get('issues', []),
+                }
+                for r in ordered_results
+            ],
+        })
+
+    except Exception as e:
+        return jsonify({'status': 'error', 'error': str(e)}), 500
+
+
+@quality_bp.route('/api/batch-retry', methods=['POST'])
+@rate_limit
+def batch_retry():
+    """Batch-retranslate multiple paragraphs (supports sub-batching, per-item isolation, incremental persist & resume)"""
+    from routes.translate_bp import _resume_in_memory_or_project_task
+
+    data = request.get_json(silent=True) or {}
+    resume_id = (data.get('resume_task_id') or '').strip()
+    if resume_id:
+        return _resume_in_memory_or_project_task(resume_id, data)
+
+    paragraphs = data.get('paragraphs', [])
+    glossary = data.get('glossary', [])
+    user_uid = g.current_user['uid'] if g.current_user else None
+    api_key, base_url, model = _resolve_llm_config(data, user_uid=user_uid, role='translate')
+    custom_prompt = _resolve_quality_prompt(data, user_uid=user_uid)
+    output_language = normalize_output_language(data.get('output_language') or data.get('target_lang') or 'zh-HK')
+    batch_size = data.get('batch_size', 5)
+    concurrency = data.get('concurrency') if data.get('concurrency') is not None else data.get('max_workers', 1)
+    report_task_id = (data.get('report_task_id') or data.get('project_id') or '').strip() or None
+    persist = bool(data.get('persist', False))
+
+    if not api_key or not paragraphs:
+        err = 'API key required in guest mode' if not user_uid and not api_key else '缺少必要參數或 API Key'
+        return jsonify({'status': 'error', 'error': err}), 400
+
+    batch_task_id = str(data.get('task_id') or '').strip() or f'batch_{int(time.time() * 1000)}'
+    return _execute_quality_batch_retry(
+        batch_task_id=batch_task_id,
+        paragraphs=paragraphs,
+        glossary=glossary,
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+        custom_prompt=custom_prompt,
+        output_language=output_language,
+        batch_size=batch_size,
+        concurrency=concurrency,
+        report_task_id=report_task_id,
+        persist=persist,
+        user_uid=user_uid,
+        resume=False,
+    )
+
+
+@quality_bp.route('/api/update-translation', methods=['POST'])
+def update_translation():
+    """Update the translation result (after a manual edit)"""
+    data = request.get_json(silent=True) or {}
+    task_id = data.get('task_id')
+    updated_paragraphs = data.get('paragraphs', [])
+
+    try:
+        _, err_resp = _persist_quality_edits(task_id, updated_paragraphs)
+        if err_resp:
+            return err_resp
+        return jsonify({'status': 'success', 'message': '更新成功'})
+    except Exception as e:
+        return jsonify({'status': 'error', 'error': str(e)}), 500

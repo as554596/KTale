@@ -1,5 +1,23 @@
-flask==3.1.3
-flask-cors==6.0.5
-openai==3.8.0
-beautifulsoup4==4.15.0
-lxml==6.1.3
+# Web framework & production WSGI
+flask>=3.1,<4.0
+flask-cors>=6.0,<7.0
+waitress>=3.0,<4.0
+# For Linux deployment, use Gunicorn instead of Waitress:
+# gunicorn>=22.0,<24.0
+
+# LLM & HTTP clients
+openai>=3.0,<4.0
+httpx>=0.27,<1.0
+
+# Parsing & safe XML
+beautifulsoup4>=4.12,<5.0
+lxml>=5.3,<7.0
+defusedxml>=0.7.1,<1.0
+
+# Auth, crypto & config
+python-dotenv>=1.0,<2.0
+cryptography>=44.0,<52.0
+firebase-admin>=6.6,<8.0
+
+# Testing
+pytest>=8.0,<10.0

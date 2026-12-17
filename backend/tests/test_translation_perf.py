@@ -1,0 +1,358 @@
+"""Tests for token/latency optimizations in SmartTranslator, smart_translator_txt, and app_new."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from cryptography.fernet import Fernet
+
+
+TEST_FERNET_KEY = Fernet.generate_key().decode("utf-8")
+os.environ.setdefault("DATA_ENCRYPTION_KEY", TEST_FERNET_KEY)
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+import _paths  # noqa: E402, F401
+import app_new  # noqa: E402
+import db  # noqa: E402
+from smart_translator import STAGE3_SYSTEM_PROMPT, SmartTranslator  # noqa: E402
+
+
+def _make_fake_client(capture_list, status_sequence=None):
+    calls = {"n": 0}
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            calls["n"] += 1
+            capture_list.append(kwargs)
+            if status_sequence and calls["n"] <= len(status_sequence):
+                code = status_sequence[calls["n"] - 1]
+                if code:
+                    err = RuntimeError(f"HTTP {code}")
+                    err.status_code = code
+                    err.response = SimpleNamespace(status_code=code, headers={"Retry-After": "0.01"})
+                    raise err
+
+            user_msg = kwargs["messages"][-1]["content"]
+            out_lines = []
+            for raw in user_msg.splitlines():
+                raw = raw.strip()
+                if raw.startswith("{") and '"index"' in raw:
+                    obj = json.loads(raw)
+                    idx = obj["index"]
+                    src_text = obj.get("text", "")
+                    target_len = max(6, int(len(src_text) * 0.8))
+                    filler = ("譯文內容流暢自然" * ((target_len // 8) + 2))[: max(4, target_len - 1)]
+                    translated_text = filler + ("。" if src_text.endswith((".", "。", "!", "?")) else "")
+                    out_lines.append(
+                        json.dumps(
+                            {"index": idx, "text": translated_text},
+                            ensure_ascii=False,
+                        )
+                    )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="\n".join(out_lines)))],
+                usage=SimpleNamespace(total_tokens=42),
+            )
+
+    return SimpleNamespace(
+        base_url="https://api.deepseek.com",
+        chat=SimpleNamespace(completions=_FakeCompletions()),
+    )
+
+
+def test_per_batch_glossary_filtering_and_omission_when_no_match():
+    captured = []
+    client = _make_fake_client(captured)
+    translator = SmartTranslator(
+        client=client,
+        model="deepseek-chat",
+        glossary_dict={
+            "강태풍": "姜泰風",
+            "Elena": "艾琳娜",
+            "UnusedTerm": "不會出現的詞",
+        },
+        glossary_notes={"강태풍": "主角", "UnusedTerm": ""},
+        chunk_size=1,
+        use_adaptive_chunking=False,
+    )
+
+    paragraphs = [
+        {"index": 0, "text": "강태풍과 elena가 등장했다."},  # Matches Korean + case-insensitive Latin
+        {"index": 1, "text": "아무 이름도 없는 평범한 문장입니다."},  # Matches zero terms
+    ]
+    results = translator.translate_paragraphs(paragraphs)
+
+    assert len(results) == 2
+    assert len(captured) == 2
+
+    user_0 = next(req["messages"][-1]["content"] for req in captured if "elena" in req["messages"][-1]["content"].lower())
+    assert "[Glossary]" in user_0
+    assert "강태풍 -> 姜泰風（主角）" in user_0
+    assert "Elena -> 艾琳娜" in user_0
+    assert "UnusedTerm" not in user_0
+
+    user_1 = next(req["messages"][-1]["content"] for req in captured if "평범한 문장" in req["messages"][-1]["content"])
+    assert "[Glossary]" not in user_1
+    assert "UnusedTerm" not in user_1
+
+
+def test_system_prompt_identical_across_all_batches():
+    captured = []
+    client = _make_fake_client(captured)
+    translator = SmartTranslator(
+        client=client,
+        model="deepseek-chat",
+        glossary_dict={"강태풍": "姜泰風"},
+        custom_prompt="請使用台灣繁體小說用語。",
+        chunk_size=1,
+        use_adaptive_chunking=False,
+    )
+
+    paragraphs = [
+        {"index": 0, "text": "강태풍은 웃었다."},
+        {"index": 1, "text": "그는 문을 닫았다."},
+        {"index": 2, "text": "밤이 깊어갔다."},
+    ]
+    translator.translate_paragraphs(paragraphs)
+
+    system_prompts = [req["messages"][0]["content"] for req in captured]
+    assert len(system_prompts) == 3
+    assert system_prompts[0] == STAGE3_SYSTEM_PROMPT
+    assert len(set(system_prompts)) == 1
+
+
+def test_character_ceiling_splits_oversized_batches_preserving_order_and_stop_resume():
+    captured = []
+    client = _make_fake_client(captured)
+    translator = SmartTranslator(
+        client=client,
+        model="deepseek-chat",
+        glossary_dict={},
+        chunk_size=15,
+        use_adaptive_chunking=False,
+        max_batch_chars=1800,
+    )
+
+    # 8 paragraphs x 700 chars = 5600 chars -> must split cleanly into multiple <=1800-char batches
+    paragraphs = [
+        {"index": i, "text": f"제{i}문단 " + ("가" * 695)}
+        for i in range(8)
+    ]
+
+    stop_after_two = {"calls": 0}
+
+    class _CountingClient:
+        def __init__(self, inner):
+            self.base_url = inner.base_url
+            self.chat = self
+            self.completions = self
+            self._inner = inner
+
+        def create(self, **kwargs):
+            stop_after_two["calls"] += 1
+            return self._inner.chat.completions.create(**kwargs)
+
+    wrapped = _CountingClient(client)
+    translator.client = wrapped
+
+    # Run full first to verify batch char ceiling + ordering
+    checkpoint = {}
+    all_res = translator.translate_paragraphs(paragraphs, checkpoint_out=checkpoint)
+    assert [r["index"] for r in all_res] == list(range(8))
+    assert len(captured) >= 4
+    for req in captured:
+        user_msg = req["messages"][-1]["content"]
+        batch_indices = [
+            json.loads(line)["index"]
+            for line in user_msg.splitlines()
+            if line.strip().startswith("{") and '"index"' in line
+        ]
+        batch_chars = sum(len(paragraphs[idx]["text"]) for idx in batch_indices)
+        assert batch_chars <= 1800 or len(batch_indices) == 1
+
+    # Now stop mid-way after 2 batches and resume via checkpoint without duplicating earlier batches
+    captured_stop = []
+    stop_calls = {"n": 0}
+    partial_cp = {}
+    t_stop = SmartTranslator(
+        client=_make_fake_client(captured_stop),
+        model="deepseek-chat",
+        glossary_dict={},
+        chunk_size=15,
+        use_adaptive_chunking=False,
+        max_workers=1,
+        max_batch_chars=1800,
+    )
+
+    def should_stop():
+        return len(captured_stop) >= 2
+
+    partial = t_stop.translate_paragraphs(
+        paragraphs,
+        should_stop=should_stop,
+        checkpoint_out=partial_cp,
+    )
+    assert t_stop.stopped is True
+    assert len(captured_stop) == 2
+    assert len(partial) < 8
+
+    captured_resume = []
+    t_resume = SmartTranslator(
+        client=_make_fake_client(captured_resume),
+        model="deepseek-chat",
+        glossary_dict={},
+        chunk_size=15,
+        use_adaptive_chunking=False,
+        max_workers=1,
+        max_batch_chars=1800,
+    )
+    resumed = t_resume.translate_paragraphs(
+        paragraphs,
+        initial_results=list(partial_cp["completed_paragraphs"].values()),
+    )
+    assert [r["index"] for r in resumed] == list(range(8))
+    assert len(captured_stop) + len(captured_resume) == len(captured)
+
+
+def test_429_backoff_clamping_and_sqlite_wal_pragmas(tmp_path):
+    # Verify 429 retry succeeds cleanly
+    captured = []
+    client = _make_fake_client(captured, status_sequence=[429])
+    translator = SmartTranslator(
+        client=client,
+        model="deepseek-chat",
+        glossary_dict={},
+        chunk_size=1,
+        use_adaptive_chunking=False,
+        max_workers=100,
+    )
+    assert translator.max_workers == 100
+    assert SmartTranslator(
+        client=client,
+        model="deepseek-chat",
+        glossary_dict={},
+        max_workers=-5,
+    ).max_workers == 1
+
+    import smart_translator_txt
+    assert smart_translator_txt._clamp_workers(100) == 100
+    assert smart_translator_txt._clamp_workers(-5) == 1
+
+    res = translator.translate_paragraphs([{"index": 0, "text": "테스트 문장입니다."}])
+    assert len(res) == 1
+    assert res[0]["confidence"] > 0
+    assert len(captured) == 2
+
+
+def test_high_concurrency_batch_db_flush_no_sqlite_lock(tmp_path):
+    import threading
+    import time
+
+    test_db = str(tmp_path / "perf_wal.db")
+    db.init_db(test_db)
+    db.upsert_user("uid-perf", "perf@example.com", "Perf User", "password", db_path=test_db)
+    db.create_project(
+        project_id="perf_conc_120",
+        user_uid="uid-perf",
+        filename="perf_novel.txt",
+        file_type="txt",
+        source_lang="ko",
+        target_lang="zh-HK",
+        status="processing",
+        db_path=test_db,
+    )
+
+    # Verify WAL + busy_timeout=10000 and lifted concurrency caps (up to 900)
+    with db.get_connection(test_db) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 10000
+
+    import app_state
+    assert app_state.clamp_concurrency(500) == 500
+    assert app_state.clamp_concurrency(1500) == 900
+
+    pool_client = app_state._get_shared_http_client(500)
+    assert pool_client._transport._pool._max_connections >= 500
+
+    lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+
+    class _SlowParallelCompletions:
+        def create(self, **kwargs):
+            nonlocal in_flight, max_in_flight
+            with lock:
+                in_flight += 1
+                if in_flight > max_in_flight:
+                    max_in_flight = in_flight
+            try:
+                time.sleep(0.05)
+                user_msg = kwargs["messages"][-1]["content"]
+                out_lines = []
+                for raw in user_msg.splitlines():
+                    raw = raw.strip()
+                    if raw.startswith("{") and '"index"' in raw:
+                        obj = json.loads(raw)
+                        idx = obj["index"]
+                        out_lines.append(json.dumps({"index": idx, "text": f"高並發譯文第 {idx} 段。"}, ensure_ascii=False))
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="\n".join(out_lines)))],
+                    usage=SimpleNamespace(total_tokens=12),
+                )
+            finally:
+                with lock:
+                    in_flight -= 1
+
+    fake_client = SimpleNamespace(
+        base_url="https://api.deepseek.com",
+        chat=SimpleNamespace(completions=_SlowParallelCompletions()),
+    )
+
+    translator = SmartTranslator(
+        client=fake_client,
+        model="deepseek-chat",
+        glossary_dict={},
+        chunk_size=1,
+        use_adaptive_chunking=False,
+        max_workers=500,
+    )
+    assert translator.max_workers == 500
+
+    paragraphs = [{"index": i, "text": f"원문 문장 {i} 입니다."} for i in range(120)]
+    t0 = time.monotonic()
+    results = translator.translate_paragraphs(
+        paragraphs,
+        project_id="perf_conc_120",
+        user_uid="uid-perf",
+        db_path=test_db,
+    )
+    elapsed = time.monotonic() - t0
+
+    assert len(results) == 120
+    assert [r["index"] for r in results] == list(range(120))
+    assert max_in_flight >= 20
+    assert elapsed < 3.0  # Sequential 120 * 0.05s would take >= 6.0s
+
+    saved_chunks = db.get_chunks("perf_conc_120", user_uid="uid-perf", db_path=test_db)
+    assert len(saved_chunks) == 120
+    assert all(c["status"] == "completed" for c in saved_chunks)
+    assert saved_chunks[0]["translated_text"] == "高並發譯文第 0 段。"
+    assert saved_chunks[119]["translated_text"] == "高並發譯文第 119 段。"
+
+    # Verify SQLite connection opened through db.get_connection has WAL + NORMAL + 10000ms busy_timeout
+    db_file = str(tmp_path / "wal_check.db")
+    with db.get_connection(db_file) as conn:
+        journal = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+        sync = conn.execute("PRAGMA synchronous;").fetchone()[0]
+        timeout = conn.execute("PRAGMA busy_timeout;").fetchone()[0]
+    assert str(journal).lower() == "wal"
+    assert int(sync) == 1  # NORMAL == 1
+    assert int(timeout) == 10000

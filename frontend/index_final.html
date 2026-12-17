@@ -4,583 +4,69 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <meta name="apple-mobile-web-app-capable" content="yes">
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <title>KTale - 小說翻譯器</title>
-    <style>
-        * {
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
-            -webkit-tap-highlight-color: transparent;
-        }
-
-        :root {
-            --primary: #2563eb;
-            --primary-dark: #1d4ed8;
-            --border: #e5e7eb;
-            --bg: #ffffff;
-            --bg-secondary: #f9fafb;
-            --text: #111827;
-            --text-secondary: #6b7280;
-            --success: #10b981;
-            --danger: #ef4444;
-            --sidebar-width: 240px;
-        }
-
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-            color: var(--text);
-            background: var(--bg-secondary);
-            overflow-x: hidden;
-        }
-
-        /* Sidebar */
-        .sidebar {
-            position: fixed;
-            left: 0;
-            top: 0;
-            width: var(--sidebar-width);
-            height: 100vh;
-            background: var(--bg);
-            border-right: 1px solid var(--border);
-            transform: translateX(-100%);
-            transition: transform 0.3s ease;
-            z-index: 1000;
-            display: flex;
-            flex-direction: column;
-        }
-
-        .sidebar.open {
-            transform: translateX(0);
-        }
-
-        .sidebar-header {
-            padding: 20px;
-            border-bottom: 1px solid var(--border);
-        }
-
-        .sidebar-header h1 {
-            font-size: 18px;
-            font-weight: 600;
-        }
-
-        .sidebar-nav {
-            flex: 1;
-            padding: 12px;
-            overflow-y: auto;
-        }
-
-        .nav-item {
-            padding: 12px 16px;
-            margin-bottom: 4px;
-            border-radius: 8px;
-            cursor: pointer;
-            font-size: 15px;
-            color: var(--text);
-            transition: background 0.2s;
-        }
-
-        .nav-item:hover {
-            background: var(--bg-secondary);
-        }
-
-        .nav-item.active {
-            background: var(--primary);
-            color: white;
-        }
-
-        .sidebar-footer {
-            padding: 16px;
-            border-top: 1px solid var(--border);
-            font-size: 13px;
-            color: var(--text-secondary);
-        }
-
-        /* Overlay */
-        .overlay {
-            position: fixed;
-            inset: 0;
-            background: rgba(0, 0, 0, 0.5);
-            z-index: 999;
-            display: none;
-        }
-
-        .overlay.show {
-            display: block;
-        }
-
-        /* Main */
-        .main {
-            min-height: 100vh;
-            transition: margin-left 0.3s ease;
-        }
-
-        /* Top Bar */
-        .topbar {
-            position: sticky;
-            top: 0;
-            background: var(--bg);
-            border-bottom: 1px solid var(--border);
-            padding: 16px 20px;
-            display: flex;
-            align-items: center;
-            gap: 16px;
-            z-index: 100;
-        }
-
-        .menu-btn {
-            width: 32px;
-            height: 32px;
-            background: none;
-            border: none;
-            cursor: pointer;
-            display: flex;
-            flex-direction: column;
-            justify-content: center;
-            gap: 5px;
-        }
-
-        .menu-btn span {
-            display: block;
-            width: 100%;
-            height: 2px;
-            background: var(--text);
-            transition: 0.3s;
-        }
-
-        .topbar-title {
-            font-size: 16px;
-            font-weight: 600;
-        }
-
-        /* Content */
-        .content {
-            padding: 20px;
-            max-width: 800px;
-            margin: 0 auto;
-        }
-
-        .page {
-            display: none;
-        }
-
-        .page.active {
-            display: block;
-        }
-
-        /* Card */
-        .card {
-            background: var(--bg);
-            border: 1px solid var(--border);
-            border-radius: 12px;
-            padding: 20px;
-            margin-bottom: 16px;
-        }
-
-        .card-title {
-            font-size: 16px;
-            font-weight: 600;
-            margin-bottom: 16px;
-        }
-
-        .card-subtitle {
-            font-size: 14px;
-            color: var(--text-secondary);
-            margin-bottom: 16px;
-        }
-
-        /* Form */
-        .form-group {
-            margin-bottom: 16px;
-        }
-
-        .form-label {
-            display: block;
-            font-size: 14px;
-            font-weight: 500;
-            margin-bottom: 8px;
-        }
-
-        .form-input,
-        .form-select,
-        .form-textarea {
-            width: 100%;
-            padding: 10px 12px;
-            border: 1px solid var(--border);
-            border-radius: 8px;
-            font-size: 15px;
-            transition: border-color 0.2s;
-        }
-
-        .form-input:focus,
-        .form-select:focus,
-        .form-textarea:focus {
-            outline: none;
-            border-color: var(--primary);
-        }
-
-        .form-textarea {
-            resize: vertical;
-            min-height: 80px;
-        }
-
-        /* Button */
-        .btn {
-            display: inline-block;
-            padding: 12px 24px;
-            border: none;
-            border-radius: 8px;
-            font-size: 15px;
-            font-weight: 500;
-            cursor: pointer;
-            transition: all 0.2s;
-            text-align: center;
-        }
-
-        .btn-primary {
-            background: var(--primary);
-            color: white;
-        }
-
-        .btn-primary:hover {
-            background: var(--primary-dark);
-        }
-
-        .btn-primary:disabled {
-            opacity: 0.5;
-            cursor: not-allowed;
-        }
-
-        .btn-secondary {
-            background: var(--bg-secondary);
-            color: var(--text);
-        }
-
-        .btn-secondary:hover {
-            background: var(--border);
-        }
-
-        .btn-block {
-            width: 100%;
-        }
-
-        /* Upload Area */
-        .upload-area {
-            border: 2px dashed var(--border);
-            border-radius: 12px;
-            padding: 40px 20px;
-            text-align: center;
-            cursor: pointer;
-            transition: border-color 0.2s;
-        }
-
-        .upload-area:hover {
-            border-color: var(--primary);
-        }
-
-        .upload-area-text {
-            font-size: 15px;
-            color: var(--text-secondary);
-            margin-top: 12px;
-        }
-
-        .upload-area-hint {
-            font-size: 13px;
-            color: var(--text-secondary);
-            margin-top: 4px;
-            opacity: 0.7;
-        }
-
-        /* File Type Tabs */
-        .file-type-tabs {
-            display: flex;
-            gap: 8px;
-            margin-bottom: 16px;
-        }
-
-        .file-type-tab {
-            flex: 1;
-            padding: 10px;
-            border: 1px solid var(--border);
-            border-radius: 8px;
-            background: var(--bg);
-            cursor: pointer;
-            text-align: center;
-            font-size: 14px;
-            font-weight: 500;
-            transition: all 0.2s;
-        }
-
-        .file-type-tab.active {
-            background: var(--primary);
-            color: white;
-            border-color: var(--primary);
-        }
-
-        /* File List */
-        .file-item {
-            display: flex;
-            align-items: center;
-            gap: 12px;
-            padding: 12px;
-            background: var(--bg-secondary);
-            border-radius: 8px;
-            margin-bottom: 8px;
-        }
-
-        .file-item-info {
-            flex: 1;
-            min-width: 0;
-        }
-
-        .file-item-name {
-            font-size: 14px;
-            font-weight: 500;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
-        }
-
-        .file-item-size {
-            font-size: 12px;
-            color: var(--text-secondary);
-        }
-
-        .file-item-remove {
-            padding: 6px;
-            background: none;
-            border: none;
-            color: var(--danger);
-            cursor: pointer;
-        }
-
-        /* Progress Bar */
-        .progress {
-            height: 6px;
-            background: var(--border);
-            border-radius: 3px;
-            overflow: hidden;
-            margin: 16px 0;
-        }
-
-        .progress-bar {
-            height: 100%;
-            background: var(--primary);
-            transition: width 0.3s;
-        }
-
-        .progress-text {
-            font-size: 13px;
-            color: var(--text-secondary);
-            text-align: center;
-            margin-top: 8px;
-        }
-
-        /* Progress Details */
-        .progress-details {
-            background: var(--bg-secondary);
-            border-radius: 8px;
-            padding: 16px;
-            margin-top: 16px;
-        }
-
-        .progress-stat {
-            display: flex;
-            justify-content: space-between;
-            padding: 8px 0;
-            border-bottom: 1px solid var(--border);
-        }
-
-        .progress-stat:last-child {
-            border-bottom: none;
-        }
-
-        .progress-stat-label {
-            font-size: 14px;
-            color: var(--text-secondary);
-        }
-
-        .progress-stat-value {
-            font-size: 14px;
-            font-weight: 600;
-            color: var(--text);
-        }
-
-        .progress-percentage {
-            font-size: 24px;
-            font-weight: 600;
-            color: var(--primary);
-            text-align: center;
-            margin: 16px 0;
-        }
-
-        .progress-time {
-            font-size: 12px;
-            color: var(--text-secondary);
-            text-align: center;
-        }
-
-        /* Term List */
-        .term-item {
-            display: flex;
-            gap: 12px;
-            padding: 12px;
-            background: var(--bg-secondary);
-            border-radius: 8px;
-            margin-bottom: 8px;
-        }
-
-        .term-item-left {
-            flex: 1;
-        }
-
-        .term-item-right {
-            flex: 1;
-        }
-
-        .term-label {
-            font-size: 12px;
-            color: var(--text-secondary);
-            margin-bottom: 4px;
-        }
-
-        .term-text {
-            font-size: 14px;
-        }
-
-        .term-freq {
-            font-size: 12px;
-            color: var(--text-secondary);
-            margin-top: 4px;
-        }
-
-        .term-contexts {
-            margin-top: 8px;
-            padding-top: 8px;
-            border-top: 1px solid var(--border);
-        }
-
-        .context-item {
-            font-size: 13px;
-            color: var(--text-secondary);
-            padding: 4px 8px;
-            background: var(--bg);
-            border-radius: 4px;
-            margin-top: 4px;
-            line-height: 1.6;
-        }
-
-        .text-gray {
-            color: var(--text-secondary);
-            font-style: italic;
-        }
-
-        /* Alert */
-        .alert {
-            padding: 12px 16px;
-            border-radius: 8px;
-            margin-bottom: 16px;
-            font-size: 14px;
-        }
-
-        .alert-info {
-            background: #dbeafe;
-            color: #1e40af;
-        }
-
-        .alert-success {
-            background: #d1fae5;
-            color: #065f46;
-        }
-
-        .alert-warning {
-            background: #fef3c7;
-            color: #92400e;
-        }
-
-        /* Toast */
-        .toast {
-            position: fixed;
-            bottom: 20px;
-            left: 50%;
-            transform: translateX(-50%);
-            background: var(--text);
-            color: white;
-            padding: 12px 20px;
-            border-radius: 8px;
-            font-size: 14px;
-            z-index: 2000;
-            display: none;
-            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
-        }
-
-        .toast.show {
-            display: block;
-            animation: slideUp 0.3s ease;
-        }
-
-        @keyframes slideUp {
-            from {
-                opacity: 0;
-                transform: translateX(-50%) translateY(20px);
-            }
-            to {
-                opacity: 1;
-                transform: translateX(-50%) translateY(0);
-            }
-        }
-
-        /* Grid */
-        .grid {
-            display: grid;
-            gap: 12px;
-        }
-
-        .grid-2 {
-            grid-template-columns: repeat(2, 1fr);
-        }
-
-        /* Hidden */
-        .hidden {
-            display: none !important;
-        }
-
-        /* Desktop */
-        @media (min-width: 768px) {
-            .sidebar {
-                transform: translateX(0);
-            }
-
-            .main {
-                margin-left: var(--sidebar-width);
-            }
-
-            .menu-btn {
-                display: none;
-            }
-
-            .overlay {
-                display: none !important;
-            }
-        }
-    </style>
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <title>KTale — 文學翻譯工作室</title>
+    <link rel="stylesheet" href="/css/index_final.css">
 </head>
 <body>
-    <!-- Sidebar -->
+    <!-- Workspace Shell (opens directly in Guest Mode or Login Mode) -->
+    <div id="appShell">
+    <!-- Sidebar & Saved Projects Drawer -->
     <aside class="sidebar" id="sidebar">
         <div class="sidebar-header">
-            <h1>KTale</h1>
+            <div class="brand-title">KTale</div>
+            <div class="brand-subtitle">韓中文學翻譯工作室</div>
         </div>
-        <nav class="sidebar-nav">
-            <div class="nav-item active" onclick="navigateTo('files')">文件管理</div>
-            <div class="nav-item" onclick="navigateTo('glossary-extract')">術語提取</div>
-            <div class="nav-item" onclick="navigateTo('glossary-review')">術語校對</div>
-            <div class="nav-item" onclick="navigateTo('translate')">翻譯</div>
-            <div class="nav-item" onclick="navigateTo('quality-check')">漏翻校對</div>
-            <div class="nav-item" onclick="navigateTo('settings')">設置</div>
-        </nav>
+
+        <div class="sidebar-scroll">
+            <div class="sidebar-section-label">工作流程</div>
+            <nav class="sidebar-nav">
+                <div class="nav-item active" onclick="navigateTo('files')">
+                    <span class="nav-step">01</span>
+                    <span>專案與上傳</span>
+                </div>
+                <div class="nav-item" onclick="navigateTo('glossary-extract')">
+                    <span class="nav-step">02</span>
+                    <span>術語提取</span>
+                </div>
+                <div class="nav-item" onclick="navigateTo('glossary-review')">
+                    <span class="nav-step">03</span>
+                    <span>術語校對</span>
+                </div>
+                <div class="nav-item" onclick="navigateTo('translate')">
+                    <span class="nav-step">04</span>
+                    <span>翻譯與進度</span>
+                </div>
+                <div class="nav-item" onclick="navigateTo('quality-check')">
+                    <span class="nav-step">05</span>
+                    <span>校對與匯出</span>
+                </div>
+                <div class="nav-item" onclick="navigateTo('prompts')">
+                    <span class="nav-step">06</span>
+                    <span>提示詞庫</span>
+                </div>
+                <div class="nav-item" onclick="navigateTo('settings')">
+                    <span class="nav-step">07</span>
+                    <span>API 與偏好設定</span>
+                </div>
+            </nav>
+
+            <div class="saved-projects-box">
+                <div class="saved-projects-header">
+                    <span class="sidebar-section-label" style="padding:0;">已保存專案</span>
+                    <button class="btn btn-secondary btn-sm" onclick="loadSavedProjects()">刷新</button>
+                </div>
+                <div class="saved-projects-list" id="sidebarProjectsList">
+                    <div style="font-size:12px;color:var(--text-muted);padding:6px 10px;">載入中...</div>
+                </div>
+            </div>
+        </div>
+
         <div class="sidebar-footer">
-            版本 2.0
+            <div style="font-size:12px;color:var(--text-muted);display:flex;justify-content:space-between;">
+                <span>SQLite 持久化</span>
+                <span class="mono">v2.1</span>
+            </div>
         </div>
     </aside>
 
@@ -590,21 +76,38 @@
     <!-- Main -->
     <div class="main">
         <!-- Top Bar -->
-        <div class="topbar">
-            <button class="menu-btn" onclick="toggleSidebar()">
-                <span></span>
-                <span></span>
-                <span></span>
-            </button>
-            <div class="topbar-title" id="pageTitle">文件管理</div>
-        </div>
+        <header class="topbar">
+            <div class="topbar-left">
+                <button class="menu-btn" onclick="toggleSidebar()" aria-label="切換側邊欄">
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                </button>
+                <div class="topbar-title" id="pageTitle">專案與上傳</div>
+            </div>
+            <div class="topbar-right">
+                <span class="badge" id="currentUserBadge">訪客模式</span>
+                <button class="btn btn-primary btn-sm" id="btnTopSignIn" onclick="openAuthModal('login')">登入 / 建立帳號</button>
+                <button class="btn btn-danger-outline btn-sm hidden" id="btnTopSignOut" onclick="handleLogout()">登出</button>
+            </div>
+        </header>
 
         <!-- Content -->
         <div class="content">
-            <!-- Files Page -->
+            <!-- Workflow Flow Strip -->
+            <div class="workflow-strip">
+                <span class="workflow-pill active" data-step="files" onclick="navigateTo('files')">1. 專案 / 上傳</span>
+                <span class="workflow-pill" data-step="settings" onclick="navigateTo('settings')">2. API 與提示詞</span>
+                <span class="workflow-pill" data-step="glossary-extract" onclick="navigateTo('glossary-extract')">3. 術語表</span>
+                <span class="workflow-pill" data-step="translate" onclick="navigateTo('translate')">4. 即時進度</span>
+                <span class="workflow-pill" data-step="quality-check" onclick="navigateTo('quality-check')">5. 校對與匯出</span>
+            </div>
+
+            <!-- Files & Saved Projects Page -->
             <div class="page active" id="page-files">
                 <div class="card">
-                    <div class="card-title">上傳文件</div>
+                    <div class="card-title">上傳原稿文件</div>
+                    <div class="card-subtitle">支援 EPUB 與 TXT 韓文小說文稿，自動建立 SQLite 專案與斷點續翻</div>
 
                     <div class="file-type-tabs">
                         <div class="file-type-tab active" onclick="setFileType('epub')">EPUB</div>
@@ -613,20 +116,36 @@
 
                     <div class="upload-area" onclick="document.getElementById('fileInput').click()">
                         <input type="file" id="fileInput" accept=".epub,.txt,application/epub+zip,text/plain" multiple style="display:none" onchange="handleFileSelect(event)">
-                        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
                             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
                             <polyline points="17 8 12 3 7 8"/>
                             <line x1="12" y1="3" x2="12" y2="15"/>
                         </svg>
-                        <div class="upload-area-text">點擊選擇文件或拖拽到此處</div>
-                        <div class="upload-area-hint">支持 EPUB 和 TXT 格式</div>
+                        <div class="upload-area-text">點擊選擇文件或拖拽至此</div>
+                        <div class="upload-area-hint">支援 EPUB 與 TXT 格式（上限 50MB）</div>
                     </div>
+                    <div class="alert alert-success hidden" id="step01ProjectFileBanner" style="margin-top:14px;margin-bottom:0;"></div>
                 </div>
 
                 <div class="card hidden" id="fileListCard">
-                    <div class="card-title">已上傳文件</div>
+                    <div class="card-header-row">
+                        <div class="card-title" style="margin:0;">目前待處理文稿</div>
+                        <button class="btn btn-secondary btn-sm" onclick="clearFiles()">清空列表</button>
+                    </div>
                     <div id="fileList"></div>
-                    <button class="btn btn-secondary btn-block" onclick="clearFiles()">清空列表</button>
+                </div>
+
+                <div class="card">
+                    <div class="card-header-row">
+                        <div>
+                            <div class="card-title" style="margin:0;">已保存專案</div>
+                            <div class="card-subtitle" style="margin:4px 0 0;">繼續未完成的翻譯、重開術語表或進入校對</div>
+                        </div>
+                        <button class="btn btn-secondary btn-sm" onclick="loadSavedProjects()">重新整理</button>
+                    </div>
+                    <div id="savedProjectsMainList">
+                        <div style="font-size:13px;color:var(--text-muted);">載入中...</div>
+                    </div>
                 </div>
             </div>
 
@@ -634,20 +153,64 @@
             <div class="page" id="page-glossary-extract">
                 <div class="card">
                     <div class="card-title">術語提取</div>
-                    <div class="card-subtitle">使用 AI 從文件中識別需要翻譯的術語</div>
+                    <div class="card-subtitle">從原文識別人名、地名、稱謂與專有名詞，並自動儲存至專案資料庫</div>
 
-                    <div class="alert alert-info">
-                        術語提取需要 API Key，請先在設置頁面配置「術語提取 API」
+                    <div class="alert alert-info" id="extractKeyNotice">
+                        如伺服器已配置 API Key、已保存加密 API 配置或已設定 BYOK，即可直接提取。
+                    </div>
+                    <div class="alert alert-success hidden" id="extractLoadedFileBanner"></div>
+
+                    <div class="grid grid-2">
+                        <div class="form-group">
+                            <label class="form-label" for="extractApiConfigSelect">選用已保存 API 配置</label>
+                            <select class="form-select" id="extractApiConfigSelect" onchange="onStageApiConfigChange('extract', this.value)">
+                                <option value="">預設（自動選用預設配置 / BYOK / 伺服器）</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="extractPromptSelect">選用已保存提示詞</label>
+                            <select class="form-select" id="extractPromptSelect" onchange="applySelectedPrompt('extractPromptSelect', 'extractPrompt')">
+                                <option value="">自訂 / 預設提示詞</option>
+                            </select>
+                        </div>
                     </div>
 
                     <div class="form-group">
-                        <label class="form-label">自定義提示詞（可選）</label>
-                        <textarea class="form-textarea" id="extractPrompt" placeholder="自定義提取提示詞..."></textarea>
+                        <div class="prompt-label-row">
+                            <label class="form-label" for="extractPrompt" style="margin-bottom:0;">自定義提取提示詞（可選）</label>
+                            <div class="prompt-inline-actions">
+                                <button type="button" class="stage-inline-link primary-link" onclick="loadGlossaryDefaultPrompt('extract')">載入預設範本</button>
+                                <button type="button" class="stage-inline-link" onclick="clearGlossaryPrompt('extract')">清空 / 恢復預設</button>
+                            </div>
+                        </div>
+                        <textarea class="form-textarea" id="extractPrompt" placeholder="撰寫術語提取偏好、命名規則與用語要求（留空則使用系統預設）..."></textarea>
+                        <div class="prompt-helper-note">系統會自動附加分段編號與輸出格式保護，此處僅需撰寫文風、用語與翻譯要求。</div>
                     </div>
 
-                    <button class="btn btn-primary btn-block" id="btnExtract" onclick="extractGlossary()" disabled>
-                        開始提取
-                    </button>
+                    <div class="grid grid-2">
+                        <div class="form-group">
+                            <label class="form-label" for="extractMaxWorkers">並發數</label>
+                            <input type="number" class="form-input mono" id="extractMaxWorkers" value="5" min="1">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="extractBatchSize">批次大小（每批字數上限）</label>
+                            <input type="number" class="form-input mono" id="extractBatchSize" value="3000" min="500" step="500">
+                        </div>
+                    </div>
+
+                    <div class="stage-action-row">
+                        <button type="button" class="btn btn-primary hidden" id="btnResumeExtract" onclick="resumeStageTask('extract')">
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                            <span>繼續提取</span>
+                        </button>
+                        <button class="btn btn-primary btn-block" id="btnExtract" onclick="extractGlossary()" disabled>
+                            <span>開始提取術語</span>
+                        </button>
+                        <button type="button" class="btn btn-stop hidden" id="btnStopExtract" onclick="stopStageTask('extract')" disabled>
+                            停止
+                        </button>
+                    </div>
+                    <div class="stage-stop-banner hidden" id="extractStopNotice"></div>
 
                     <div class="hidden" id="extractProgress">
                         <div class="progress-percentage" id="extractPercent">0%</div>
@@ -680,8 +243,8 @@
                     <div class="card-title">提取結果</div>
                     <div id="glossaryList"></div>
                     <div style="display:flex;gap:12px;margin-top:16px">
-                        <button class="btn btn-secondary" style="flex:1" onclick="exportGlossary()">匯出</button>
-                        <button class="btn btn-primary" style="flex:1" onclick="navigateTo('glossary-review')">繼續校對</button>
+                        <button class="btn btn-secondary" style="flex:1" onclick="exportGlossary()">匯出 JSON</button>
+                        <button class="btn btn-primary" style="flex:1" onclick="navigateTo('glossary-review')">前往術語校對</button>
                     </div>
                 </div>
             </div>
@@ -690,18 +253,40 @@
             <div class="page" id="page-glossary-review">
                 <div class="card">
                     <div class="card-title">術語校對</div>
-                    <div class="card-subtitle">AI 自動校對術語翻譯，批次處理</div>
+                    <div class="card-subtitle">批次審核譯名一致性、統一繁簡體，並同步保存至 SQLite 術語庫</div>
 
-                    <div class="alert alert-info" id="reviewInfoAlert">
-                        校對功能需要 API Key，請先在設置頁面配置「術語校對 API」
+                    <div class="grid grid-2">
+                        <div class="form-group">
+                            <label class="form-label" for="reviewApiConfigSelect">選用已保存 API 配置</label>
+                            <select class="form-select" id="reviewApiConfigSelect" onchange="onStageApiConfigChange('review', this.value)">
+                                <option value="">預設（自動選用預設配置 / BYOK / 伺服器）</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="reviewPromptSelect">選用已保存提示詞</label>
+                            <select class="form-select" id="reviewPromptSelect" onchange="applySelectedPrompt('reviewPromptSelect', 'reviewPrompt')">
+                                <option value="">自訂 / 預設提示詞</option>
+                            </select>
+                        </div>
                     </div>
 
-                    <!-- 术语来源选择 -->
+                    <div class="form-group">
+                        <div class="prompt-label-row">
+                            <label class="form-label" for="reviewPrompt" style="margin-bottom:0;">術語校對自定義提示詞（可選）</label>
+                            <div class="prompt-inline-actions">
+                                <button type="button" class="stage-inline-link primary-link" onclick="loadGlossaryDefaultPrompt('review')">載入預設範本</button>
+                                <button type="button" class="stage-inline-link" onclick="clearGlossaryPrompt('review')">清空 / 恢復預設</button>
+                            </div>
+                        </div>
+                        <textarea class="form-textarea" id="reviewPrompt" placeholder="撰寫術語校對、譯名一致性與本地化要求（留空則使用系統預設）..."></textarea>
+                        <div class="prompt-helper-note">系統會自動附加分段編號與輸出格式保護，此處僅需撰寫文風、用語與翻譯要求。</div>
+                    </div>
+
                     <div class="form-group">
                         <label class="form-label">術語來源</label>
-                        <div style="display:flex;gap:8px;margin-bottom:12px;">
+                        <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;">
                             <button class="btn btn-secondary" style="flex:1" onclick="useExtractedGlossary()">
-                                使用已提取術語 (<span id="extractedCount">0</span>)
+                                使用目前術語 (<span class="mono" id="extractedCount">0</span>)
                             </button>
                             <button class="btn btn-secondary" style="flex:1" onclick="document.getElementById('glossaryJsonInput').click()">
                                 上傳 JSON 檔案
@@ -710,9 +295,30 @@
                         <input type="file" id="glossaryJsonInput" accept=".json" style="display:none" onchange="handleGlossaryJsonUpload(event)">
                     </div>
 
-                    <button class="btn btn-primary btn-block" id="btnReview" onclick="reviewGlossary()" disabled>
-                        開始校對
-                    </button>
+                    <div class="grid grid-2">
+                        <div class="form-group">
+                            <label class="form-label" for="reviewMaxWorkers">並發數</label>
+                            <input type="number" class="form-input mono" id="reviewMaxWorkers" value="5" min="1">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="reviewBatchSize">批次大小（每批詞條數）</label>
+                            <input type="number" class="form-input mono" id="reviewBatchSize" value="10" min="1">
+                        </div>
+                    </div>
+
+                    <div class="stage-action-row">
+                        <button type="button" class="btn btn-primary hidden" id="btnResumeReview" onclick="resumeStageTask('review')">
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                            <span>繼續校對</span>
+                        </button>
+                        <button class="btn btn-primary btn-block" id="btnReview" onclick="reviewGlossary()" disabled>
+                            <span>開始批次校對</span>
+                        </button>
+                        <button type="button" class="btn btn-stop hidden" id="btnStopReview" onclick="stopStageTask('review')" disabled>
+                            停止
+                        </button>
+                    </div>
+                    <div class="stage-stop-banner hidden" id="reviewStopNotice"></div>
 
                     <div class="hidden" id="reviewProgress">
                         <div class="progress-percentage" id="reviewPercent">0%</div>
@@ -741,12 +347,78 @@
                     </div>
                 </div>
 
-                <div class="card hidden" id="reviewResult">
-                    <div class="card-title">校對結果</div>
+                <div class="card" id="reviewResult">
+                    <div class="card-header-row" style="flex-wrap:wrap;">
+                        <div>
+                            <div class="card-title" style="margin:0;">校對與術語工作台 <span class="mono" id="reviewCountMeta" style="font-size:13px;color:var(--text-muted);font-weight:400;"></span></div>
+                        </div>
+                        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                            <div style="display:inline-flex;align-items:center;gap:6px;">
+                                <label for="unifyBatchSize" style="font-size:12px;color:var(--text-muted);white-space:nowrap;">詞群批次</label>
+                                <input type="number" class="form-input mono" id="unifyBatchSize" value="30" min="1" style="width:68px;padding:4px 8px;font-size:12px;" title="統一關聯譯名每批處理的關聯詞群數">
+                                <button type="button" class="btn btn-secondary btn-sm" id="btnUnifyNames" onclick="runUnifyRelatedNames()" disabled>統一關聯譯名</button>
+                            </div>
+                            <button type="button" class="btn btn-secondary btn-sm hidden" id="btnApplyAllDrops" onclick="applyAllSuggestedDrops()">套用全部建議移除 (<span id="reviewDropCount">0</span>)</button>
+                            <button type="button" class="btn btn-secondary btn-sm hidden" id="btnRecountGlossary" onclick="recountCurrentProjectGlossary()">重算詞頻與語境</button>
+                            <button type="button" class="btn btn-primary btn-sm" id="btnSaveGlossary" onclick="saveGlossary()">保存至資料庫</button>
+                        </div>
+                    </div>
+
+                    <div class="glossary-dirty-bar hidden" id="glossaryDirtyBanner">
+                        <span>尚有未保存的術語修改</span>
+                        <button type="button" class="btn btn-primary btn-sm" onclick="saveGlossary()">保存至資料庫</button>
+                    </div>
+
+                    <div class="glossary-summary-bar hidden" id="reviewSummaryBar"></div>
+                    <div class="glossary-unify-panel hidden" id="unifyProposalsPanel"></div>
+
+                    <div class="glossary-add-row">
+                        <input type="text" class="form-input" id="newGlossarySrc" placeholder="新增原文（如：김도현）">
+                        <select class="form-select" id="newGlossaryCategory">
+                            <option value="人名">人名</option>
+                            <option value="男性人名">男性人名</option>
+                            <option value="女性人名">女性人名</option>
+                            <option value="組織">組織</option>
+                            <option value="職稱">職稱</option>
+                            <option value="場所">場所</option>
+                            <option value="其他">其他</option>
+                        </select>
+                        <input type="text" class="form-input" id="newGlossaryDst" placeholder="譯名（如：金道賢）">
+                        <button type="button" class="btn btn-secondary btn-sm" id="btnAddGlossaryTerm" onclick="addManualGlossaryTerm()">+ 新增</button>
+                    </div>
+
+                    <div class="glossary-toolbar">
+                        <div class="glossary-toolbar-row">
+                            <input type="text" class="form-input" id="glossarySearchInput" placeholder="搜尋原文或譯名..." oninput="onGlossaryFilterChange()">
+                            <select class="form-select" id="glossarySortSelect" onchange="onGlossaryFilterChange()">
+                                <option value="freq_desc">出現次數（高→低）</option>
+                                <option value="freq_asc">出現次數（低→高）</option>
+                                <option value="original">原始順序</option>
+                                <option value="conflict_first">衝突優先</option>
+                            </select>
+                        </div>
+                        <div class="glossary-toolbar-actions">
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="selectLowFrequencyTerms()">選取低頻詞 (≤1次)</button>
+                            <button type="button" class="btn btn-danger-outline btn-sm" id="btnBulkDeleteGlossary" onclick="deleteSelectedGlossaryTerms()" disabled>刪除選中 (<span id="selectedGlossaryCount">0</span>)</button>
+                        </div>
+                    </div>
+
+                    <div class="glossary-filter-bar">
+                        <div class="glossary-filter-pills" id="glossaryFilterPills">
+                            <button type="button" class="glossary-pill active" data-filter="all" onclick="setGlossaryCategoryFilter('all')">全部</button>
+                            <button type="button" class="glossary-pill" data-filter="conflict" onclick="setGlossaryCategoryFilter('conflict')">僅看衝突</button>
+                            <button type="button" class="glossary-pill" data-filter="modified" onclick="setGlossaryCategoryFilter('modified')">已優化</button>
+                            <button type="button" class="glossary-pill" data-filter="drop" onclick="setGlossaryCategoryFilter('drop')">建議移除</button>
+                        </div>
+                        <select class="form-select glossary-category-select" id="glossaryCategoryFilter" onchange="onGlossaryFilterChange()" aria-label="依分類篩選">
+                            <option value="">全部分類 (0)</option>
+                        </select>
+                    </div>
+
                     <div id="reviewList"></div>
                     <div style="display:flex;gap:12px;margin-top:16px">
-                        <button class="btn btn-secondary" style="flex:1" onclick="exportReviewedGlossary()">下載術語表</button>
-                        <button class="btn btn-primary" style="flex:1" onclick="goToTranslateWithGlossary()">開始翻譯</button>
+                        <button class="btn btn-secondary" style="flex:1" onclick="exportReviewedGlossary()">匯出術語表</button>
+                        <button class="btn btn-primary" style="flex:1" onclick="goToTranslateWithGlossary()">進入翻譯</button>
                     </div>
                 </div>
             </div>
@@ -754,48 +426,84 @@
             <!-- Translate Page -->
             <div class="page" id="page-translate">
                 <div class="card">
-                    <div class="card-title">翻譯設置</div>
+                    <div class="card-title">翻譯與斷點進度</div>
+                    <div class="card-subtitle">每段翻譯完成後即時寫入 SQLite；若中途離線或失敗，可隨時於專案列表恢復</div>
 
-                    <!-- 术语表选择 -->
                     <div class="form-group">
                         <label class="form-label">術語表來源</label>
-                        <div style="display:flex;gap:8px;margin-bottom:8px;">
+                        <div style="display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
                             <button class="btn btn-secondary" style="flex:1" onclick="useReviewedGlossary()">
-                                使用已校對術語 (<span id="reviewedGlossaryCount">0</span>)
+                                使用已校對術語 (<span class="mono" id="reviewedGlossaryCount">0</span>)
                             </button>
                             <button class="btn btn-secondary" style="flex:1" onclick="document.getElementById('translateGlossaryInput').click()">
                                 上傳術語表 JSON
                             </button>
                         </div>
                         <input type="file" id="translateGlossaryInput" accept=".json" style="display:none" onchange="handleTranslateGlossaryUpload(event)">
-                        <div id="translateGlossaryStatus" style="font-size:13px;color:#666;margin-top:4px;"></div>
+                        <div id="translateGlossaryStatus" style="font-size:13px;color:var(--text-muted);margin-top:4px;"></div>
                     </div>
 
                     <div class="form-group">
-                        <label class="form-label">
-                            <input type="checkbox" id="useGlossary" checked> 使用術語表
+                        <label class="form-label" style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                            <input type="checkbox" id="useGlossary" checked>
+                            <span>翻譯時套用術語表</span>
                         </label>
-                    </div>
-
-                    <div class="form-group">
-                        <label class="form-label">自定義提示詞（可選）</label>
-                        <textarea class="form-textarea" id="translatePrompt" placeholder="例如：請使用古風文言文風格翻譯..."></textarea>
                     </div>
 
                     <div class="grid grid-2">
                         <div class="form-group">
-                            <label class="form-label">並發數 <span style="color: var(--text-secondary); font-weight: 400;">(推薦: 5-10)</span></label>
-                            <input type="number" class="form-input" id="maxWorkers" value="10" min="1" max="50">
+                            <label class="form-label" for="translateApiConfigSelect">選用已保存 API 配置</label>
+                            <select class="form-select" id="translateApiConfigSelect" onchange="onStageApiConfigChange('translate', this.value)">
+                                <option value="">預設（自動選用預設配置 / BYOK / 伺服器）</option>
+                            </select>
                         </div>
                         <div class="form-group">
-                            <label class="form-label">批次大小 <span style="color: var(--text-secondary); font-weight: 400;">(推薦: 20-30)</span></label>
-                            <input type="number" class="form-input" id="batchSize" value="20" min="5" max="100">
+                            <label class="form-label" for="translatePromptSelect">選用已保存提示詞</label>
+                            <select class="form-select" id="translatePromptSelect" onchange="applySelectedPrompt('translatePromptSelect', 'translatePrompt')">
+                                <option value="">自訂 / 預設提示詞</option>
+                            </select>
                         </div>
                     </div>
 
-                    <button class="btn btn-primary btn-block" id="btnTranslate" onclick="startTranslation()" disabled>
-                        開始翻譯
-                    </button>
+                    <div class="form-group">
+                        <div class="prompt-label-row">
+                            <label class="form-label" for="translatePrompt" style="margin-bottom:0;">翻譯風格與自定義提示詞（可選）</label>
+                            <div class="prompt-inline-actions">
+                                <button type="button" class="stage-inline-link primary-link" onclick="loadTranslateDefaultPrompt()">載入預設範本</button>
+                                <button type="button" class="stage-inline-link" onclick="clearTranslatePrompt()">清空 / 恢復預設</button>
+                            </div>
+                        </div>
+                        <textarea class="form-textarea" id="translatePrompt" placeholder="撰寫文風、語氣、人稱或稱謂規範（留空則使用系統預設）..."></textarea>
+                        <div class="prompt-helper-note">系統會自動附加分段編號與輸出格式保護，此處僅需撰寫文風、用語與翻譯要求。</div>
+                    </div>
+
+                    <div class="grid grid-2">
+                        <div class="form-group">
+                            <label class="form-label" for="maxWorkers">並發數</label>
+                            <input type="number" class="form-input mono" id="maxWorkers" value="10" min="1">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="batchSize">批次大小</label>
+                            <input type="number" class="form-input mono" id="batchSize" value="15" min="1">
+                        </div>
+                    </div>
+                    <div style="font-size: 12px; color: var(--text-muted); margin-top: -4px; margin-bottom: 14px; line-height: 1.5;">
+                        預設並發 10、批次 15；每批會依約 1,800 字上限自動切分並僅帶入該批出現的術語，減少等待時間與 Token 浪費。
+                    </div>
+
+                    <div class="stage-action-row">
+                        <button type="button" class="btn btn-primary hidden" id="btnResumeTranslate" onclick="resumeStageTask('translate')">
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                            <span>繼續翻譯</span>
+                        </button>
+                        <button class="btn btn-primary btn-block" id="btnTranslate" onclick="startTranslation()" disabled>
+                            <span>開始翻譯</span>
+                        </button>
+                        <button type="button" class="btn btn-stop hidden" id="btnStopTranslate" onclick="stopStageTask('translate')" disabled>
+                            停止
+                        </button>
+                    </div>
+                    <div class="stage-stop-banner hidden" id="translateStopNotice"></div>
 
                     <div class="hidden" id="translateProgress">
                         <div class="progress-percentage" id="translatePercent">0%</div>
@@ -805,7 +513,7 @@
                         <div class="progress-text" id="translateStatus">翻譯中...</div>
                         <div class="progress-details" id="translateDetails">
                             <div class="progress-stat">
-                                <span class="progress-stat-label">已翻譯</span>
+                                <span class="progress-stat-label">已翻譯段落</span>
                                 <span class="progress-stat-value" id="translateProcessed">0</span>
                             </div>
                             <div class="progress-stat">
@@ -824,90 +532,401 @@
                     </div>
 
                     <div class="hidden" id="translateResult">
-                        <div class="alert alert-success">翻譯完成！</div>
-                        <button class="btn btn-primary btn-block" onclick="downloadResult()">下載文件</button>
+                        <div class="alert alert-success">翻譯完成，已儲存結果並更新專案狀態。</div>
+                        <div style="display:flex;gap:10px;flex-wrap:wrap;">
+                            <button class="btn btn-primary" style="flex:1" onclick="downloadResult()">下載譯文檔案</button>
+                            <button class="btn btn-secondary" style="flex:1" onclick="goToQualityCheck()">前往漏翻校對</button>
+                        </div>
+                        <div id="translateStatsContainer"></div>
                     </div>
                 </div>
             </div>
 
-            <!-- Settings Page -->
-            <div class="page" id="page-settings">
-                <div class="card">
-                    <div class="card-title">術語提取 API</div>
-                    <div class="form-group">
-                        <label class="form-label">API Key</label>
-                        <input type="password" class="form-input" id="extractApiKey">
+            <!-- Prompt Library Page -->
+            <div class="page" id="page-prompts">
+                <div class="card" id="promptEditorCard">
+                    <div class="card-header-row">
+                        <div>
+                            <div class="card-title" style="margin:0;">提示詞庫 (Prompt Library)</div>
+                            <div class="card-subtitle" style="margin:4px 0 0;">依用途分類保存常用提示詞，翻譯、術語提取與校對時可直接套用</div>
+                        </div>
+                        <button class="btn btn-secondary btn-sm" onclick="resetPromptForm()">新增提示詞</button>
                     </div>
-                    <div class="form-group">
-                        <label class="form-label">API 端點</label>
-                        <input type="text" class="form-input" id="extractApiUrl" value="https://api.deepseek.com">
-                    </div>
-                    <div class="form-group">
-                        <label class="form-label">模型</label>
-                        <input type="text" class="form-input" id="extractApiModel" value="deepseek-chat">
-                    </div>
-                </div>
 
-                <div class="card">
-                    <div class="card-title">術語校對 API</div>
-                    <div class="form-group">
-                        <label class="form-label">API Key</label>
-                        <input type="password" class="form-input" id="reviewApiKey">
-                    </div>
-                    <div class="form-group">
-                        <label class="form-label">API 端點</label>
-                        <input type="text" class="form-input" id="reviewApiUrl" value="https://api.deepseek.com">
-                    </div>
-                    <div class="form-group">
-                        <label class="form-label">模型</label>
-                        <input type="text" class="form-input" id="reviewApiModel" value="deepseek-chat">
-                    </div>
-                    <div class="form-group">
-                        <label class="form-label">輸出語言</label>
-                        <select class="form-input" id="outputLanguage">
-                            <option value="traditional">繁體中文</option>
-                            <option value="simplified">简体中文</option>
-                        </select>
-                        <div style="margin-top: 8px; font-size: 13px; color: var(--text-secondary);">
-                            選擇術語校對後的輸出語言格式
+                    <input type="hidden" id="editingPromptId" value="">
+                    <div class="grid grid-2">
+                        <div class="form-group">
+                            <label class="form-label" for="promptFormName">提示詞名稱</label>
+                            <input type="text" class="form-input" id="promptFormName" placeholder="例如：古風武俠繁體譯法">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="promptFormCategory">分類</label>
+                            <select class="form-select" id="promptFormCategory">
+                                <option value="translation">翻譯 (translation)</option>
+                                <option value="glossary">術語 (glossary)</option>
+                                <option value="quality">校對 (quality)</option>
+                            </select>
                         </div>
                     </div>
                     <div class="form-group">
-                        <label class="form-label">小說背景設定（可選）</label>
-                        <textarea class="form-textarea" id="novelBackground" placeholder="輸入小說的世界觀、角色設定等..."></textarea>
+                        <div class="prompt-label-row">
+                            <label class="form-label" for="promptFormContent" style="margin-bottom:0;">提示詞內容</label>
+                            <button type="button" class="stage-inline-link primary-link" onclick="loadDefaultTemplateIntoPromptForm()">載入預設範本</button>
+                        </div>
+                        <textarea class="form-textarea" id="promptFormContent" style="min-height: 180px;" placeholder="撰寫文風、用語規範、人稱或稱謂要求..."></textarea>
+                        <div class="prompt-helper-note">系統會自動附加分段編號與輸出格式保護，此處僅需撰寫文風、用語與翻譯要求。</div>
                     </div>
                     <div class="form-group">
-                        <label class="form-label">自定義提示詞（可選）</label>
-                        <textarea class="form-textarea" id="reviewPrompt" placeholder="自定義校對提示詞..."></textarea>
+                        <label class="form-label" style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                            <input type="checkbox" id="promptFormDefault">
+                            <span>設為此分類的預設提示詞</span>
+                        </label>
+                    </div>
+                    <div style="display:flex;gap:10px;">
+                        <button class="btn btn-secondary" type="button" onclick="resetPromptForm()">重設</button>
+                        <button class="btn btn-primary" style="flex:1;" type="button" onclick="savePromptItem()">保存提示詞</button>
                     </div>
                 </div>
 
                 <div class="card">
-                    <div class="card-title">翻譯 API</div>
-                    <div class="form-group">
-                        <label class="form-label">API Key</label>
-                        <input type="password" class="form-input" id="translateApiKey">
+                    <details class="builtin-prompts-details" id="builtinPromptsDetails">
+                        <summary class="builtin-prompts-summary">
+                            <span>系統內建預設提示詞（可一鍵複製編輯）</span>
+                            <span class="builtin-prompts-hint">展開檢視 3 項預設範本</span>
+                        </summary>
+                        <div id="builtinPromptsList" class="builtin-prompts-list"></div>
+                    </details>
+                </div>
+
+                <div class="card">
+                    <div class="card-title">已保存提示詞列表</div>
+                    <div id="savedPromptsList">
+                        <div style="font-size:13px;color:var(--text-muted);">載入中...</div>
                     </div>
+                </div>
+            </div>
+
+            <!-- Settings & APIs Page -->
+            <div class="page" id="page-settings">
+                <div class="card">
+                    <div class="card-title">模型與偏好設定</div>
+                    <div class="card-subtitle">端點、模型、輸出語言與偏好設定將保存至後端 SQLite。</div>
+
                     <div class="form-group">
-                        <label class="form-label">API 端點</label>
-                        <input type="text" class="form-input" id="translateApiUrl" value="https://api.deepseek.com">
+                        <label class="form-label">輸出語言</label>
+                        <select class="form-input" id="outputLanguage">
+                            <option value="zh-HK">繁體中文（香港）</option>
+                            <option value="zh-TW">繁體中文（台灣）</option>
+                            <option value="simplified">简体中文</option>
+                        </select>
                     </div>
-                    <div class="form-group">
-                        <label class="form-label">模型</label>
-                        <input type="text" class="form-input" id="translateApiModel" value="deepseek-chat">
+
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label class="form-label">小說背景設定（可選）</label>
+                        <textarea class="form-textarea" id="novelBackground" placeholder="輸入小說的世界觀、角色關係與文體要求..."></textarea>
                     </div>
                 </div>
 
-                <button class="btn btn-primary btn-block" onclick="saveSettings()">保存設置</button>
+                <div class="card" id="apiEndpointsAndModelsCard">
+                    <div class="card-title">API 端點與模型</div>
+                    <div class="card-subtitle">可為「術語提取」「術語校對」「翻譯」分別選擇不同服務商、自訂端點或已保存配置，並即時取得模型列表</div>
+
+                    <div class="api-subtoolbar" id="apiSubtoolbar">
+                        <div class="api-subtoolbar-status">
+                            <span class="badge" id="keyStatusBadge">金鑰狀態檢查中</span>
+                        </div>
+                        <div class="api-subtoolbar-actions">
+                            <button type="button" class="btn btn-secondary btn-sm" id="btnApiPromptLibrary" onclick="navigateTo('prompts')">提示詞庫</button>
+                        </div>
+                    </div>
+
+                    <div class="saved-configs-strip" id="savedConfigsStrip">
+                        <div id="savedConfigsGuestNote" style="font-size:13px;color:var(--text-muted);">
+                            登入後可將 API 金鑰加密保存並跨裝置使用。
+                        </div>
+                        <div class="hidden" id="savedConfigsAuthBlock">
+                            <div class="saved-configs-strip-title">已保存加密配置</div>
+                            <div id="savedApiConfigsList"></div>
+                        </div>
+                    </div>
+
+                    <div class="stage-provider-card">
+                        <div class="stage-provider-header">
+                            <span class="stage-provider-title">階段 1：術語提取</span>
+                            <div class="stage-config-wrap">
+                                <label class="stage-config-label hidden" id="extractConfigLabel" for="extractSettingsApiConfigSelect">已保存配置</label>
+                                <select class="form-select hidden" id="extractSettingsApiConfigSelect" style="max-width:260px;padding:6px 10px;font-size:13px;" onchange="onSettingsStageApiConfigChange('extract', this.value)">
+                                    <option value="">手動輸入</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="grid grid-2">
+                            <div class="form-group">
+                                <label class="form-label" for="extractProviderPreset">服務商預設</label>
+                                <select class="form-select" id="extractProviderPreset" onchange="onProviderPresetChange('extract')">
+                                    <option value="deepseek">DeepSeek</option>
+                                    <option value="openrouter">OpenRouter</option>
+                                    <option value="deepinfra">DeepInfra</option>
+                                    <option value="custom">自訂端點 (Custom URL)</option>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label" for="extractApiUrl">術語提取端點 URL</label>
+                                <input type="text" class="form-input" id="extractApiUrl" value="https://api.deepseek.com" oninput="onStageUrlInput('extract')">
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <div class="stage-key-header">
+                                <label class="form-label" for="extractApiKey">API 金鑰</label>
+                                <div class="stage-inline-actions">
+                                    <button type="button" class="stage-inline-link" onclick="applyStageKeyToAll('extract')">套用至全部階段</button>
+                                    <button type="button" class="stage-inline-link primary-link hidden" id="extractSaveConfigLink" onclick="toggleStageSaveBar('extract')">儲存至我的配置</button>
+                                </div>
+                            </div>
+                            <div class="model-input-row">
+                                <input type="password" class="form-input" id="extractApiKey" placeholder="貼上 API Key（例如 sk-...）" autocomplete="off" oninput="onStageKeyInput('extract')">
+                                <button type="button" class="btn btn-secondary btn-sm" id="extractKeyToggleBtn" onclick="toggleStageKeyVisibility('extract', this)">顯示</button>
+                            </div>
+                            <div class="stage-save-bar hidden" id="extractSaveInlineBar">
+                                <input type="text" class="form-input" id="extractSaveLabel" placeholder="配置名稱">
+                                <label class="stage-save-default">
+                                    <input type="checkbox" id="extractSaveDefault">
+                                    <span>設為預設</span>
+                                </label>
+                                <button type="button" class="btn btn-primary btn-sm" onclick="submitStageInlineConfig('extract')">加密保存</button>
+                                <button type="button" class="btn btn-secondary btn-sm" onclick="toggleStageSaveBar('extract', false)">取消</button>
+                            </div>
+                            <div class="stage-key-note" id="extractKeyNote">僅暫存於目前分頁 sessionStorage，不會寫入資料庫。</div>
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label class="form-label" for="extractApiModel">術語提取模型</label>
+                            <div class="model-input-row">
+                                <input type="text" class="form-input" id="extractApiModel" value="deepseek-chat" placeholder="手動輸入模型 ID 或點擊右側取得模型" oninput="onStageModelInput('extract')">
+                                <button type="button" class="btn btn-secondary btn-sm" onclick="fetchModelsForTarget('extract')">取得模型</button>
+                                <button type="button" class="btn btn-secondary btn-sm" id="extractTestBtn" onclick="testModelConnection('extract')">測試 API</button>
+                            </div>
+                            <div class="model-picker-box hidden" id="extractModelPicker">
+                                <input type="text" class="form-input" id="extractModelSearch" placeholder="搜尋模型關鍵字 (deepseek, claude, gemini, qwen, llama)..." oninput="filterModelDropdown('extract')">
+                                <select class="form-select" id="extractModelSelect" onchange="selectRetrievedModel('extract')"></select>
+                            </div>
+                            <div class="model-status" id="extractModelStatus"></div>
+                            <div class="stage-test-badge hidden" id="extractTestStatus"></div>
+                        </div>
+                    </div>
+
+                    <div class="stage-provider-card">
+                        <div class="stage-provider-header">
+                            <span class="stage-provider-title">階段 2：術語校對</span>
+                            <div class="stage-config-wrap">
+                                <label class="stage-config-label hidden" id="reviewConfigLabel" for="reviewSettingsApiConfigSelect">已保存配置</label>
+                                <select class="form-select hidden" id="reviewSettingsApiConfigSelect" style="max-width:260px;padding:6px 10px;font-size:13px;" onchange="onSettingsStageApiConfigChange('review', this.value)">
+                                    <option value="">手動輸入</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="grid grid-2">
+                            <div class="form-group">
+                                <label class="form-label" for="reviewProviderPreset">服務商預設</label>
+                                <select class="form-select" id="reviewProviderPreset" onchange="onProviderPresetChange('review')">
+                                    <option value="deepseek">DeepSeek</option>
+                                    <option value="openrouter">OpenRouter</option>
+                                    <option value="deepinfra">DeepInfra</option>
+                                    <option value="custom">自訂端點 (Custom URL)</option>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label" for="reviewApiUrl">術語校對端點 URL</label>
+                                <input type="text" class="form-input" id="reviewApiUrl" value="https://api.deepseek.com" oninput="onStageUrlInput('review')">
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <div class="stage-key-header">
+                                <label class="form-label" for="reviewApiKey">API 金鑰</label>
+                                <div class="stage-inline-actions">
+                                    <button type="button" class="stage-inline-link" onclick="applyStageKeyToAll('review')">套用至全部階段</button>
+                                    <button type="button" class="stage-inline-link primary-link hidden" id="reviewSaveConfigLink" onclick="toggleStageSaveBar('review')">儲存至我的配置</button>
+                                </div>
+                            </div>
+                            <div class="model-input-row">
+                                <input type="password" class="form-input" id="reviewApiKey" placeholder="貼上 API Key（例如 sk-...）" autocomplete="off" oninput="onStageKeyInput('review')">
+                                <button type="button" class="btn btn-secondary btn-sm" id="reviewKeyToggleBtn" onclick="toggleStageKeyVisibility('review', this)">顯示</button>
+                            </div>
+                            <div class="stage-save-bar hidden" id="reviewSaveInlineBar">
+                                <input type="text" class="form-input" id="reviewSaveLabel" placeholder="配置名稱">
+                                <label class="stage-save-default">
+                                    <input type="checkbox" id="reviewSaveDefault">
+                                    <span>設為預設</span>
+                                </label>
+                                <button type="button" class="btn btn-primary btn-sm" onclick="submitStageInlineConfig('review')">加密保存</button>
+                                <button type="button" class="btn btn-secondary btn-sm" onclick="toggleStageSaveBar('review', false)">取消</button>
+                            </div>
+                            <div class="stage-key-note" id="reviewKeyNote">僅暫存於目前分頁 sessionStorage，不會寫入資料庫。</div>
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label class="form-label" for="reviewApiModel">術語校對模型</label>
+                            <div class="model-input-row">
+                                <input type="text" class="form-input" id="reviewApiModel" value="deepseek-chat" placeholder="手動輸入模型 ID 或點擊右側取得模型" oninput="onStageModelInput('review')">
+                                <button type="button" class="btn btn-secondary btn-sm" onclick="fetchModelsForTarget('review')">取得模型</button>
+                                <button type="button" class="btn btn-secondary btn-sm" id="reviewTestBtn" onclick="testModelConnection('review')">測試 API</button>
+                            </div>
+                            <div class="model-picker-box hidden" id="reviewModelPicker">
+                                <input type="text" class="form-input" id="reviewModelSearch" placeholder="搜尋模型關鍵字 (deepseek, claude, gemini, qwen, llama)..." oninput="filterModelDropdown('review')">
+                                <select class="form-select" id="reviewModelSelect" onchange="selectRetrievedModel('review')"></select>
+                            </div>
+                            <div class="model-status" id="reviewModelStatus"></div>
+                            <div class="stage-test-badge hidden" id="reviewTestStatus"></div>
+                        </div>
+                    </div>
+
+                    <div class="stage-provider-card" style="margin-bottom:0;">
+                        <div class="stage-provider-header">
+                            <span class="stage-provider-title">階段 3：正文翻譯</span>
+                            <div class="stage-config-wrap">
+                                <label class="stage-config-label hidden" id="translateConfigLabel" for="translateSettingsApiConfigSelect">已保存配置</label>
+                                <select class="form-select hidden" id="translateSettingsApiConfigSelect" style="max-width:260px;padding:6px 10px;font-size:13px;" onchange="onSettingsStageApiConfigChange('translate', this.value)">
+                                    <option value="">手動輸入</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="grid grid-2">
+                            <div class="form-group">
+                                <label class="form-label" for="translateProviderPreset">服務商預設</label>
+                                <select class="form-select" id="translateProviderPreset" onchange="onProviderPresetChange('translate')">
+                                    <option value="deepseek">DeepSeek</option>
+                                    <option value="openrouter">OpenRouter</option>
+                                    <option value="deepinfra">DeepInfra</option>
+                                    <option value="custom">自訂端點 (Custom URL)</option>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label" for="translateApiUrl">翻譯端點 URL</label>
+                                <input type="text" class="form-input" id="translateApiUrl" value="https://api.deepseek.com" oninput="onStageUrlInput('translate')">
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <div class="stage-key-header">
+                                <label class="form-label" for="translateApiKey">API 金鑰</label>
+                                <div class="stage-inline-actions">
+                                    <button type="button" class="stage-inline-link" onclick="applyStageKeyToAll('translate')">套用至全部階段</button>
+                                    <button type="button" class="stage-inline-link primary-link hidden" id="translateSaveConfigLink" onclick="toggleStageSaveBar('translate')">儲存至我的配置</button>
+                                </div>
+                            </div>
+                            <div class="model-input-row">
+                                <input type="password" class="form-input" id="translateApiKey" placeholder="貼上 API Key（例如 sk-...）" autocomplete="off" oninput="onStageKeyInput('translate')">
+                                <button type="button" class="btn btn-secondary btn-sm" id="translateKeyToggleBtn" onclick="toggleStageKeyVisibility('translate', this)">顯示</button>
+                            </div>
+                            <div class="stage-save-bar hidden" id="translateSaveInlineBar">
+                                <input type="text" class="form-input" id="translateSaveLabel" placeholder="配置名稱">
+                                <label class="stage-save-default">
+                                    <input type="checkbox" id="translateSaveDefault">
+                                    <span>設為預設</span>
+                                </label>
+                                <button type="button" class="btn btn-primary btn-sm" onclick="submitStageInlineConfig('translate')">加密保存</button>
+                                <button type="button" class="btn btn-secondary btn-sm" onclick="toggleStageSaveBar('translate', false)">取消</button>
+                            </div>
+                            <div class="stage-key-note" id="translateKeyNote">僅暫存於目前分頁 sessionStorage，不會寫入資料庫。</div>
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label class="form-label" for="translateApiModel">翻譯模型</label>
+                            <div class="model-input-row">
+                                <input type="text" class="form-input" id="translateApiModel" value="deepseek-chat" placeholder="手動輸入模型 ID 或點擊右側取得模型" oninput="onStageModelInput('translate')">
+                                <button type="button" class="btn btn-secondary btn-sm" onclick="fetchModelsForTarget('translate')">取得模型</button>
+                                <button type="button" class="btn btn-secondary btn-sm" id="translateTestBtn" onclick="testModelConnection('translate')">測試 API</button>
+                            </div>
+                            <div class="model-picker-box hidden" id="translateModelPicker">
+                                <input type="text" class="form-input" id="translateModelSearch" placeholder="搜尋模型關鍵字 (deepseek, claude, gemini, qwen, llama)..." oninput="filterModelDropdown('translate')">
+                                <select class="form-select" id="translateModelSelect" onchange="selectRetrievedModel('translate')"></select>
+                            </div>
+                            <div class="model-status" id="translateModelStatus"></div>
+                            <div class="stage-test-badge hidden" id="translateTestStatus"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <button class="btn btn-primary btn-block" onclick="saveSettings()">保存偏好設定</button>
             </div>
+        </div>
+    </div>
+
+    </div>
+
+    <!-- Sign In / Create Account Modal -->
+    <div class="modal-backdrop" id="authModal">
+        <div class="modal-panel">
+            <div class="modal-header">
+                <div class="modal-title">登入或建立帳號</div>
+                <button class="btn btn-secondary btn-sm" type="button" onclick="closeAuthModal()">繼續訪客模式</button>
+            </div>
+
+            <div class="auth-subtitle" style="margin-bottom:16px;">
+                使用 Google 或電子郵件登入即可保存專案、跨工作階段斷點續翻，並安全加密儲存 API 金鑰。
+            </div>
+
+            <div class="auth-error hidden" id="authConfigNotice">
+                伺服器尚未完成 Firebase 服務帳戶與 Web 金鑰設定，目前僅開放訪客模式。
+            </div>
+
+            <div class="auth-error hidden" id="authErrorBox"></div>
+            <div class="auth-info hidden" id="authInfoBox"></div>
+
+            <button class="btn-google" id="btnGoogleSignIn" type="button" onclick="handleGoogleSignIn()">
+                <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">
+                    <path d="M21.35 11.1h-9.17v2.73h6.51c-.33 3.81-3.5 5.44-6.5 5.44C8.36 19.27 5 16.25 5 12c0-4.1 3.2-7.27 7.2-7.27 3.09 0 4.9 1.97 4.9 1.97L19 4.72S16.56 2 12.1 2C6.42 2 2.03 6.8 2.03 12c0 5.05 4.13 10 10.22 10 5.35 0 9.25-3.67 9.25-9.09 0-1.15-.15-1.81-.15-1.81Z"/>
+                </svg>
+                <span>使用 Google 帳號繼續 (Continue with Google)</span>
+            </button>
+
+            <div class="auth-divider">或使用電子郵件</div>
+
+            <div class="auth-tabs" id="authTabs">
+                <button class="auth-tab active" id="tabSignIn" type="button" onclick="switchAuthTab('login')">登入帳號</button>
+                <button class="auth-tab" id="tabSignUp" type="button" onclick="switchAuthTab('signup')">建立帳號</button>
+            </div>
+
+            <form id="loginForm" onsubmit="handleLoginSubmit(event)">
+                <div class="form-group">
+                    <label class="form-label" for="loginEmail">電子郵件</label>
+                    <input type="email" class="form-input" id="loginEmail" required autocomplete="email" placeholder="you@example.com">
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="loginPassword">密碼</label>
+                    <input type="password" class="form-input" id="loginPassword" required autocomplete="current-password" placeholder="至少 6 個字元">
+                </div>
+                <div class="auth-link-row">
+                    <button type="button" class="auth-link-btn" onclick="handleForgotPassword()">忘記密碼？ (Forgot password?)</button>
+                </div>
+                <button type="submit" class="btn btn-primary btn-block" id="btnLoginSubmit">登入工作室</button>
+            </form>
+
+            <form id="signupForm" class="hidden" onsubmit="handleSignupSubmit(event)">
+                <div class="form-group">
+                    <label class="form-label" for="signupEmail">電子郵件</label>
+                    <input type="email" class="form-input" id="signupEmail" required autocomplete="email" placeholder="you@example.com">
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="signupUsername">筆名 / 顯示名稱</label>
+                    <input type="text" class="form-input" id="signupUsername" maxlength="64" placeholder="譯者名稱（選填）">
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="signupPassword">密碼（至少 8 個字元）</label>
+                    <input type="password" class="form-input" id="signupPassword" required minlength="8" autocomplete="new-password" placeholder="設定密碼">
+                </div>
+                <button type="submit" class="btn btn-primary btn-block" id="btnSignupSubmit">建立帳號並進入</button>
+            </form>
         </div>
     </div>
 
     <!-- Toast -->
     <div class="toast" id="toast"></div>
 
+    <script type="module" src="/js/firebase_bridge.js"></script>
     <script src="default_prompts.js"></script>
     <script src="/default_prompts.local.js"></script>
-    <script src="app_final.js"></script>
+    <script src="/js/state.js"></script>
+    <script src="/js/auth_and_keys.js"></script>
+    <script src="/js/projects_and_files.js"></script>
+    <script src="/js/glossary_stage.js"></script>
+    <script src="/js/translate_stage.js"></script>
+    <script src="/js/settings_and_prompts.js"></script>
 </body>
 </html>

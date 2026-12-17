@@ -2,14 +2,36 @@
 EPUB translation engine - streaming version (uses the enhanced parser)
 Uses full DOM node traversal to avoid missing any text during translation.
 """
-import openai
-import zipfile
-import os
+import asyncio
 import json
-import time
+import os
+import random
 import threading
+import time
+import zipfile
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import openai
 from enhanced_epub_parser import EnhancedEPUBParser
+
+
+def _clamp_workers(val, default=3):
+    try:
+        n = int(val if val is not None else default)
+    except (TypeError, ValueError):
+        n = default
+    return max(1, min(n, 900))
+
+
+def _is_retryable_exc(exc):
+    code = getattr(exc, 'status_code', None)
+    if code is None:
+        resp = getattr(exc, 'response', None)
+        code = getattr(resp, 'status_code', None)
+    if code is not None and (code == 429 or 500 <= int(code) < 600):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ('429', 'rate limit', 'timeout', 'timed out', 'connection', '502', '503', '504'))
 
 
 def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
@@ -17,34 +39,18 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
                              model="deepseek-chat",
                              max_workers=3,
                              batch_size=10,
-                             delay=0.5,
-                             custom_prompt=""):
+                             delay=0.0,
+                             custom_prompt="",
+                             should_stop=None):
     """
-    Translate an EPUB file in a streaming fashion (uses full node traversal to avoid missing text).
-
-    Args:
-        epub_path: Path to the source EPUB
-        glossary: Glossary List[dict]
-        api_key: API key
-        callback: Progress callback function callback(progress_dict)
-        base_url: API endpoint URL
-        model: Model name
-        max_workers: Number of concurrent workers (2-3 recommended for mobile)
-        batch_size: Number of segments per batch (5-10 recommended for mobile)
-        delay: Delay between requests in seconds (to avoid rate limiting)
-        custom_prompt: Custom translation prompt
-
-    Returns:
-        str: Path to the translated EPUB
+    Translate an EPUB file in a streaming fashion using high-concurrency async pooled HTTP I/O.
     """
-    client = openai.OpenAI(api_key=api_key, base_url=base_url)
+    workers = _clamp_workers(max_workers, default=3)
     output_path = epub_path.replace('.epub', '_translated.epub')
 
-    # Use the enhanced parser
     parser = EnhancedEPUBParser()
 
     try:
-        # Step 1: extract all text nodes
         if callback:
             callback({
                 'current': 0,
@@ -59,10 +65,8 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
         if total_nodes == 0:
             raise Exception("EPUB 中沒有找到可翻譯的文本")
 
-        # Build a glossary dict (for fast lookup)
         glossary_dict = {term['src']: term['dst'] for term in glossary if term.get('dst')}
 
-        # Step 2: translate in batches
         if callback:
             callback({
                 'current': 0,
@@ -71,51 +75,89 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
                 'message': f'開始翻譯 {total_nodes} 個文本節點...'
             })
 
-        # Group nodes by file
         file_groups = defaultdict(list)
         for node in text_nodes:
             file_groups[node['file']].append(node)
 
-        # Translate each file concurrently (progress updates per batch rather than per file, so large files don't stall progress display)
-        from concurrent.futures import ThreadPoolExecutor, as_completed
+        # Flatten all file batches so high concurrency saturates across chapters
+        work_batches = []
+        for filename, nodes in file_groups.items():
+            for batch_idx, start in enumerate(range(0, len(nodes), max(1, int(batch_size or 10)))):
+                work_batches.append((filename, batch_idx, nodes[start:start + max(1, int(batch_size or 10))]))
 
-        translated_nodes = {}  # {file: [translated_nodes]}
-        progress_lock = threading.Lock()
-        processed_counter = {'count': 0}
+        batch_results = defaultdict(dict)
+        processed_count = 0
 
-        def on_batch_done(batch_len):
-            if delay > 0:
-                time.sleep(delay)
-            with progress_lock:
-                processed_counter['count'] += batch_len
-                processed = processed_counter['count']
-                if callback:
-                    callback({
-                        'current': processed,
-                        'total': total_nodes,
-                        'percent': 10 + int((processed / total_nodes) * 80),
-                        'message': f'翻譯中... ({processed}/{total_nodes})'
-                    })
+        async def _run_async_batches():
+            nonlocal processed_count
+            try:
+                from app_state import _build_async_openai_client
+                async_client, http_client = _build_async_openai_client(api_key, base_url, max_concurrency=workers)
+            except Exception:
+                import httpx
+                http_client = httpx.AsyncClient(
+                    limits=httpx.Limits(max_connections=max(workers + 32, 128), max_keepalive_connections=max(workers, 64)),
+                    timeout=httpx.Timeout(120.0, connect=15.0),
+                )
+                async_client = openai.AsyncOpenAI(api_key=api_key, base_url=base_url, http_client=http_client)
 
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {
-                executor.submit(
-                    translate_file_nodes,
-                    nodes, client, model, glossary_dict, batch_size, custom_prompt, on_batch_done
-                ): filename
-                for filename, nodes in file_groups.items()
-            }
+            sem = asyncio.Semaphore(workers)
 
-            for future in as_completed(futures):
-                filename = futures[future]
+            async def _run_one(filename, batch_idx, batch):
+                nonlocal processed_count
+                if should_stop and should_stop():
+                    batch_results[filename][batch_idx] = list(batch)
+                    return
+                async with sem:
+                    if should_stop and should_stop():
+                        batch_results[filename][batch_idx] = list(batch)
+                        return
+                    texts = [node['text'] for node in batch]
+                    translated_texts = await _translate_batch_async(
+                        async_client, model, texts, glossary_dict, custom_prompt, should_stop=should_stop
+                    )
+                    batch_results[filename][batch_idx] = [
+                        {
+                            'index': node['index'],
+                            'text': translated,
+                            'original': node['text'],
+                            'file': node['file'],
+                            'type': node['type'],
+                        }
+                        for node, translated in zip(batch, translated_texts)
+                    ]
+                    processed_count += len(batch)
+                    if callback:
+                        callback({
+                            'current': processed_count,
+                            'total': total_nodes,
+                            'percent': 10 + int((processed_count / total_nodes) * 80),
+                            'message': f'翻譯中... ({processed_count}/{total_nodes})'
+                        })
+                    if delay and delay > 0 and workers <= 5:
+                        await asyncio.sleep(delay)
+
+            try:
+                await asyncio.gather(*(_run_one(fn, bi, b) for fn, bi, b in work_batches))
+            finally:
                 try:
-                    translated_nodes[filename] = future.result()
-                except Exception as e:
-                    print(f"Failed to translate {filename}: {e}")
-                    # Keep the original text if translation fails
-                    translated_nodes[filename] = file_groups[filename]
+                    await async_client.close()
+                except Exception:
+                    pass
+                try:
+                    await http_client.aclose()
+                except Exception:
+                    pass
 
-        # Step 3: write back into the EPUB
+        asyncio.run(_run_async_batches())
+
+        translated_nodes = {}
+        for filename, nodes in file_groups.items():
+            ordered = []
+            for bi in sorted(batch_results[filename].keys()):
+                ordered.extend(batch_results[filename][bi])
+            translated_nodes[filename] = ordered if ordered else nodes
+
         if callback:
             callback({
                 'current': total_nodes,
@@ -183,32 +225,13 @@ def translate_file_nodes(nodes, client, model, glossary_dict, batch_size=10, cus
     return translated_nodes
 
 
-def translate_batch(client, model, texts, glossary_dict, custom_prompt=""):
-    """
-    Translate a batch of text
-
-    Args:
-        client: OpenAI client
-        model: Model name
-        texts: List of texts to translate
-        glossary_dict: Glossary
-        custom_prompt: Custom prompt prefix
-
-    Returns:
-        List[str]: Translation results
-    """
-    if not texts:
-        return []
-
-    # Build the prompt
+def _build_batch_prompt(texts, glossary_dict, custom_prompt=""):
     glossary_str = ""
     if glossary_dict:
         glossary_items = [f"{k} -> {v}" for k, v in list(glossary_dict.items())[:50]]
         glossary_str = "\n術語表：\n" + "\n".join(glossary_items)
 
     texts_json = json.dumps(texts, ensure_ascii=False)
-
-    # Base prompt
     base_prompt = f"""請將以下韓文文本翻譯成繁體中文。
 
 {glossary_str}
@@ -219,12 +242,7 @@ def translate_batch(client, model, texts, glossary_dict, custom_prompt=""):
 3. 保留段落結構
 4. 自然流暢的中文表達"""
 
-    # If a custom prompt is provided, prepend it
-    if custom_prompt:
-        full_prompt = f"{custom_prompt}\n\n{base_prompt}"
-    else:
-        full_prompt = base_prompt
-
+    full_prompt = f"{custom_prompt}\n\n{base_prompt}" if custom_prompt else base_prompt
     full_prompt += f"""
 
 待翻譯文本（JSON 格式）：
@@ -232,40 +250,78 @@ def translate_batch(client, model, texts, glossary_dict, custom_prompt=""):
 
 請嚴格返回 JSON 格式的翻譯結果（與輸入順序一致）：
 ["翻譯1", "翻譯2", ...]"""
+    return full_prompt
 
-    try:
-        response = client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": full_prompt}],
-            temperature=0.3,
-            max_tokens=8192
-        )
 
-        content = response.choices[0].message.content.strip()
+def _parse_batch_response(content, texts):
+    content = (content or "").strip()
+    if content.startswith('```'):
+        content = content.split('```')[1]
+        if content.startswith('json'):
+            content = content[4:]
+    content = content.strip()
+    translated = json.loads(content)
+    if len(translated) != len(texts):
+        print(f"Warning: translation count mismatch ({len(translated)} != {len(texts)})")
+        while len(translated) < len(texts):
+            translated.append(texts[len(translated)])
+        translated = translated[:len(texts)]
+    return translated
 
-        # Parse JSON
-        if content.startswith('```'):
-            content = content.split('```')[1]
-            if content.startswith('json'):
-                content = content[4:]
-        content = content.strip()
 
-        translated = json.loads(content)
+async def _translate_batch_async(async_client, model, texts, glossary_dict, custom_prompt="", should_stop=None):
+    if not texts:
+        return []
+    full_prompt = _build_batch_prompt(texts, glossary_dict, custom_prompt)
+    max_attempts = 4
+    for attempt in range(max_attempts):
+        if should_stop and should_stop():
+            return texts
+        try:
+            response = await async_client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": full_prompt}],
+                temperature=0.3,
+                max_tokens=8192
+            )
+            return _parse_batch_response(response.choices[0].message.content, texts)
+        except Exception as e:
+            if attempt < max_attempts - 1 and _is_retryable_exc(e):
+                wait_s = min(30.0, (2 ** attempt) * 0.6 + random.uniform(0.05, 0.5))
+                await asyncio.sleep(wait_s)
+                continue
+            print(f"Translation batch failed: {e}")
+            return texts
+    return texts
 
-        # Verify the length
-        if len(translated) != len(texts):
-            print(f"Warning: translation count mismatch ({len(translated)} != {len(texts)})")
-            # Pad or truncate to match
-            while len(translated) < len(texts):
-                translated.append(texts[len(translated)])
-            translated = translated[:len(texts)]
 
-        return translated
-
-    except Exception as e:
-        print(f"Translation batch failed: {e}")
-        # Return the original text on failure
-        return texts
+def translate_batch(client, model, texts, glossary_dict, custom_prompt="", should_stop=None):
+    """
+    Translate a batch of text with exponential backoff + jitter on transient 429/5xx/timeout errors.
+    """
+    if not texts:
+        return []
+    full_prompt = _build_batch_prompt(texts, glossary_dict, custom_prompt)
+    max_attempts = 4
+    for attempt in range(max_attempts):
+        if should_stop and should_stop():
+            return texts
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": full_prompt}],
+                temperature=0.3,
+                max_tokens=8192
+            )
+            return _parse_batch_response(response.choices[0].message.content, texts)
+        except Exception as e:
+            if attempt < max_attempts - 1 and _is_retryable_exc(e):
+                wait_s = min(30.0, (2 ** attempt) * 0.6 + random.uniform(0.05, 0.5))
+                time.sleep(wait_s)
+                continue
+            print(f"Translation batch failed: {e}")
+            return texts
+    return texts
 
 
 if __name__ == '__main__':

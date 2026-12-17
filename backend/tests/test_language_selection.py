@@ -2,66 +2,55 @@
 """
 Test Traditional/Simplified Chinese selection
 """
-import sys
 import io
 import os
+import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import _paths  # noqa: F401 - registers backend subfolders on sys.path
 
-# Force UTF-8 output
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
-
 from traditional_converter import (
-    unified_to_traditional,
-    unified_to_simplified,
+    s2t_glossary,
     unified_glossary,
-    s2t_glossary
 )
 
-print("=" * 60)
-print("繁簡體選擇功能測試")
-print("=" * 60)
-
-# Test glossary
-test_glossary = [
+TEST_GLOSSARY = [
     {"src": "노아", "dst": "诺亚", "info": "男性人名"},
     {"src": "소피아", "dst": "索菲亞", "info": "女性人名"},
     {"src": "갤러리", "dst": "畫廊", "info": "地名"},
     {"src": "드래곤", "dst": "龍", "info": "專有名詞"},
 ]
 
-print("\n原始術語表（混合）:")
-for term in test_glossary:
-    print(f"  {term['src']} -> {term['dst']} ({term['info']})")
 
-print("\n" + "=" * 60)
-print("測試1: 統一爲繁體（unified_glossary）")
-print("=" * 60)
+def test_unified_glossary_converts_to_traditional():
+    result = unified_glossary(TEST_GLOSSARY)
+    assert len(result) == len(TEST_GLOSSARY)
+    assert result[0]["dst"] == "諾亞"
+    assert result[2]["dst"] == "畫廊"
 
-traditional = unified_glossary(test_glossary)
-print("\n繁體結果:")
-for term in traditional:
-    print(f"  {term['src']} -> {term['dst']} ({term['info']})")
 
-print("\n" + "=" * 60)
-print("測試2: 轉換爲簡體（s2t_glossary to_simplified=True）")
-print("=" * 60)
+def test_s2t_glossary_to_simplified():
+    result = s2t_glossary(TEST_GLOSSARY, to_simplified=True)
+    assert len(result) == len(TEST_GLOSSARY)
+    assert result[0]["dst"] == "诺亚"
+    assert result[2]["dst"] == "画廊"
+    assert result[3]["dst"] == "龙"
 
-simplified = s2t_glossary(test_glossary, to_simplified=True)
-print("\n簡體結果:")
-for term in simplified:
-    print(f"  {term['src']} -> {term['dst']} ({term['info']})")
 
-print("\n" + "=" * 60)
-print("測試3: 轉換爲繁體（s2t_glossary to_simplified=False）")
-print("=" * 60)
+def test_s2t_glossary_to_traditional():
+    result = s2t_glossary(TEST_GLOSSARY, to_simplified=False)
+    assert len(result) == len(TEST_GLOSSARY)
+    assert result[0]["dst"] == "諾亞"
+    assert result[2]["dst"] == "畫廊"
 
-traditional2 = s2t_glossary(test_glossary, to_simplified=False)
-print("\n繁體結果:")
-for term in traditional2:
-    print(f"  {term['src']} -> {term['dst']} ({term['info']})")
 
-print("\n" + "=" * 60)
-print("✅ 測試完成")
-print("=" * 60)
+if __name__ == "__main__":
+    if hasattr(sys.stdout, "buffer"):
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
+    print("=" * 60)
+    print("繁簡體選擇功能測試")
+    print("=" * 60)
+    print("unified_glossary:", unified_glossary(TEST_GLOSSARY))
+    print("s2t_glossary(True):", s2t_glossary(TEST_GLOSSARY, to_simplified=True))
+    print("s2t_glossary(False):", s2t_glossary(TEST_GLOSSARY, to_simplified=False))
+    print("✅ 測試完成")
