@@ -951,6 +951,9 @@ function updateUI() {
     if (btnTranslate) {
         btnTranslate.disabled = !hasFiles || !hasAnyKeyForRole('translate');
     }
+    if (typeof renderTranslateQueue === 'function') {
+        renderTranslateQueue();
+    }
 }
 
 // ==================== Toast ====================

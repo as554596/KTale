@@ -286,7 +286,12 @@ async function resumeStageTask(stage) {
             await pollReviewProgress(activeId, total || state.glossary.length);
         } else if (stage === 'translate') {
             state.taskId = activeId;
-            await pollTranslationProgress();
+            const outcome = await pollTranslationProgress();
+            if (outcome && outcome.status === 'completed'
+                && Array.isArray(stopped.remainingFileIndices) && stopped.remainingFileIndices.length > 0
+                && typeof _runTranslateFileQueue === 'function') {
+                await _runTranslateFileQueue(stopped.remainingFileIndices, false);
+            }
         }
     } catch (e) {
         setStageRunningState(stage, false);
@@ -313,6 +318,9 @@ function showStageStoppedNotice(stage, done, total) {
 }
 
 async function stopStageTask(stage) {
+    if (stage === 'translate') {
+        state.translateBatchStopRequested = true;
+    }
     const stopBtn = document.getElementById(_STAGE_STOP_BTNS[stage]);
     if (stopBtn) {
         stopBtn.textContent = '正在停止...';
@@ -611,8 +619,8 @@ function _parseContentDispositionFilename(disp, fallbackFilename) {
     return _cleanDownloadFilename(fallbackFilename, 'translated_novel.zh.txt');
 }
 
-async function _triggerAuthenticatedDownload(path, fallbackFilename = 'translated_novel.zh.txt') {
-    const response = await apiFetch(path);
+async function _triggerAuthenticatedDownload(path, fallbackFilename = 'translated_novel.zh.txt', fetchOptions = {}) {
+    const response = await apiFetch(path, fetchOptions);
     if (!response.ok) {
         let errText = '下載失敗';
         try {

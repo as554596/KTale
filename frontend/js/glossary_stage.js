@@ -66,6 +66,7 @@ async function extractGlossary() {
             signal: controller.signal,
             body: JSON.stringify({
                 project_id: state.currentProjectId,
+                project_ids: _getUploadedProjectIds(),
                 files: state.files.map(f => f.path || f.fileId).filter(Boolean),
                 api_config_id: apiConfigId || undefined,
                 prompt_id: promptId || undefined,
@@ -277,21 +278,37 @@ async function loadGlobalGlossary() {
     }
 }
 
+function _getUploadedProjectIds() {
+    const ids = new Set();
+    if (Array.isArray(state.files)) {
+        state.files.forEach(f => {
+            if (f && f.projectId) ids.add(String(f.projectId));
+        });
+    }
+    if (state.currentProjectId) ids.add(String(state.currentProjectId));
+    return Array.from(ids);
+}
+
 async function syncGlossaryToServer() {
     if (!state.authStatus.authenticated) return { ok: false, guest: true };
-    const targetPath = state.currentProjectId
-        ? `/api/projects/${encodeURIComponent(state.currentProjectId)}/glossary`
+    const projectIds = _getUploadedProjectIds();
+    const primaryId = state.currentProjectId || projectIds[0] || '';
+    const targetPath = primaryId
+        ? `/api/projects/${encodeURIComponent(primaryId)}/glossary`
         : '/api/glossary';
     const response = await apiFetch(targetPath, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ glossary: state.glossary })
+        body: JSON.stringify({
+            glossary: state.glossary,
+            project_ids: projectIds
+        })
     });
     const data = await response.json();
     if (!response.ok || data.status !== 'success') {
         throw new Error(data.error || '保存術語表失敗');
     }
-    return { ok: true, count: data.count };
+    return { ok: true, count: data.count, syncedProjectIds: data.synced_project_ids || projectIds };
 }
 
 function setGlossaryDirty(isDirty) {
@@ -454,6 +471,7 @@ async function reviewGlossary() {
             signal: controller.signal,
             body: JSON.stringify({
                 project_id: state.currentProjectId,
+                project_ids: _getUploadedProjectIds(),
                 files: state.files.map(f => f.path || f.fileId).filter(Boolean),
                 glossary: state.glossary,
                 api_config_id: apiConfigId || undefined,
@@ -1471,6 +1489,7 @@ async function recountCurrentProjectGlossary() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 project_id: state.currentProjectId,
+                project_ids: _getUploadedProjectIds(),
                 files: state.files.map(f => f.path || f.fileId).filter(Boolean),
                 glossary: state.glossary
             })

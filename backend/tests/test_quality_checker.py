@@ -1300,3 +1300,145 @@ def test_batch_retry_noncontiguous_indices_local_jsonline_and_error_isolation(cl
     assert saved_by_idx[105]["text"] == "重譯第 105 段成功。"
     assert saved_by_idx[148]["text"] == "重譯第 148 段成功。"
     assert saved_by_idx[142]["text"] == "원문 142 문장입니다."
+
+
+def test_download_batch_zip_packages_and_dedups_and_enforces_ownership(client, tmp_path, monkeypatch):
+    import io
+    import zipfile
+
+    db.upsert_user("uid-qc-a", "qca@example.com", "QC User A", "password")
+    db.upsert_user("uid-qc-b", "qcb@example.com", "QC User B", "password")
+    monkeypatch.setattr("routes.projects_bp._is_safe_download_path", lambda _p: True)
+    monkeypatch.setattr("routes.projects_bp._user_owns_file_path", lambda *_a: True)
+
+    ep1 = tmp_path / "vol1_translated.epub"
+    ep2 = tmp_path / "vol2_translated.epub"
+    txt3 = tmp_path / "vol3_translated.txt"
+    other = tmp_path / "other_translated.txt"
+    _write_test_epub(ep1, ["第一卷。"])
+    _write_test_epub(ep2, ["第二卷同名。"])
+    txt3.write_text("第三卷正文。", encoding="utf-8")
+    other.write_text("別人的書。", encoding="utf-8")
+
+    db.create_project(
+        project_id="zip_v1",
+        user_uid="uid-qc-a",
+        filename="1797302074431_NovelVol.epub",
+        file_type="epub",
+        status="completed",
+        meta={"result_file": str(ep1)},
+    )
+    db.create_project(
+        project_id="zip_v2",
+        user_uid="uid-qc-a",
+        filename="NovelVol.epub",
+        file_type="epub",
+        status="completed",
+        meta={"result_file": str(ep2)},
+    )
+    db.create_project(
+        project_id="zip_v3",
+        user_uid="uid-qc-a",
+        filename="第三卷.txt",
+        file_type="txt",
+        status="completed",
+        meta={"result_file": str(txt3)},
+    )
+    db.create_project(
+        project_id="zip_other",
+        user_uid="uid-qc-b",
+        filename="Secret.txt",
+        file_type="txt",
+        status="completed",
+        meta={"result_file": str(other)},
+    )
+
+    resp = client.post(
+        "/api/download-batch-zip",
+        headers={"Authorization": "Bearer token-qc-a"},
+        json={"task_ids": ["zip_v1", "zip_v2", "zip_v3"], "archive_name": "all_vols"},
+    )
+    assert resp.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(resp.data), "r") as zf:
+        names = zf.namelist()
+        assert "NovelVol.zh.epub" in names
+        assert "NovelVol (2).zh.epub" in names
+        assert "第三卷.zh.txt" in names
+        assert zf.read("第三卷.zh.txt").decode("utf-8") == "第三卷正文。"
+
+    # Requesting another user's project (mixed or alone) must be rejected
+    resp_mixed = client.post(
+        "/api/download-batch-zip",
+        headers={"Authorization": "Bearer token-qc-a"},
+        json={"task_ids": ["zip_v1", "zip_other"]},
+    )
+    assert resp_mixed.status_code in (403, 404)
+
+    resp_unauth = client.post(
+        "/api/download-batch-zip",
+        headers={"Authorization": "Bearer token-qc-a"},
+        json={"task_ids": ["zip_other"]},
+    )
+    assert resp_unauth.status_code in (403, 404)
+
+
+def test_multi_project_glossary_sync_via_put_and_recount(client, tmp_path):
+    db.upsert_user("uid-qc-a", "qca@example.com", "QC User A", "password")
+    db.upsert_user("uid-qc-b", "qcb@example.com", "QC User B", "password")
+
+    txt1 = tmp_path / "v1.txt"
+    txt2 = tmp_path / "v2.txt"
+    txt1.write_text("강태호 walked into the room. 강태호 smiled.", encoding="utf-8")
+    txt2.write_text("강태호 drew his sword.", encoding="utf-8")
+
+    db.create_project(
+        project_id="sync_v1",
+        user_uid="uid-qc-a",
+        filename="v1.txt",
+        file_type="txt",
+        status="uploaded",
+        meta={"file_path": str(txt1)},
+    )
+    db.create_project(
+        project_id="sync_v2",
+        user_uid="uid-qc-a",
+        filename="v2.txt",
+        file_type="txt",
+        status="uploaded",
+        meta={"file_path": str(txt2)},
+    )
+    db.create_project(
+        project_id="sync_other",
+        user_uid="uid-qc-b",
+        filename="other.txt",
+        file_type="txt",
+        status="uploaded",
+        meta={"file_path": str(txt2)},
+    )
+
+    glossary_payload = [{"src": "강태호", "dst": "姜泰浩", "category": "人名", "frequency": 0}]
+    put_resp = client.put(
+        "/api/projects/sync_v1/glossary",
+        headers={"Authorization": "Bearer token-qc-a"},
+        json={"glossary": glossary_payload, "project_ids": ["sync_v1", "sync_v2", "sync_other"]},
+    )
+    assert put_resp.status_code == 200
+    g1 = db.get_glossary("uid-qc-a", "sync_v1")
+    g2 = db.get_glossary("uid-qc-a", "sync_v2")
+    g_other = db.get_glossary("uid-qc-b", "sync_other")
+    assert len(g1) == 1 and g1[0]["target_term"] == "姜泰浩"
+    assert len(g2) == 1 and g2[0]["target_term"] == "姜泰浩"
+    assert g_other == []
+
+    recount_resp = client.post(
+        "/api/glossary/recount",
+        headers={"Authorization": "Bearer token-qc-a"},
+        json={"project_id": "sync_v1", "project_ids": ["sync_v1", "sync_v2"], "glossary": glossary_payload},
+    )
+    assert recount_resp.status_code == 200
+    recount_data = recount_resp.get_json()
+    recount_entry = recount_data["glossary"][0]
+    freq = recount_entry.get("frequency", recount_entry.get("count", 0))
+    assert freq >= 2
+    assert db.get_glossary("uid-qc-a", "sync_v1")[0]["frequency"] == freq
+    assert db.get_glossary("uid-qc-a", "sync_v2")[0]["frequency"] == freq

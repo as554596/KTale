@@ -30,6 +30,10 @@ const state = {
     taskId: null,
     lastTranslateTaskId: null,
     translatedFilePath: null,
+    translateQueue: [],
+    translateBatchActive: false,
+    translateBatchStopRequested: false,
+    completedBatchTasks: [],
     authStatus: {
         authenticated: false,
         auth_enabled: false,

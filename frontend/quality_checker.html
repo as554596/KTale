@@ -210,6 +210,9 @@
                 <button class="filter-btn" data-filter="missed">僅看漏翻 (<span id="countMissed">0</span>)</button>
                 <button class="filter-btn" data-filter="anomaly">模型異常 (<span id="countAnomaly">0</span>)</button>
                 <button class="filter-btn" data-filter="glossary">術語不一致 (<span id="countGlossary">0</span>)</button>
+                <select class="qc-chapter-select" id="qcBookFilter" style="display: none;" onchange="onBookFilterChange(this.value)">
+                    <option value="">全部卷</option>
+                </select>
                 <select class="qc-chapter-select" id="qcChapterFilter" style="display: none;" onchange="onChapterFilterChange(this.value)">
                     <option value="">全部章節</option>
                 </select>

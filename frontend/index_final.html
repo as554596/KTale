@@ -198,6 +198,14 @@
                         </div>
                     </div>
 
+                    <div class="hidden" id="translateBatchQueueCard" style="margin-bottom:16px;padding:12px 14px;background:var(--bg-canvas);border:1px solid var(--border-hairline);border-radius:6px;">
+                        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+                            <strong id="translateQueueTitle" style="font-size:13px;color:var(--text-ink);">多卷連續翻譯佇列</strong>
+                            <span id="translateQueueSummary" class="mono" style="font-size:12px;color:var(--text-muted);"></span>
+                        </div>
+                        <div id="translateQueueList" style="display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;"></div>
+                    </div>
+
                     <div class="stage-action-row">
                         <button type="button" class="btn btn-primary hidden" id="btnResumeExtract" onclick="resumeStageTask('extract')">
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
@@ -304,6 +312,14 @@
                             <label class="form-label" for="reviewBatchSize">批次大小（每批詞條數）</label>
                             <input type="number" class="form-input mono" id="reviewBatchSize" value="10" min="1">
                         </div>
+                    </div>
+
+                    <div class="hidden" id="translateBatchQueueCard" style="margin-bottom:16px;padding:12px 14px;background:var(--bg-canvas);border:1px solid var(--border-hairline);border-radius:6px;">
+                        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+                            <strong id="translateQueueTitle" style="font-size:13px;color:var(--text-ink);">多卷連續翻譯佇列</strong>
+                            <span id="translateQueueSummary" class="mono" style="font-size:12px;color:var(--text-muted);"></span>
+                        </div>
+                        <div id="translateQueueList" style="display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;"></div>
                     </div>
 
                     <div class="stage-action-row">
@@ -491,6 +507,14 @@
                         預設並發 10、批次 15；每批會依約 1,800 字上限自動切分並僅帶入該批出現的術語，減少等待時間與 Token 浪費。
                     </div>
 
+                    <div class="hidden" id="translateBatchQueueCard" style="margin-bottom:16px;padding:12px 14px;background:var(--bg-canvas);border:1px solid var(--border-hairline);border-radius:6px;">
+                        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+                            <strong id="translateQueueTitle" style="font-size:13px;color:var(--text-ink);">多卷連續翻譯佇列</strong>
+                            <span id="translateQueueSummary" class="mono" style="font-size:12px;color:var(--text-muted);"></span>
+                        </div>
+                        <div id="translateQueueList" style="display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;"></div>
+                    </div>
+
                     <div class="stage-action-row">
                         <button type="button" class="btn btn-primary hidden" id="btnResumeTranslate" onclick="resumeStageTask('translate')">
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
@@ -532,10 +556,12 @@
                     </div>
 
                     <div class="hidden" id="translateResult">
-                        <div class="alert alert-success">翻譯完成，已儲存結果並更新專案狀態。</div>
+                        <div class="alert alert-success" id="translateResultBanner">翻譯完成，已儲存結果並更新專案狀態。</div>
                         <div style="display:flex;gap:10px;flex-wrap:wrap;">
-                            <button class="btn btn-primary" style="flex:1" onclick="downloadResult()">下載譯文檔案</button>
-                            <button class="btn btn-secondary" style="flex:1" onclick="goToQualityCheck()">前往漏翻校對</button>
+                            <button class="btn btn-primary" id="btnDownloadSingleResult" style="flex:1" onclick="downloadResult()">下載譯文檔案</button>
+                            <button class="btn btn-secondary" id="btnGoSingleQc" style="flex:1" onclick="goToQualityCheck()">前往漏翻校對</button>
+                            <button class="btn btn-primary hidden" id="btnDownloadBatchZip" style="flex:1" onclick="downloadBatchZip()">下載全部卷 (.zip)</button>
+                            <button class="btn btn-secondary hidden" id="btnBatchQualityCheck" style="flex:1" onclick="goToBatchQualityCheck()">一次校對所有卷</button>
                         </div>
                         <div id="translateStatsContainer"></div>
                     </div>

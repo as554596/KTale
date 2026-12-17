@@ -19,9 +19,12 @@ let allOffset = 0;
 let allHasMore = false;
 let lastCheckedIndex = null;
 let selectedChapter = '';
+let selectedBookTaskId = '';
 let reportChapters = [];
 const contextDrawerCache = new Map();
 const contextParagraphLookup = new Map();
+const bookMetaByTaskId = new Map();
+const projectGlossaryCache = new Map();
 const expandedContextIndices = new Set();
 let lastDismissedUndo = null;
 const QC_PAGE_LIMIT = 50;
@@ -63,8 +66,16 @@ const QC_PROVIDER_PRESETS = {
 };
 
 const urlParams = new URLSearchParams(window.location.search);
+const rawTaskIdsParam = urlParams.get('task_ids') || '';
+const parsedTaskIds = rawTaskIdsParam
+    .split(',')
+    .map(s => s.trim())
+    .filter(s => s && s !== 'undefined' && s !== 'null');
 const rawTaskId = urlParams.get('task_id') || urlParams.get('project_id') || '';
-const taskId = (rawTaskId && rawTaskId !== 'undefined' && rawTaskId !== 'null') ? rawTaskId.trim() : '';
+const singleTaskId = (rawTaskId && rawTaskId !== 'undefined' && rawTaskId !== 'null') ? rawTaskId.trim() : '';
+const taskIds = parsedTaskIds.length > 0 ? Array.from(new Set(parsedTaskIds)) : (singleTaskId ? [singleTaskId] : []);
+const taskId = taskIds[0] || '';
+const isMultiBookMode = taskIds.length > 1;
 
 function getSessionByokKey() {
     try {
@@ -187,21 +198,52 @@ function handleAuthRedirect(response) {
     }
 }
 
-function _normalizeReportParagraph(p) {
+function _extractCleanBookTitle(outputFile, fallbackId, volNum) {
+    if (outputFile) {
+        const base = String(outputFile).split(/[\\/]/).pop() || '';
+        let stem = base.replace(/\.(epub|txt)$/i, '');
+        stem = stem.replace(/(_smart_translated|_translated)$/i, '');
+        stem = stem.replace(/^(?:\d{10,16}[_-]+)+/, '').trim();
+        if (stem) return stem;
+    }
+    return volNum ? `第 ${volNum} 卷` : (fallbackId || '未命名');
+}
+
+function _makeParaUid(ownerTaskId, index) {
+    return isMultiBookMode && ownerTaskId ? `${ownerTaskId}::${index}` : String(index);
+}
+
+function _findParaByUid(uidKey) {
+    const keyStr = String(uidKey);
+    return allParagraphs.find(p => p._uid === keyStr)
+        || problemParagraphs.find(p => p._uid === keyStr)
+        || allParagraphs.find(p => String(p.index) === keyStr)
+        || problemParagraphs.find(p => String(p.index) === keyStr)
+        || null;
+}
+
+function _normalizeReportParagraph(p, ownerTaskId = taskId, volNum = 1, bookTitle = '') {
+    const tid = p._taskId || ownerTaskId || taskId;
+    const uid = p._uid || _makeParaUid(tid, p.index);
     const base = {
         ...p,
+        _taskId: tid,
+        _volNum: p._volNum || volNum,
+        _bookTitle: p._bookTitle || bookTitle || '',
+        _uid: uid,
         original: p.original ?? p.source_text ?? '',
         text: p.text ?? p.translated_text ?? '',
         issue_types: Array.isArray(p.issue_types) ? p.issue_types : [],
         issues: Array.isArray(p.issues) ? p.issues : []
     };
-    const override = dirtyOverrides.get(base.index);
+    const override = dirtyOverrides.get(uid) || dirtyOverrides.get(base.index);
     return override ? { ...base, ...override } : base;
 }
 
 function _updateAllToggleButtons() {
     const toggleBtn = document.getElementById('toggleAllParagraphsBtn');
     if (toggleBtn) {
+        toggleBtn.style.display = isMultiBookMode ? 'none' : 'inline-flex';
         toggleBtn.textContent = allSectionExpanded
             ? '收起全部段落'
             : `展開全部段落（共 ${allTotalItems} 段）`;
@@ -209,9 +251,9 @@ function _updateAllToggleButtons() {
     const bar = document.getElementById('allPaginationBar');
     const loadMoreBtn = document.getElementById('loadMoreBtn');
     if (bar) {
-        bar.style.display = allSectionExpanded ? 'flex' : 'none';
+        bar.style.display = (!isMultiBookMode && allSectionExpanded) ? 'flex' : 'none';
     }
-    if (loadMoreBtn && allSectionExpanded) {
+    if (loadMoreBtn && allSectionExpanded && !isMultiBookMode) {
         const shown = allParagraphs.length;
         loadMoreBtn.style.display = allHasMore ? 'inline-block' : 'none';
         loadMoreBtn.disabled = !allHasMore;
@@ -236,33 +278,104 @@ function _hideUndoBanner() {
 
 async function loadQualityReport(preserveDirty = false) {
     try {
-        const response = await qcFetch(`${API_BASE}/quality-report/${encodeURIComponent(taskId)}?mode=problems`);
-        handleAuthRedirect(response);
-        const data = await parseJsonResponse(response);
-
-        if (data.status === 'success') {
-            qualityReport = data.report;
-            reportFileType = (data.file_type || (qualityReport && qualityReport.file_type) || 'txt').toLowerCase();
-            if (!preserveDirty) {
-                dirtyIndices.clear();
-                dirtyOverrides.clear();
-            }
-            const summary = qualityReport.summary || {};
-            allTotalItems = data.total_items ?? qualityReport.total_items ?? summary.total ?? 0;
-            reportChapters = Array.isArray(data.chapters) ? data.chapters : (Array.isArray(qualityReport.chapters) ? qualityReport.chapters : []);
-            problemParagraphs = (qualityReport.all_paragraphs || qualityReport.low_quality_paragraphs || []).map(_normalizeReportParagraph);
-            lastCheckedIndex = null;
-            updateUnsavedBanner();
-
-            if (allSectionExpanded) {
-                await expandAllParagraphs(true);
-            } else {
-                allParagraphs = [...problemParagraphs];
-                displayReport();
-            }
-        } else {
-            throw new Error(data.error || '加載失敗');
+        if (!preserveDirty) {
+            dirtyIndices.clear();
+            dirtyOverrides.clear();
         }
+
+        if (!isMultiBookMode) {
+            const response = await qcFetch(`${API_BASE}/quality-report/${encodeURIComponent(taskId)}?mode=problems`);
+            handleAuthRedirect(response);
+            const data = await parseJsonResponse(response);
+
+            if (data.status === 'success') {
+                qualityReport = data.report;
+                reportFileType = (data.file_type || (qualityReport && qualityReport.file_type) || 'txt').toLowerCase();
+                const summary = qualityReport.summary || {};
+                allTotalItems = data.total_items ?? qualityReport.total_items ?? summary.total ?? 0;
+                reportChapters = Array.isArray(data.chapters) ? data.chapters : (Array.isArray(qualityReport.chapters) ? qualityReport.chapters : []);
+                const bookTitle = _extractCleanBookTitle(qualityReport.output_file, taskId, 1);
+                bookMetaByTaskId.set(taskId, { volNum: 1, title: bookTitle, fileType: reportFileType });
+                problemParagraphs = (qualityReport.all_paragraphs || qualityReport.low_quality_paragraphs || [])
+                    .map(p => _normalizeReportParagraph(p, taskId, 1, bookTitle));
+                lastCheckedIndex = null;
+                updateUnsavedBanner();
+
+                if (allSectionExpanded) {
+                    await expandAllParagraphs(true);
+                } else {
+                    allParagraphs = [...problemParagraphs];
+                    displayReport();
+                }
+            } else {
+                throw new Error(data.error || '加載失敗');
+            }
+            return;
+        }
+
+        // Multi-volume batch quality check
+        const fetched = await Promise.all(taskIds.map(async (tid, idx) => {
+            const resp = await qcFetch(`${API_BASE}/quality-report/${encodeURIComponent(tid)}?mode=problems`);
+            handleAuthRedirect(resp);
+            const data = await parseJsonResponse(resp);
+            return { tid, volNum: idx + 1, data };
+        }));
+
+        let aggTotal = 0;
+        let aggProblem = 0;
+        let aggMissed = 0;
+        let aggAnomaly = 0;
+        let aggGlossary = 0;
+        let aggRetried = 0;
+        const combinedProblems = [];
+        const chapterSet = new Set();
+        bookMetaByTaskId.clear();
+
+        fetched.forEach(({ tid, volNum, data }) => {
+            if (!data || data.status !== 'success') return;
+            const rep = data.report || {};
+            const sum = rep.summary || {};
+            const fType = (data.file_type || rep.file_type || 'txt').toLowerCase();
+            const title = _extractCleanBookTitle(rep.output_file, tid, volNum);
+            bookMetaByTaskId.set(tid, { volNum, title, fileType: fType });
+
+            aggTotal += (data.total_items ?? rep.total_items ?? sum.total ?? 0);
+            aggProblem += (sum.problem_count ?? sum.low_quality_count ?? 0);
+            aggMissed += (sum.missed_count ?? 0);
+            aggAnomaly += (sum.anomaly_count ?? 0);
+            aggGlossary += (sum.glossary_count ?? 0);
+            aggRetried += ((rep.stats && rep.stats.retried) || 0);
+            (data.chapters || rep.chapters || []).forEach(c => chapterSet.add(c));
+
+            const probs = rep.all_paragraphs || rep.low_quality_paragraphs || [];
+            probs.forEach(p => {
+                combinedProblems.push(_normalizeReportParagraph(p, tid, volNum, title));
+            });
+        });
+
+        const lowPct = aggTotal > 0 ? (aggProblem / aggTotal) * 100 : 0;
+        reportFileType = 'zip';
+        allTotalItems = aggTotal;
+        reportChapters = Array.from(chapterSet);
+        qualityReport = {
+            file_type: 'zip',
+            stats: { retried: aggRetried },
+            summary: {
+                total: aggTotal,
+                problem_count: aggProblem,
+                low_quality_count: aggProblem,
+                missed_count: aggMissed,
+                anomaly_count: aggAnomaly,
+                glossary_count: aggGlossary,
+                low_quality_percent: lowPct
+            }
+        };
+        problemParagraphs = combinedProblems;
+        allSectionExpanded = false;
+        allParagraphs = [...problemParagraphs];
+        lastCheckedIndex = null;
+        updateUnsavedBanner();
+        displayReport();
     } catch (error) {
         console.error('加載質量報告失敗:', error);
         showToast(`加載失敗: ${error.message}`, 'error');
@@ -405,6 +518,29 @@ function _updateFilterCounts() {
     if (cGlossary) cGlossary.textContent = glossaryCount;
 }
 
+function _populateBookFilter() {
+    const sel = document.getElementById('qcBookFilter');
+    if (!sel) return;
+    if (!isMultiBookMode || bookMetaByTaskId.size <= 1) {
+        sel.style.display = 'none';
+        selectedBookTaskId = '';
+        return;
+    }
+    const prev = selectedBookTaskId;
+    sel.innerHTML = `<option value="">全部卷 (${bookMetaByTaskId.size} 卷)</option>` +
+        Array.from(bookMetaByTaskId.entries()).map(([tid, meta]) =>
+            `<option value="${escapeHtml(tid)}">第 ${meta.volNum} 卷 · ${escapeHtml(meta.title)}</option>`
+        ).join('');
+    sel.value = bookMetaByTaskId.has(prev) ? prev : '';
+    selectedBookTaskId = sel.value;
+    sel.style.display = 'inline-block';
+}
+
+function onBookFilterChange(tidVal) {
+    selectedBookTaskId = tidVal || '';
+    applyFilter(currentFilter);
+}
+
 function displayReport() {
     document.getElementById('loading').style.display = 'none';
 
@@ -423,6 +559,7 @@ function displayReport() {
     document.getElementById('actionBar').style.display = 'flex';
 
     _updateFilterCounts();
+    _populateBookFilter();
     _populateChapterFilter();
 
     const missedBtn = document.getElementById('batchRetryMissedBtn');
@@ -434,7 +571,9 @@ function displayReport() {
 
     const dlBtn = document.getElementById('downloadBtn');
     if (dlBtn) {
-        dlBtn.textContent = reportFileType === 'epub' ? '下載修訂後 EPUB' : '下載修訂後 TXT';
+        dlBtn.textContent = isMultiBookMode
+            ? `下載全部修訂後 ZIP (${taskIds.length} 卷)`
+            : (reportFileType === 'epub' ? '下載修訂後 EPUB' : '下載修訂後 TXT');
     }
 
     updateUnsavedBanner();
@@ -487,6 +626,10 @@ function applyFilter(filter) {
         filteredParagraphs = allParagraphs.filter(p => !_isProblemPara(p));
     }
 
+    if (selectedBookTaskId) {
+        filteredParagraphs = filteredParagraphs.filter(p => (p._taskId || taskId) === selectedBookTaskId);
+    }
+
     if (selectedChapter) {
         filteredParagraphs = filteredParagraphs.filter(p => p.chapter_href === selectedChapter);
     }
@@ -519,16 +662,30 @@ function _renderIssueBadges(para) {
     return badges.join('');
 }
 
-function _renderContextDrawerHtml(centerIndex) {
-    if (!expandedContextIndices.has(centerIndex)) return '';
-    const items = contextDrawerCache.get(centerIndex);
+function _escSelectorVal(val) {
+    return String(val).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function _escapeAttr(val) {
+    return escapeHtml(val).replace(/"/g, '&quot;');
+}
+
+function _renderContextDrawerHtml(para) {
+    const uid = (para && para._uid) || _makeParaUid((para && para._taskId) || taskId, para && para.index);
+    const centerIndex = para ? para.index : 0;
+    const ownerTaskId = (para && para._taskId) || taskId;
+    if (!expandedContextIndices.has(uid)) return '';
+    const items = contextDrawerCache.get(uid);
     if (!items) {
         return '<div class="qc-context-drawer"><div style="font-size:12px;color:var(--text-muted);">載入前後文中...</div></div>';
     }
     if (!items.length) {
         return '<div class="qc-context-drawer"><div style="font-size:12px;color:var(--text-muted);">無前後文資料</div></div>';
     }
-    const blockIndices = items.map(it => it.index).filter(idx => idx !== undefined && idx !== null);
+    const blockUids = items
+        .filter(it => it && it.index !== undefined && it.index !== null)
+        .map(it => _makeParaUid(ownerTaskId, it.index));
+    const blockUidsAttr = _escapeAttr(JSON.stringify(blockUids));
     const rowsHtml = items.map(it => {
         const isCurr = it.index === centerIndex;
         const ch = it.chapter_href ? ` · ${escapeHtml(it.chapter_href.split('/').pop() || it.chapter_href)}` : '';
@@ -547,7 +704,7 @@ function _renderContextDrawerHtml(centerIndex) {
         <div class="qc-context-drawer">
             <div class="qc-context-header">
                 <span>前後文預覽（±2 段）</span>
-                <button type="button" class="btn btn-secondary" style="padding:4px 10px;font-size:12px;" onclick="selectContextBlock(${JSON.stringify(blockIndices)})">選取此區間重譯</button>
+                <button type="button" class="btn btn-secondary" style="padding:4px 10px;font-size:12px;" onclick="selectContextBlock(${blockUidsAttr})">選取此區間重譯</button>
             </div>
             ${rowsHtml}
         </div>
@@ -578,11 +735,13 @@ function renderParagraphs() {
     }
 
     filteredParagraphs.forEach(para => {
+        const uid = para._uid || _makeParaUid(para._taskId || taskId, para.index);
+        const uidAttr = _escapeAttr(uid);
         const confidence = _normConf(para);
         const isProblem = _isProblemPara(para);
         const isSevere = isProblem && confidence < 0.80;
         const isWarning = isProblem && confidence >= 0.80;
-        const isSelected = selectedIndices.has(para.index);
+        const isSelected = selectedIndices.has(uid);
         const isDismissed = Boolean(para.dismissed);
 
         const item = document.createElement('div');
@@ -592,33 +751,38 @@ function renderParagraphs() {
             isDismissed ? 'dismissed-item' : '',
             isSelected ? 'selected' : ''
         ].filter(Boolean).join(' ');
+        item.dataset.uid = uid;
         item.dataset.index = para.index;
 
+        const bookBadgeHtml = isMultiBookMode
+            ? `<span class="chapter-tag" style="background: var(--accent-soft, #EFE6D8); color: var(--accent, #2F5241); font-weight: 600;" title="${_escapeAttr(para._bookTitle || '')}">第 ${para._volNum || 1} 卷 · ${escapeHtml(para._bookTitle || para._taskId || '')}</span>`
+            : '';
         const chapterLabel = para.chapter_href
-            ? `<span class="chapter-tag" title="${escapeHtml(para.chapter_href)}">${escapeHtml(para.chapter_href.split('/').pop() || para.chapter_href)}</span>`
+            ? `<span class="chapter-tag" title="${_escapeAttr(para.chapter_href)}">${escapeHtml(para.chapter_href.split('/').pop() || para.chapter_href)}</span>`
             : '';
         const issueBadges = _renderIssueBadges(para);
         const issueDetailHtml = (para.issues && para.issues.length > 0)
             ? `<div class="qc-issue-detail">${escapeHtml(para.issues.join('；'))}</div>`
             : '';
         const dismissBtnHtml = isProblem && !isDismissed
-            ? `<button type="button" class="btn-small btn-dismiss" data-action="dismiss" data-index="${para.index}">忽略此項</button>`
+            ? `<button type="button" class="btn-small btn-dismiss" data-action="dismiss" data-uid="${uidAttr}" data-index="${para.index}">忽略此項</button>`
             : (isDismissed
-                ? `<button type="button" class="btn-small btn-dismiss" data-action="undismiss" data-index="${para.index}">取消忽略</button>`
+                ? `<button type="button" class="btn-small btn-dismiss" data-action="undismiss" data-uid="${uidAttr}" data-index="${para.index}">取消忽略</button>`
                 : '');
-        const ctxOpen = expandedContextIndices.has(para.index);
-        const ctxBtnHtml = `<button type="button" class="btn-small btn-context" data-action="context" data-index="${para.index}">${ctxOpen ? '收起前後文' : '查看前後文'}</button>`;
-        const ctxDrawerHtml = _renderContextDrawerHtml(para.index);
-        const cardStatus = cardStatusMap.get(para.index);
+        const ctxOpen = expandedContextIndices.has(uid);
+        const ctxBtnHtml = `<button type="button" class="btn-small btn-context" data-action="context" data-uid="${uidAttr}" data-index="${para.index}">${ctxOpen ? '收起前後文' : '查看前後文'}</button>`;
+        const ctxDrawerHtml = _renderContextDrawerHtml(para);
+        const cardStatus = cardStatusMap.get(uid);
         const cardStatusCls = cardStatus
             ? (cardStatus.tone === 'loading' ? 'is-loading' : (cardStatus.tone === 'error' ? 'is-error' : 'is-success'))
             : '';
-        const cardStatusHtml = `<span class="qc-card-status ${cardStatusCls}" data-status-index="${para.index}" title="${cardStatus ? escapeHtml(cardStatus.text) : ''}" style="${cardStatus ? '' : 'display:none;'}">${cardStatus ? escapeHtml(cardStatus.text) : ''}</span>`;
+        const cardStatusHtml = `<span class="qc-card-status ${cardStatusCls}" data-status-uid="${uidAttr}" data-status-index="${para.index}" title="${cardStatus ? _escapeAttr(cardStatus.text) : ''}" style="${cardStatus ? '' : 'display:none;'}">${cardStatus ? escapeHtml(cardStatus.text) : ''}</span>`;
 
         item.innerHTML = `
             <div class="paragraph-header">
                 <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-                    <input type="checkbox" class="checkbox" data-index="${para.index}" ${isSelected ? 'checked' : ''}>
+                    <input type="checkbox" class="checkbox" data-uid="${uidAttr}" data-index="${para.index}" ${isSelected ? 'checked' : ''}>
+                    ${bookBadgeHtml}
                     <span class="paragraph-index">#${para.index + 1}</span>
                     ${chapterLabel}
                     ${issueBadges}
@@ -635,12 +799,12 @@ function renderParagraphs() {
                 </div>
                 <div class="text-box translation">
                     <label>譯文</label>
-                    <textarea data-index="${para.index}">${escapeHtml(para.text ?? para.translated_text ?? '')}</textarea>
+                    <textarea data-uid="${uidAttr}" data-index="${para.index}">${escapeHtml(para.text ?? para.translated_text ?? '')}</textarea>
                 </div>
             </div>
             <div class="paragraph-actions">
-                <button class="btn-small btn-retry" data-index="${para.index}">重新翻譯</button>
-                <button class="btn-small btn-save" data-index="${para.index}">暫存修訂</button>
+                <button class="btn-small btn-retry" data-uid="${uidAttr}" data-index="${para.index}">重新翻譯</button>
+                <button class="btn-small btn-save" data-uid="${uidAttr}" data-index="${para.index}">暫存修訂</button>
                 ${ctxBtnHtml}
                 ${dismissBtnHtml}
                 ${cardStatusHtml}
@@ -686,12 +850,12 @@ function setupEventListeners() {
         const target = e.target;
 
         if (target.classList.contains('checkbox')) {
-            const index = parseInt(target.dataset.index, 10);
+            const uid = target.dataset.uid || String(target.dataset.index || '');
             const shouldCheck = target.checked;
-            if (e.shiftKey && lastCheckedIndex !== null && lastCheckedIndex !== index) {
-                const visible = filteredParagraphs.map(p => p.index);
+            if (e.shiftKey && lastCheckedIndex !== null && lastCheckedIndex !== uid) {
+                const visible = filteredParagraphs.map(p => p._uid || _makeParaUid(p._taskId || taskId, p.index));
                 const startPos = visible.indexOf(lastCheckedIndex);
-                const endPos = visible.indexOf(index);
+                const endPos = visible.indexOf(uid);
                 if (startPos !== -1 && endPos !== -1) {
                     const [lo, hi] = startPos < endPos ? [startPos, endPos] : [endPos, startPos];
                     for (let i = lo; i <= hi; i++) {
@@ -703,53 +867,54 @@ function setupEventListeners() {
                     }
                 }
             } else if (shouldCheck) {
-                selectedIndices.add(index);
+                selectedIndices.add(uid);
             } else {
-                selectedIndices.delete(index);
+                selectedIndices.delete(uid);
             }
-            lastCheckedIndex = index;
+            lastCheckedIndex = uid;
             updateSelectedCount();
             renderParagraphs();
         }
 
         if (target.classList.contains('btn-retry')) {
-            const index = parseInt(target.dataset.index, 10);
-            await retryParagraph(index);
+            const uid = target.dataset.uid || String(target.dataset.index || '');
+            await retryParagraph(uid);
         }
 
         if (target.classList.contains('btn-save')) {
-            const index = parseInt(target.dataset.index, 10);
-            await saveParagraph(index);
+            const uid = target.dataset.uid || String(target.dataset.index || '');
+            await saveParagraph(uid);
         }
 
         if (target.dataset.action === 'context') {
-            const index = parseInt(target.dataset.index, 10);
-            await toggleContextDrawer(index);
+            const uid = target.dataset.uid || String(target.dataset.index || '');
+            await toggleContextDrawer(uid);
         }
 
         if (target.dataset.action === 'dismiss') {
-            const index = parseInt(target.dataset.index, 10);
-            await dismissParagraph(index, true);
+            const uid = target.dataset.uid || String(target.dataset.index || '');
+            await dismissParagraph(uid, true);
         }
 
         if (target.dataset.action === 'undismiss') {
-            const index = parseInt(target.dataset.index, 10);
-            await dismissParagraph(index, false);
+            const uid = target.dataset.uid || String(target.dataset.index || '');
+            await dismissParagraph(uid, false);
         }
     });
 
     document.getElementById('paragraphList').addEventListener('input', (e) => {
         const target = e.target;
-        if (target.tagName === 'TEXTAREA' && target.dataset.index !== undefined) {
-            const index = parseInt(target.dataset.index, 10);
-            const para = allParagraphs.find(p => p.index === index);
+        if (target.tagName === 'TEXTAREA' && (target.dataset.uid !== undefined || target.dataset.index !== undefined)) {
+            const uid = target.dataset.uid || String(target.dataset.index || '');
+            const para = _findParaByUid(uid);
             if (!para) return;
+            const paraUid = para._uid || uid;
             const newText = target.value;
             para.text = newText;
             para.translated_text = newText;
-            dirtyIndices.add(index);
-            dirtyOverrides.set(index, {
-                ...(dirtyOverrides.get(index) || {}),
+            dirtyIndices.add(paraUid);
+            dirtyOverrides.set(paraUid, {
+                ...(dirtyOverrides.get(paraUid) || {}),
                 text: newText,
                 translated_text: newText
             });
@@ -760,10 +925,11 @@ function setupEventListeners() {
 
 function toggleSelectAllVisible(checked) {
     filteredParagraphs.forEach(p => {
+        const uid = p._uid || _makeParaUid(p._taskId || taskId, p.index);
         if (checked) {
-            selectedIndices.add(p.index);
+            selectedIndices.add(uid);
         } else {
-            selectedIndices.delete(p.index);
+            selectedIndices.delete(uid);
         }
     });
     updateSelectedCount();
@@ -777,33 +943,43 @@ function updateSelectedCount() {
     document.getElementById('batchRetryBtn').disabled = count === 0;
     const selectAllCb = document.getElementById('selectAllVisibleCheckbox');
     if (selectAllCb) {
-        selectAllCb.checked = filteredParagraphs.length > 0 && filteredParagraphs.every(p => selectedIndices.has(p.index));
+        selectAllCb.checked = filteredParagraphs.length > 0 && filteredParagraphs.every(p => selectedIndices.has(p._uid || _makeParaUid(p._taskId || taskId, p.index)));
     }
     if (count === 0) {
         _qcSetResumeState(null);
     }
 }
 
-async function toggleContextDrawer(index) {
-    if (expandedContextIndices.has(index)) {
-        expandedContextIndices.delete(index);
+async function toggleContextDrawer(uidKey) {
+    const para = _findParaByUid(uidKey);
+    const uid = para ? para._uid : String(uidKey);
+    const targetTaskId = (para && para._taskId) || taskId;
+    const index = para ? para.index : parseInt(String(uid).split('::').pop(), 10);
+
+    if (expandedContextIndices.has(uid)) {
+        expandedContextIndices.delete(uid);
         renderParagraphs();
         return;
     }
-    expandedContextIndices.add(index);
-    if (!contextDrawerCache.has(index)) {
+    expandedContextIndices.add(uid);
+    if (!contextDrawerCache.has(uid)) {
         renderParagraphs();
         try {
             const resp = await qcFetch(
-                `${API_BASE}/quality-report/${encodeURIComponent(taskId)}/context?index=${encodeURIComponent(index)}&radius=2`
+                `${API_BASE}/quality-report/${encodeURIComponent(targetTaskId)}/context?index=${encodeURIComponent(index)}&radius=2`
             );
             handleAuthRedirect(resp);
             const data = await parseJsonResponse(resp);
             const items = data.items || [];
-            contextDrawerCache.set(index, items);
+            contextDrawerCache.set(uid, items);
             items.forEach(it => {
                 if (it && it.index !== undefined) {
-                    contextParagraphLookup.set(it.index, {
+                    const itemUid = _makeParaUid(targetTaskId, it.index);
+                    contextParagraphLookup.set(itemUid, {
+                        _uid: itemUid,
+                        _taskId: targetTaskId,
+                        _volNum: para ? para._volNum : 1,
+                        _bookTitle: para ? para._bookTitle : '',
                         index: it.index,
                         chapter_href: it.chapter_href,
                         original: it.source_text || '',
@@ -813,23 +989,28 @@ async function toggleContextDrawer(index) {
                 }
             });
         } catch (err) {
-            expandedContextIndices.delete(index);
+            expandedContextIndices.delete(uid);
             showToast(`無法載入前後文: ${err.message}`, 'error');
         }
     }
     renderParagraphs();
 }
 
-function selectContextBlock(indices) {
-    (indices || []).forEach(idx => selectedIndices.add(idx));
+function selectContextBlock(uids) {
+    (uids || []).forEach(u => selectedIndices.add(String(u)));
     updateSelectedCount();
     renderParagraphs();
-    showToast(`已選取 ${(indices || []).length} 段前後文加入重譯佇列`, 'info');
+    showToast(`已選取 ${(uids || []).length} 段前後文加入重譯佇列`, 'info');
 }
 
-async function dismissParagraph(index, dismissed = true) {
+async function dismissParagraph(uidKey, dismissed = true) {
+    const para = _findParaByUid(uidKey);
+    const uid = para ? para._uid : String(uidKey);
+    const targetTaskId = (para && para._taskId) || taskId;
+    const index = para ? para.index : parseInt(String(uid).split('::').pop(), 10);
+    const labelPrefix = (isMultiBookMode && para && para._volNum) ? `第 ${para._volNum} 卷 #${index + 1}` : `#${index + 1}`;
     try {
-        const resp = await qcFetch(`${API_BASE}/quality-report/${encodeURIComponent(taskId)}/dismiss`, {
+        const resp = await qcFetch(`${API_BASE}/quality-report/${encodeURIComponent(targetTaskId)}/dismiss`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ index, dismissed })
@@ -839,26 +1020,31 @@ async function dismissParagraph(index, dismissed = true) {
         if (data.status !== 'success') {
             throw new Error(data.error || '更新忽略狀態失敗');
         }
-        qualityReport.summary = data.summary || qualityReport.summary;
+        if (!isMultiBookMode) {
+            qualityReport.summary = data.summary || qualityReport.summary;
+        }
 
         const updateItemFlag = (arr) => {
-            const target = arr.find(p => p.index === index);
+            const target = arr.find(p => (p._uid || _makeParaUid(p._taskId || taskId, p.index)) === uid);
             if (target) target.dismissed = dismissed;
         };
         updateItemFlag(allParagraphs);
         updateItemFlag(problemParagraphs);
 
         if (dismissed) {
-            selectedIndices.delete(index);
-            lastDismissedUndo = index;
+            selectedIndices.delete(uid);
+            lastDismissedUndo = uid;
             const undoBanner = document.getElementById('qcUndoBanner');
             const undoText = document.getElementById('qcUndoText');
-            if (undoText) undoText.textContent = `已忽略段落 #${index + 1}（已從需校對統計中排除）`;
+            if (undoText) undoText.textContent = `已忽略段落 ${labelPrefix}（已從需校對統計中排除）`;
             if (undoBanner) undoBanner.style.display = 'flex';
-            showToast(`已忽略段落 #${index + 1}`, 'success');
+            showToast(`已忽略段落 ${labelPrefix}`, 'success');
         } else {
             _hideUndoBanner();
-            showToast(`已恢復顯示段落 #${index + 1}`, 'success');
+            showToast(`已恢復顯示段落 ${labelPrefix}`, 'success');
+        }
+        if (isMultiBookMode) {
+            _recomputeLiveReportSummary();
         }
         displayReport();
     } catch (err) {
@@ -868,18 +1054,24 @@ async function dismissParagraph(index, dismissed = true) {
 
 async function undoLastDismiss() {
     if (lastDismissedUndo === null || lastDismissedUndo === undefined) return;
-    const idx = lastDismissedUndo;
-    await dismissParagraph(idx, false);
+    const uid = lastDismissedUndo;
+    await dismissParagraph(uid, false);
 }
 
-async function fetchProjectGlossary() {
-    if (!taskId) return [];
+async function fetchProjectGlossary(targetTaskId = taskId) {
+    const tid = targetTaskId || taskId;
+    if (!tid) return [];
+    if (projectGlossaryCache.has(tid)) {
+        return projectGlossaryCache.get(tid);
+    }
     try {
         const token = window.ktaleFirebase ? await window.ktaleFirebase.getIdToken() : null;
         if (!token) return [];
-        const resp = await qcFetch(`${API_BASE}/projects/${encodeURIComponent(taskId)}/glossary`);
+        const resp = await qcFetch(`${API_BASE}/projects/${encodeURIComponent(tid)}/glossary`);
         const data = await parseJsonResponse(resp);
-        return data.glossary || [];
+        const list = data.glossary || [];
+        projectGlossaryCache.set(tid, list);
+        return list;
     } catch (e) {
         return [];
     }
@@ -962,13 +1154,14 @@ async function qcStopActiveTask() {
     }
 }
 
-function _setCardStatus(index, text, tone = 'loading') {
+function _setCardStatus(uidKey, text, tone = 'loading') {
+    const key = String(uidKey);
     if (text) {
-        cardStatusMap.set(index, { text, tone });
+        cardStatusMap.set(key, { text, tone });
     } else {
-        cardStatusMap.delete(index);
+        cardStatusMap.delete(key);
     }
-    const statusEl = document.querySelector(`.qc-card-status[data-status-index="${index}"]`);
+    const statusEl = document.querySelector(`.qc-card-status[data-status-uid="${_escSelectorVal(key)}"]`);
     if (statusEl) {
         statusEl.textContent = text || '';
         statusEl.title = text || '';
@@ -977,11 +1170,15 @@ function _setCardStatus(index, text, tone = 'loading') {
     }
 }
 
-function _getParagraphContext(index) {
+function _getParagraphContext(targetTaskId, index) {
+    const tid = targetTaskId || taskId;
     const ctx = [];
     for (let i = index - 3; i < index; i++) {
         if (i < 0) continue;
-        const p = allParagraphs.find(item => item.index === i) || contextParagraphLookup.get(i);
+        const itemUid = _makeParaUid(tid, i);
+        const p = allParagraphs.find(item => (item._uid || _makeParaUid(item._taskId || taskId, item.index)) === itemUid)
+            || contextParagraphLookup.get(itemUid)
+            || (!isMultiBookMode ? contextParagraphLookup.get(i) : null);
         const text = p ? (p.original || p.text || '') : '';
         if (text) ctx.push(text);
     }
@@ -1062,30 +1259,33 @@ function _recomputeLiveReportSummary() {
     _updateFilterCounts();
 }
 
-function _setCardRetryBusy(index, isBusy) {
-    const btn = document.querySelector(`.btn-retry[data-index="${index}"]`);
+function _setCardRetryBusy(uidKey, isBusy) {
+    const btn = document.querySelector(`.btn-retry[data-uid="${_escSelectorVal(String(uidKey))}"]`);
     if (btn) {
         btn.disabled = Boolean(isBusy);
         btn.textContent = isBusy ? '重譯中...' : '重新翻譯';
     }
 }
 
-async function retryParagraph(index) {
-    const para = allParagraphs.find(p => p.index === index);
+async function retryParagraph(uidKey) {
+    const para = _findParaByUid(uidKey);
     if (!para) return;
+    const uid = para._uid || _makeParaUid(para._taskId || taskId, para.index);
+    const targetTaskId = para._taskId || taskId;
+    const index = para.index;
 
     const controller = new AbortController();
     qcActiveTask = { taskId: null, controller, total: 1 };
     _qcSetStopState(true, 1);
-    _setCardRetryBusy(index, true);
-    _setCardStatus(index, '重譯中...', 'loading');
+    _setCardRetryBusy(uid, true);
+    _setCardStatus(uid, '重譯中...', 'loading');
 
     try {
         showToast(`正在重新翻譯 #${index + 1}...`, 'info');
 
         const headers = _buildRetryHeaders();
-        const context = _getParagraphContext(index);
-        const glossary = await fetchProjectGlossary();
+        const context = _getParagraphContext(targetTaskId, index);
+        const glossary = await fetchProjectGlossary(targetTaskId);
         const cfgPayload = _getQcLlmPayload();
 
         const response = await qcFetch(`${API_BASE}/retry-paragraph`, {
@@ -1110,8 +1310,8 @@ async function retryParagraph(index) {
             para.issue_types = Array.isArray(data.issue_types) ? data.issue_types : [];
             para.issues = Array.isArray(data.issues) ? data.issues : [];
             para.edited = true;
-            dirtyIndices.add(para.index);
-            dirtyOverrides.set(para.index, {
+            dirtyIndices.add(uid);
+            dirtyOverrides.set(uid, {
                 text: para.text,
                 translated_text: para.translated_text,
                 confidence: para.confidence,
@@ -1119,11 +1319,11 @@ async function retryParagraph(index) {
                 issues: para.issues,
                 edited: true
             });
-            const probTarget = problemParagraphs.find(p => p.index === para.index);
-            if (probTarget) Object.assign(probTarget, dirtyOverrides.get(para.index));
+            const probTarget = problemParagraphs.find(p => (p._uid || _makeParaUid(p._taskId || taskId, p.index)) === uid);
+            if (probTarget) Object.assign(probTarget, dirtyOverrides.get(uid));
 
-            _setCardStatus(index, '已更新', 'success');
-            const textarea = document.querySelector(`textarea[data-index="${index}"]`);
+            _setCardStatus(uid, '已更新', 'success');
+            const textarea = document.querySelector(`textarea[data-uid="${_escSelectorVal(uid)}"]`);
             if (textarea) textarea.value = data.translation;
 
             updateUnsavedBanner();
@@ -1134,14 +1334,14 @@ async function retryParagraph(index) {
         }
     } catch (error) {
         if (error && error.name === 'AbortError') {
-            _setCardStatus(index, '', 'loading');
+            _setCardStatus(uid, '', 'loading');
             _qcShowStoppedBanner(0, 1);
             return;
         }
-        _setCardStatus(index, '重譯失敗', 'error');
+        _setCardStatus(uid, '重譯失敗', 'error');
         showToast(`翻譯失敗: ${error.message}`, 'error');
     } finally {
-        _setCardRetryBusy(index, false);
+        _setCardRetryBusy(uid, false);
         _qcSetStopState(false);
     }
 }
@@ -1198,11 +1398,13 @@ async function stopBatchRetry() {
     }
 }
 
-function _applySubBatchTranslations(data, persisted) {
+function _applySubBatchTranslations(data, persisted, targetTaskId = taskId) {
+    const ownerTaskId = targetTaskId || taskId;
     const translations = Array.isArray(data.translations) ? data.translations : [];
     translations.forEach(trans => {
+        const transUid = _makeParaUid(ownerTaskId, trans.index);
         const updateTarget = (arr) => {
-            const target = arr.find(p => p.index === trans.index);
+            const target = arr.find(p => (p._taskId || taskId) === ownerTaskId && p.index === trans.index);
             if (!target) return;
             if (trans.ok !== false) {
                 target.text = trans.translation;
@@ -1217,13 +1419,13 @@ function _applySubBatchTranslations(data, persisted) {
         updateTarget(problemParagraphs);
 
         if (trans.ok !== false) {
-            selectedIndices.delete(trans.index);
+            selectedIndices.delete(transUid);
             if (persisted) {
-                dirtyIndices.delete(trans.index);
-                dirtyOverrides.delete(trans.index);
+                dirtyIndices.delete(transUid);
+                dirtyOverrides.delete(transUid);
             } else {
-                dirtyIndices.add(trans.index);
-                dirtyOverrides.set(trans.index, {
+                dirtyIndices.add(transUid);
+                dirtyOverrides.set(transUid, {
                     text: trans.translation,
                     translated_text: trans.translation,
                     confidence: trans.confidence,
@@ -1232,10 +1434,10 @@ function _applySubBatchTranslations(data, persisted) {
                     edited: true
                 });
             }
-            _setCardStatus(trans.index, persisted ? '已更新並保存' : '已更新', 'success');
+            _setCardStatus(transUid, persisted ? '已更新並保存' : '已更新', 'success');
         } else {
             const errDetail = String(trans.error || '').trim();
-            _setCardStatus(trans.index, errDetail ? `重譯失敗：${errDetail}` : '重譯失敗', 'error');
+            _setCardStatus(transUid, errDetail ? `重譯失敗：${errDetail}` : '重譯失敗', 'error');
         }
     });
     _recomputeLiveReportSummary();
@@ -1245,12 +1447,16 @@ function _applySubBatchTranslations(data, persisted) {
 }
 
 async function batchRetryMissed() {
-    const missedParas = problemParagraphs.filter(p => !p.dismissed && _isMissedType(p));
+    const missedParas = problemParagraphs.filter(p => {
+        if (p.dismissed || !_isMissedType(p)) return false;
+        if (selectedBookTaskId && (p._taskId || taskId) !== selectedBookTaskId) return false;
+        return true;
+    });
     if (!missedParas.length) {
         showToast('目前沒有待重譯的漏翻段落', 'info');
         return;
     }
-    selectedIndices = new Set(missedParas.map(p => p.index));
+    selectedIndices = new Set(missedParas.map(p => p._uid || _makeParaUid(p._taskId || taskId, p.index)));
     updateSelectedCount();
     await _runBatchRetryForIndices(Array.from(selectedIndices), true);
 }
@@ -1261,22 +1467,28 @@ async function batchRetry() {
     await _runBatchRetryForIndices(Array.from(selectedIndices), true);
 }
 
-async function _runBatchRetryForIndices(indices, autoPersist = true) {
-    const totalCount = indices.length;
+async function _runBatchRetryForIndices(uids, autoPersist = true) {
+    const totalCount = uids.length;
     if (!totalCount) return;
 
     qcBatchStopRequested = false;
     _qcSetResumeState(null);
 
     const headers = _buildRetryHeaders();
-    const glossary = await fetchProjectGlossary();
     const cfgPayload = _getQcLlmPayload();
-    const paragraphs = indices.map(index => {
-        const para = allParagraphs.find(p => p.index === index) || contextParagraphLookup.get(index);
+    const paragraphs = uids.map(uidKey => {
+        const keyStr = String(uidKey);
+        const para = _findParaByUid(keyStr) || contextParagraphLookup.get(keyStr);
+        const ownerTaskId = (para && para._taskId)
+            || (keyStr.includes('::') ? keyStr.split('::')[0] : taskId);
+        const index = para ? para.index : parseInt(keyStr.split('::').pop(), 10);
+        const uid = (para && para._uid) || _makeParaUid(ownerTaskId, index);
         return {
-            index: para ? para.index : index,
+            _uid: uid,
+            _taskId: ownerTaskId,
+            index,
             original: para ? (para.original || para.text || '') : '',
-            context: _getParagraphContext(para ? para.index : index)
+            context: _getParagraphContext(ownerTaskId, index)
         };
     });
 
@@ -1290,12 +1502,18 @@ async function _runBatchRetryForIndices(indices, autoPersist = true) {
     let failedCount = 0;
     let persistedAny = false;
     const failedDetails = [];
-    const completedParaIndices = new Set();
+    const completedParaUids = new Set();
     const concurrency = Math.min(3, qcNormalizeConcurrency(document.getElementById('qcConcurrency')?.value));
     const subBatches = [];
-    for (let offset = 0; offset < paragraphs.length; offset += QC_RETRY_SUB_BATCH_SIZE) {
-        subBatches.push(paragraphs.slice(offset, offset + QC_RETRY_SUB_BATCH_SIZE));
+    let currentSub = [];
+    for (const item of paragraphs) {
+        if (currentSub.length > 0 && (currentSub.length >= QC_RETRY_SUB_BATCH_SIZE || currentSub[0]._taskId !== item._taskId)) {
+            subBatches.push(currentSub);
+            currentSub = [];
+        }
+        currentSub.push(item);
     }
+    if (currentSub.length > 0) subBatches.push(currentSub);
 
     qcActiveBatchControllers.clear();
     _qcSetStopState(true, totalCount);
@@ -1315,6 +1533,9 @@ async function _runBatchRetryForIndices(indices, autoPersist = true) {
 
         const _sendSubBatchWithRetry = async (sub, subTaskId, controller) => {
             const retryBackoffs = [600, 1500];
+            const subOwnerTaskId = (sub[0] && sub[0]._taskId) || taskId;
+            const glossary = await fetchProjectGlossary(subOwnerTaskId);
+            const cleanSub = sub.map(({ index, original, context }) => ({ index, original, context }));
             let lastErr = null;
             for (let attempt = 0; attempt <= retryBackoffs.length; attempt++) {
                 if (qcBatchStopRequested || controller.signal.aborted) {
@@ -1329,11 +1550,11 @@ async function _runBatchRetryForIndices(indices, autoPersist = true) {
                         signal: controller.signal,
                         body: JSON.stringify({
                             task_id: `${subTaskId}_a${attempt}`,
-                            report_task_id: taskId,
-                            persist: Boolean(autoPersist && taskId),
+                            report_task_id: subOwnerTaskId,
+                            persist: Boolean(autoPersist && subOwnerTaskId),
                             batch_size: QC_RETRY_SUB_BATCH_SIZE,
                             concurrency: 1,
-                            paragraphs: sub,
+                            paragraphs: cleanSub,
                             glossary,
                             ...cfgPayload
                         })
@@ -1376,6 +1597,7 @@ async function _runBatchRetryForIndices(indices, autoPersist = true) {
                 handledByWorker++;
 
                 const sub = subBatches[batchIdx];
+                const subOwnerTaskId = (sub[0] && sub[0]._taskId) || taskId;
                 const subTaskId = `qc_sub_${Date.now()}_${batchIdx}`;
                 const controller = new AbortController();
                 qcActiveTask = { taskId: subTaskId, controller, total: totalCount };
@@ -1384,7 +1606,7 @@ async function _runBatchRetryForIndices(indices, autoPersist = true) {
                 const rangeLabel = sub.length === 1
                     ? `#${sub[0].index + 1}`
                     : `#${sub[0].index + 1}–#${sub[sub.length - 1].index + 1}`;
-                sub.forEach(p => _setCardStatus(p.index, '重譯中...', 'loading'));
+                sub.forEach(p => _setCardStatus(p._uid, '重譯中...', 'loading'));
                 _updateBatchProgressUI({
                     visible: true,
                     done: doneCount,
@@ -1410,25 +1632,27 @@ async function _runBatchRetryForIndices(indices, autoPersist = true) {
                     });
                     if (data.stopped) {
                         subTrans.forEach(t => {
-                            if (t && typeof t.index === 'number') completedParaIndices.add(t.index);
+                            if (t && typeof t.index === 'number') {
+                                completedParaUids.add(_makeParaUid(subOwnerTaskId, t.index));
+                            }
                         });
                         qcBatchStopRequested = true;
                     } else {
-                        sub.forEach(p => completedParaIndices.add(p.index));
+                        sub.forEach(p => completedParaUids.add(p._uid));
                     }
                     if (data.persisted) persistedAny = true;
 
-                    _applySubBatchTranslations(data, Boolean(data.persisted));
+                    _applySubBatchTranslations(data, Boolean(data.persisted), subOwnerTaskId);
                 } catch (subErr) {
                     if (subErr && subErr.name === 'AbortError') {
-                        sub.forEach(p => _setCardStatus(p.index, '', 'loading'));
+                        sub.forEach(p => _setCardStatus(p._uid, '', 'loading'));
                         qcBatchStopRequested = true;
                         break;
                     }
                     const errMsg = (subErr && subErr.message) ? subErr.message : '請求失敗';
                     sub.forEach(p => {
-                        _setCardStatus(p.index, `重譯失敗：${errMsg}`, 'error');
-                        completedParaIndices.add(p.index);
+                        _setCardStatus(p._uid, `重譯失敗：${errMsg}`, 'error');
+                        completedParaUids.add(p._uid);
                         failedDetails.push(`#${p.index + 1}: ${errMsg}`);
                     });
                     failedCount += sub.length;
@@ -1455,8 +1679,8 @@ async function _runBatchRetryForIndices(indices, autoPersist = true) {
 
         if (qcBatchStopRequested) {
             const remainingIndices = paragraphs
-                .filter(p => !completedParaIndices.has(p.index))
-                .map(p => p.index);
+                .filter(p => !completedParaUids.has(p._uid))
+                .map(p => p._uid);
             if (remainingIndices.length > 0) {
                 _qcSetResumeState({
                     taskId: `qc_resume_${Date.now()}`,
@@ -1552,8 +1776,10 @@ async function qcResumeStoppedTask() {
     }
 }
 
-async function saveParagraph(index) {
-    const textarea = document.querySelector(`textarea[data-index="${index}"]`);
+async function saveParagraph(uidKey) {
+    const para = _findParaByUid(uidKey);
+    const uid = para ? para._uid : String(uidKey);
+    const textarea = document.querySelector(`textarea[data-uid="${_escSelectorVal(uid)}"]`);
     if (!textarea) return;
 
     const newText = textarea.value.trim();
@@ -1562,7 +1788,6 @@ async function saveParagraph(index) {
         return;
     }
 
-    const para = allParagraphs.find(p => p.index === index);
     if (para) {
         para.text = newText;
         para.translated_text = newText;
@@ -1570,8 +1795,8 @@ async function saveParagraph(index) {
         para.issue_types = [];
         para.issues = [];
         para.edited = true;
-        dirtyIndices.add(para.index);
-        dirtyOverrides.set(para.index, {
+        dirtyIndices.add(uid);
+        dirtyOverrides.set(uid, {
             text: para.text,
             translated_text: para.translated_text,
             confidence: para.confidence,
@@ -1590,32 +1815,53 @@ async function saveAll() {
     try {
         showToast('正在保存修改...', 'info');
 
-        const targets = dirtyIndices.size > 0
-            ? Array.from(dirtyIndices).map(idx => {
-                const ov = dirtyOverrides.get(idx);
-                const found = allParagraphs.find(p => p.index === idx) || problemParagraphs.find(p => p.index === idx);
-                return { index: idx, text: (ov && ov.text) || (found && found.text) || '' };
-            }).filter(p => p.text)
-            : allParagraphs.map(p => ({ index: p.index, text: p.text }));
-
-        const response = await qcFetch(`${API_BASE}/update-translation`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                task_id: taskId,
-                paragraphs: targets
-            })
-        });
-
-        handleAuthRedirect(response);
-        const data = await parseJsonResponse(response);
-
-        if (data.status === 'success') {
-            showToast('全部修改已保存', 'success');
-            await loadQualityReport();
+        const targetsByTask = new Map();
+        if (dirtyIndices.size > 0) {
+            Array.from(dirtyIndices).forEach(uidKey => {
+                const keyStr = String(uidKey);
+                const ov = dirtyOverrides.get(keyStr);
+                const found = _findParaByUid(keyStr);
+                const tid = (found && found._taskId)
+                    || (keyStr.includes('::') ? keyStr.split('::')[0] : taskId);
+                const idx = found ? found.index : parseInt(keyStr.split('::').pop(), 10);
+                const text = (ov && ov.text) || (found && found.text) || '';
+                if (!tid || !text || Number.isNaN(idx)) return;
+                if (!targetsByTask.has(tid)) targetsByTask.set(tid, []);
+                targetsByTask.get(tid).push({ index: idx, text });
+            });
         } else {
-            throw new Error(data.error || '保存失敗');
+            allParagraphs.forEach(p => {
+                const tid = p._taskId || taskId;
+                if (!tid || !p.text) return;
+                if (!targetsByTask.has(tid)) targetsByTask.set(tid, []);
+                targetsByTask.get(tid).push({ index: p.index, text: p.text });
+            });
         }
+
+        if (targetsByTask.size === 0) {
+            showToast('沒有需要保存的修改', 'info');
+            return;
+        }
+
+        for (const [tid, targets] of targetsByTask.entries()) {
+            const response = await qcFetch(`${API_BASE}/update-translation`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    task_id: tid,
+                    paragraphs: targets
+                })
+            });
+
+            handleAuthRedirect(response);
+            const data = await parseJsonResponse(response);
+            if (data.status !== 'success') {
+                throw new Error(data.error || '保存失敗');
+            }
+        }
+
+        showToast('全部修改已保存', 'success');
+        await loadQualityReport();
     } catch (error) {
         showToast(`保存失敗: ${error.message}`, 'error');
     }
@@ -1641,14 +1887,28 @@ function _parseContentDispositionFilename(disp, fallbackName) {
 
 async function downloadFile() {
     try {
-        const response = await qcFetch(`${API_BASE}/download-result/${encodeURIComponent(taskId)}`);
+        let response;
+        let fallbackName;
+        if (isMultiBookMode) {
+            response = await qcFetch(`${API_BASE}/download-batch-zip`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    task_ids: taskIds,
+                    archive_name: 'translated_volumes'
+                })
+            });
+            fallbackName = 'translated_volumes.zh.zip';
+        } else {
+            response = await qcFetch(`${API_BASE}/download-result/${encodeURIComponent(taskId)}`);
+            fallbackName = reportFileType === 'epub' ? 'translated_novel.zh.epub' : 'translated_novel.zh.txt';
+        }
         handleAuthRedirect(response);
         if (!response.ok) {
             await parseJsonResponse(response);
         }
         const blob = await response.blob();
         const disp = response.headers.get('Content-Disposition') || '';
-        const fallbackName = reportFileType === 'epub' ? 'translated_novel.zh.epub' : 'translated_novel.zh.txt';
         const filename = _parseContentDispositionFilename(disp, fallbackName);
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');

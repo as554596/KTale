@@ -528,6 +528,7 @@ def _resume_in_memory_or_project_task(task_id, data=None):
                 batch_size=data.get('batch_size', params.get('batch_size', 3000)),
                 user_uid=caller_uid,
                 project_id=params.get('project_id'),
+                project_ids=params.get('project_ids'),
                 resume=True,
             )
             return jsonify({
@@ -555,6 +556,7 @@ def _resume_in_memory_or_project_task(task_id, data=None):
                 batch_size=data.get('batch_size', params.get('batch_size', 10)),
                 user_uid=caller_uid,
                 project_id=params.get('project_id'),
+                project_ids=params.get('project_ids'),
                 resume=True,
             )
             return jsonify({

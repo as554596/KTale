@@ -28,6 +28,25 @@ def _parse_pos_int(val, default, min_val=1):
         return default
 
 
+def _sync_glossary_to_projects(user_uid, primary_project_id, project_ids, entries):
+    """Persist shared glossary to the primary project and all additional authorized projects in a batch."""
+    if not user_uid or not entries:
+        return []
+    targets = []
+    seen = set()
+    for pid in [primary_project_id, *(project_ids or [])]:
+        p = str(pid or '').strip()
+        if p and p not in seen:
+            seen.add(p)
+            targets.append(p)
+    synced = []
+    for pid in targets:
+        if db.check_project_ownership(pid, user_uid) == 'ok':
+            db.save_glossary(user_uid, pid, entries, replace=True)
+            synced.append(pid)
+    return synced
+
+
 def _start_extract_task(
     task_id,
     files,
@@ -40,6 +59,7 @@ def _start_extract_task(
     batch_size=3000,
     user_uid=None,
     project_id=None,
+    project_ids=None,
     resume=False,
 ):
     """Launch or resume a glossary extraction task preserving chunk checkpoints."""
@@ -78,6 +98,7 @@ def _start_extract_task(
         'params': {
             'files': list(files),
             'project_id': project_id,
+            'project_ids': list(project_ids or []),
             'custom_prompt': custom_prompt,
             'output_language': norm_lang,
             'concurrency': concurrency,
@@ -121,7 +142,7 @@ def _start_extract_task(
             )
 
             if user_uid and glossary:
-                db.save_glossary(user_uid, project_id, glossary, replace=True)
+                _sync_glossary_to_projects(user_uid, project_id, project_ids, glossary)
 
             if cancel_event.is_set():
                 prev_prog = tasks[task_id].get('progress') or {}
@@ -234,6 +255,7 @@ def extract_glossary():
         batch_size=batch_size,
         user_uid=user_uid,
         project_id=project_id,
+        project_ids=data.get('project_ids') or [],
         resume=False,
     )
 
@@ -299,6 +321,7 @@ def _start_review_task(
     batch_size=10,
     user_uid=None,
     project_id=None,
+    project_ids=None,
     resume=False,
     source_files=None,
 ):
@@ -342,6 +365,7 @@ def _start_review_task(
             'concurrency': concurrency,
             'batch_size': batch_size,
             'project_id': project_id,
+            'project_ids': list(project_ids or []),
             'source_files': list(source_files or []),
         },
         'checkpoint': checkpoint,
@@ -423,7 +447,7 @@ def _start_review_task(
             drop_suggested_count = sum(1 for t in final_glossary if t.get('review_action') == 'drop')
 
             if user_uid and final_glossary:
-                db.save_glossary(user_uid, project_id, final_glossary, replace=True)
+                _sync_glossary_to_projects(user_uid, project_id, project_ids, final_glossary)
 
             if cancel_event.is_set():
                 prev_prog = tasks[task_id].get('progress') or {}
@@ -538,6 +562,7 @@ def review_glossary():
         batch_size=batch_size,
         user_uid=user_uid,
         project_id=project_id,
+        project_ids=data.get('project_ids') or [],
         resume=False,
         source_files=source_files,
     )
@@ -577,8 +602,8 @@ def recount_glossary_route():
             file_paths = [saved_path]
 
     recounted = _enrich_glossary_contexts(glossary, file_paths)
-    if user_uid and project_id and recounted:
-        db.save_glossary(user_uid, project_id, recounted, replace=True)
+    if user_uid and recounted:
+        _sync_glossary_to_projects(user_uid, project_id, data.get('project_ids') or [], recounted)
 
     return jsonify({
         'status': 'success',

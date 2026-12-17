@@ -3,8 +3,10 @@
 import os
 from pathlib import Path
 import re
+import tempfile
+import zipfile
 
-from flask import Blueprint, g, jsonify, request, send_file
+from flask import Blueprint, after_this_request, g, jsonify, request, send_file
 from werkzeug.utils import secure_filename
 
 import auth
@@ -176,6 +178,137 @@ def download_result(task_id):
     )
 
 
+def _locate_downloadable_result(task_id: str, user_uid):
+    """Resolve (filepath, clean_zh_download_name, error_response_tuple_or_None) for one task/project."""
+    result_file = None
+    source_name = None
+    if task_id in tasks:
+        owner = tasks[task_id].get('user_uid')
+        if owner is not None:
+            if not user_uid:
+                return None, None, (jsonify({'status': 'error', 'error': 'Unauthorized'}), 401)
+            if owner != user_uid:
+                return None, None, (jsonify({'status': 'error', 'error': '無權訪問該任務'}), 403)
+        result_file = tasks[task_id].get('result_file')
+        source_name = (
+            tasks[task_id].get('original_filename')
+            or tasks[task_id].get('title')
+            or (Path(tasks[task_id]['file_path']).name if tasks[task_id].get('file_path') else None)
+        )
+    if user_uid:
+        ownership = db.check_project_ownership(task_id, user_uid)
+        if ownership == 'forbidden':
+            return None, None, (jsonify({'status': 'error', 'error': '無權訪問該專案'}), 403)
+        project = db.get_project(task_id, user_uid=user_uid)
+        if project:
+            meta = project.get('meta') or {}
+            preferred_name = (
+                project.get('original_filename')
+                or project.get('title')
+                or meta.get('original_filename')
+                or meta.get('title')
+                or project.get('filename')
+            )
+            if preferred_name:
+                source_name = preferred_name
+            if not result_file:
+                result_file = meta.get('result_file')
+
+    if not result_file:
+        return None, None, (jsonify({'status': 'error', 'error': '找不到翻譯文件'}), 404)
+
+    filepath = Path(result_file)
+    if not _is_safe_download_path(filepath) or not filepath.exists():
+        return None, None, (jsonify({'status': 'error', 'error': '文件不存在'}), 404)
+
+    dl_name = _build_zh_download_filename(source_name or filepath.name, filepath)
+    return filepath, dl_name, None
+
+
+@projects_bp.route('/api/download-batch-zip', methods=['GET', 'POST'])
+def download_batch_zip():
+    """Package multiple translated volumes into a single ZIP with clean `<title>.zh.<ext>` names."""
+    user_uid = g.current_user['uid'] if g.current_user else None
+    if request.method == 'POST':
+        data = request.get_json(silent=True) or {}
+        raw_ids = data.get('task_ids') or []
+        archive_raw = data.get('archive_name') or 'translated_volumes'
+    else:
+        raw_param = request.args.get('task_ids') or ''
+        raw_ids = [s.strip() for s in raw_param.split(',') if s.strip()]
+        archive_raw = request.args.get('archive_name') or 'translated_volumes'
+
+    task_ids = []
+    seen_ids = set()
+    for tid in raw_ids:
+        t = str(tid or '').strip()
+        if t and t not in seen_ids:
+            seen_ids.add(t)
+            task_ids.append(t)
+
+    if not task_ids:
+        return jsonify({'status': 'error', 'error': '缺少 task_ids 參數'}), 400
+
+    resolved_items = []
+    used_arc_names = {}
+    for tid in task_ids:
+        filepath, dl_name, err_resp = _locate_downloadable_result(tid, user_uid)
+        if err_resp is not None:
+            resp_obj, code = err_resp
+            if code in (401, 403):
+                return resp_obj, code
+            continue
+        arc_name = dl_name
+        if arc_name in used_arc_names:
+            used_arc_names[arc_name] += 1
+            p_name = Path(arc_name)
+            stem = p_name.stem[:-3] if p_name.stem.lower().endswith('.zh') else p_name.stem
+            zh_tag = '.zh' if p_name.stem.lower().endswith('.zh') else ''
+            arc_name = f"{stem} ({used_arc_names[dl_name]}){zh_tag}{p_name.suffix}"
+        else:
+            used_arc_names[arc_name] = 1
+        resolved_items.append((filepath, arc_name))
+
+    if not resolved_items:
+        return jsonify({'status': 'error', 'error': '找不到可下載的翻譯文件'}), 404
+
+    fd, tmp_zip_path = tempfile.mkstemp(suffix='.zip')
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(tmp_zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            for filepath, arc_name in resolved_items:
+                zf.write(str(filepath), arcname=arc_name)
+    except Exception as exc:
+        if os.path.exists(tmp_zip_path):
+            try:
+                os.remove(tmp_zip_path)
+            except OSError:
+                pass
+        return jsonify({'status': 'error', 'error': f'打包 ZIP 失敗: {exc}'}), 500
+
+    @after_this_request
+    def _cleanup_tmp_zip(response):
+        try:
+            if os.path.exists(tmp_zip_path):
+                os.remove(tmp_zip_path)
+        except OSError:
+            pass
+        return response
+
+    clean_archive = re.sub(r'[\\/:*?"<>|]+', '_', str(archive_raw or '').strip()) or 'translated_volumes'
+    if clean_archive.lower().endswith('.zip'):
+        clean_archive = clean_archive[:-4]
+    if not clean_archive.lower().endswith('.zh'):
+        clean_archive = f"{clean_archive}.zh"
+
+    return send_file(
+        tmp_zip_path,
+        mimetype='application/zip',
+        as_attachment=True,
+        download_name=f"{clean_archive}.zip",
+    )
+
+
 @projects_bp.route('/api/projects', methods=['GET'])
 def api_list_projects():
     projects = db.list_projects(g.current_user['uid'])
@@ -334,8 +467,15 @@ def api_project_glossary(project_id):
     data = request.get_json(silent=True) or {}
     entries = data.get('glossary', [])
     saved = db.save_glossary(user_uid, project_id, entries, replace=True)
+    extra_ids = [str(pid).strip() for pid in (data.get('project_ids') or []) if str(pid or '').strip() and str(pid).strip() != str(project_id)]
+    synced_ids = [project_id]
+    for extra_pid in extra_ids:
+        if db.check_project_ownership(extra_pid, user_uid) == 'ok':
+            db.save_glossary(user_uid, extra_pid, entries, replace=True)
+            synced_ids.append(extra_pid)
     return jsonify({
         'status': 'success',
         'glossary': db.to_translator_glossary(saved),
         'count': len(saved),
+        'synced_project_ids': synced_ids,
     })
