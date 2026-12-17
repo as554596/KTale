@@ -234,6 +234,8 @@
                 <button type="button" class="btn btn-primary" id="batchRetryMissedBtn" onclick="batchRetryMissed()">批次重譯漏翻段落</button>
                 <button class="btn btn-primary" id="batchRetryBtn" disabled>批量重譯選中段落</button>
                 <button type="button" class="btn btn-secondary" id="aiReviewBtn" onclick="startAiReview()">AI 複核建議</button>
+                <button type="button" class="btn btn-secondary" id="rescanReportBtn" onclick="rescanQualityReport()">重新掃描規則</button>
+                <button type="button" class="btn btn-secondary" id="repairEpubBtn" onclick="repairBrokenEpub()" style="display: none;">修復 EPUB 檔頭 (0 Token)</button>
                 <button type="button" class="btn btn-primary" id="resumeQcBtn" style="display: none;" onclick="qcResumeStoppedTask()">繼續檢查</button>
                 <button class="btn btn-stop" id="stopQcBtn" style="display: none;" onclick="qcStopActiveTask()" disabled>停止</button>
                 <button class="btn btn-secondary" id="saveAllBtn">保存全部修改</button>

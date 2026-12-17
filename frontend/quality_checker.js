@@ -692,6 +692,13 @@ function displayReport() {
             : (reportFileType === 'epub' ? '下載修訂後 EPUB' : '下載修訂後 TXT');
     }
 
+    const repairBtn = document.getElementById('repairEpubBtn');
+    if (repairBtn) {
+        const hasEpub = reportFileType === 'epub'
+            || Array.from(bookMetaByTaskId.values()).some(m => m && m.fileType === 'epub');
+        repairBtn.style.display = hasEpub ? 'inline-flex' : 'none';
+    }
+
     updateUnsavedBanner();
     _updateAllToggleButtons();
     applyFilter(currentFilter);
@@ -2949,5 +2956,81 @@ async function acceptAllAiSuggestions() {
         showToast(`已套用 ${pendingUids.length} 筆 AI 建議`, 'success');
     } catch (err) {
         showToast(`批量套用失敗: ${err.message}`, 'error');
+    }
+}
+
+async function rescanQualityReport() {
+    const btn = document.getElementById('rescanReportBtn');
+    const targets = isMultiBookMode ? [...taskIds] : [taskId];
+    if (!targets.length) return;
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = '重新掃描中...';
+    }
+    try {
+        let totalProblems = 0;
+        for (const tid of targets) {
+            const resp = await qcFetch(`${API_BASE}/quality-report/${encodeURIComponent(tid)}/rescan`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+            });
+            handleAuthRedirect(resp);
+            const data = await parseJsonResponse(resp);
+            if (!resp.ok || data.status !== 'success') {
+                throw new Error(data.error || '重新掃描失敗');
+            }
+            totalProblems += Number((data.summary && data.summary.problem_count) || 0);
+        }
+        await loadQualityReport(false);
+        showToast(`重新掃描完成，目前偵測到 ${totalProblems} 筆需關注段落`, 'success');
+    } catch (err) {
+        showToast(`重新掃描失敗: ${err.message}`, 'error');
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = '重新掃描規則';
+        }
+    }
+}
+
+async function repairBrokenEpub() {
+    const targets = (isMultiBookMode ? [...taskIds] : [taskId]).filter(tid => {
+        const meta = bookMetaByTaskId.get(tid);
+        return (meta && meta.fileType === 'epub') || reportFileType === 'epub';
+    });
+    if (!targets.length) {
+        showToast('目前沒有可修復的 EPUB 專案', 'error');
+        return;
+    }
+    const btn = document.getElementById('repairEpubBtn');
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = '修復重建中...';
+    }
+    try {
+        let repairedCount = 0;
+        let matchedTotal = 0;
+        for (const tid of targets) {
+            const resp = await qcFetch(`${API_BASE}/quality-report/${encodeURIComponent(tid)}/repair-epub`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+            });
+            handleAuthRedirect(resp);
+            const data = await parseJsonResponse(resp);
+            if (!resp.ok || data.status !== 'success') {
+                throw new Error(data.error || 'EPUB 修復失敗');
+            }
+            repairedCount += 1;
+            matchedTotal += Number(data.matched_translations || 0);
+        }
+        await loadQualityReport(false);
+        showToast(`已無損修復 ${repairedCount} 卷 EPUB 檔頭（套用 ${matchedTotal} 段已存譯文，0 Token）並重掃完畢`, 'success');
+    } catch (err) {
+        showToast(`EPUB 修復失敗: ${err.message}`, 'error');
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = '修復 EPUB 檔頭 (0 Token)';
+        }
     }
 }

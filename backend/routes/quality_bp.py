@@ -363,6 +363,248 @@ def get_quality_report(task_id):
     return jsonify({'status': 'error', 'error': '質量報告不存在'}), 404
 
 
+def _rescan_task_report(ctx, task_id):
+    """Rebuild or rescore a task's quality report using latest rules while keeping dismissed/edited flags."""
+    user_uid = ctx['user_uid']
+    task = ctx['task']
+    project = ctx['project']
+    file_path = ctx['file_path']
+    result_file = ctx['result_file']
+    file_type = ctx['file_type']
+    report_path = ctx['report_path']
+
+    prev_report = {}
+    if report_path and os.path.exists(report_path):
+        try:
+            with open(report_path, 'r', encoding='utf-8') as f:
+                prev_report = json.load(f) or {}
+        except Exception:
+            prev_report = {}
+
+    old_dismissed = {
+        p.get('index'): bool(p.get('dismissed', False))
+        for p in (prev_report.get('all_paragraphs') or prev_report.get('items') or [])
+        if p.get('index') is not None
+    }
+    old_edited = {
+        p.get('index'): bool(p.get('edited', False))
+        for p in (prev_report.get('all_paragraphs') or prev_report.get('items') or [])
+        if p.get('index') is not None
+    }
+    old_ai_suggestions = prev_report.get('ai_suggestions') or {}
+
+    proj_glossary = []
+    if user_uid and project:
+        proj_glossary = db.to_translator_glossary(db.get_glossary(user_uid, task_id))
+    elif task:
+        proj_glossary = (task.get('params') or {}).get('glossary') or []
+
+    src_lang = (project or {}).get('source_lang', 'ko')
+    tgt_lang = (project or {}).get('target_lang', 'zh')
+    resolved_type = (prev_report.get('file_type') or file_type or 'txt').lower()
+    candidate_out = result_file or (f"{Path(file_path).with_suffix('')}_translated.epub" if (file_path and resolved_type == 'epub') else '')
+
+    fresh = None
+    target_report_path = report_path
+    if (
+        resolved_type == 'epub'
+        and file_path
+        and candidate_out
+        and os.path.exists(file_path)
+        and os.path.exists(candidate_out)
+        and zipfile.is_zipfile(file_path)
+        and zipfile.is_zipfile(candidate_out)
+    ):
+        target_report_path = report_path or f"{Path(candidate_out).with_suffix('')}_quality_report.json"
+        fresh = _maybe_generate_epub_report(
+            source_path=file_path,
+            output_path=candidate_out,
+            glossary=proj_glossary,
+            stats=prev_report.get('stats') or ((task or {}).get('stats') if task else None) or ((project or {}).get('meta', {}).get('stats') if project else {}),
+            source_lang=src_lang,
+            target_lang=tgt_lang,
+        )
+
+    if fresh is None:
+        from quality.epub_quality_report import build_quality_report_v2
+        items = prev_report.get('all_paragraphs') or prev_report.get('items') or []
+        if not items and user_uid:
+            chunks = db.get_chunks(task_id, user_uid=user_uid)
+            items = [
+                {'index': c['chunk_idx'], 'source_text': c['source_text'], 'translated_text': c['translated_text']}
+                for c in chunks
+            ]
+        if not items:
+            return None, '找不到可重新掃描的段落資料'
+        fresh = build_quality_report_v2(
+            items,
+            file_type=resolved_type,
+            output_file=result_file or prev_report.get('output_file') or '',
+            stats=prev_report.get('stats') or ((project or {}).get('meta', {}).get('stats') if project else {}),
+            glossary=proj_glossary,
+            source_lang=src_lang,
+            target_lang=tgt_lang,
+            rescore=True,
+        )
+
+    if old_dismissed or old_edited:
+        for p in fresh.get('all_paragraphs', []):
+            ix = p.get('index')
+            if old_dismissed.get(ix):
+                p['dismissed'] = True
+            if old_edited.get(ix):
+                p['edited'] = True
+        from quality.epub_quality_report import compute_report_summary_and_chapters
+        s, probs, chs = compute_report_summary_and_chapters(fresh.get('all_paragraphs', []))
+        fresh['summary'] = s
+        fresh['low_quality_paragraphs'] = probs
+        fresh['chapters'] = chs
+
+    if old_ai_suggestions:
+        fresh['ai_suggestions'] = old_ai_suggestions
+
+    if target_report_path:
+        _atomic_write_json(target_report_path, fresh)
+
+    return fresh, None
+
+
+@quality_bp.route('/api/quality-report/<task_id>/rescan', methods=['POST'])
+def rescan_quality_report(task_id):
+    """Re-run quality scoring rules (including adjacent duplicate/alignment checks) without calling any LLM."""
+    ctx, err_resp = _authorize_and_locate_report(task_id)
+    if err_resp:
+        return err_resp
+    if ctx['status'] not in ('completed', 'stopped'):
+        return jsonify({'status': 'error', 'error': '任務尚未完成'}), 400
+
+    fresh, err = _rescan_task_report(ctx, task_id)
+    if err or fresh is None:
+        return jsonify({'status': 'error', 'error': err or '重新掃描失敗'}), 400
+    return jsonify({
+        'status': 'success',
+        'summary': fresh.get('summary', {}),
+        'total_items': len(fresh.get('all_paragraphs') or []),
+    })
+
+
+@quality_bp.route('/api/quality-report/<task_id>/repair-epub', methods=['POST'])
+def repair_translated_epub(task_id):
+    """Zero-token EPUB repair: rebuild clean EPUB from original source using cached DB/report translations."""
+    ctx, err_resp = _authorize_and_locate_report(task_id)
+    if err_resp:
+        return err_resp
+
+    user_uid = ctx['user_uid']
+    project = ctx['project']
+    task = ctx['task']
+    file_path = ctx['file_path']
+    result_file = ctx['result_file']
+    file_type = (ctx['file_type'] or '').lower()
+    report_path = ctx['report_path']
+
+    if file_type != 'epub':
+        return jsonify({'status': 'error', 'error': '僅 EPUB 專案支援檔案修復'}), 400
+    if not file_path or not os.path.exists(file_path) or not zipfile.is_zipfile(file_path):
+        return jsonify({'status': 'error', 'error': '找不到原始韓文 EPUB 檔案，無法重建乾淨檔頭'}), 404
+
+    trans_by_hash = {}
+    if user_uid:
+        try:
+            for row in db.get_chunks(task_id, user_uid=user_uid):
+                src = str(row.get('source_text') or '').strip()
+                dst = str(row.get('translated_text') or '').strip()
+                if src and dst and row.get('status') == 'completed':
+                    if src.startswith('<?xml') or src.startswith('<!DOCTYPE') or src.startswith('html PUBLIC'):
+                        continue
+                    trans_by_hash[db.compute_source_hash(src)] = dst
+        except Exception as e:
+            print(f"[Repair EPUB] DB lookup skipped: {e}")
+
+    if report_path and os.path.exists(report_path):
+        try:
+            with open(report_path, 'r', encoding='utf-8') as f:
+                rep_data = json.load(f) or {}
+            for p in (rep_data.get('all_paragraphs') or []):
+                src = str(p.get('source_text') or p.get('original') or '').strip()
+                dst = str(p.get('translated_text') or p.get('text') or '').strip()
+                if src and dst and dst != src:
+                    trans_by_hash[db.compute_source_hash(src)] = dst
+        except Exception:
+            pass
+
+    if result_file and os.path.exists(result_file) and zipfile.is_zipfile(result_file):
+        try:
+            from quality.epub_quality_report import _extract_epub_nodes
+            src_body = _extract_epub_nodes(file_path)
+            dst_body = _extract_epub_nodes(result_file)
+            dst_map = {(n['chapter_href'], n['node_index']): n['text'] for n in dst_body}
+            for snode in src_body:
+                stext = str(snode.get('text') or '').strip()
+                dtext = str(dst_map.get((snode['chapter_href'], snode['node_index'])) or '').strip()
+                if stext and dtext and dtext != stext:
+                    h = db.compute_source_hash(stext)
+                    if h not in trans_by_hash:
+                        trans_by_hash[h] = dtext
+        except Exception as e:
+            print(f"[Repair EPUB] Fallback node scan skipped: {e}")
+
+    from enhanced_epub_parser import EnhancedEPUBParser
+    parser = EnhancedEPUBParser()
+    clean_nodes = parser.extract_text_from_epub(file_path)
+    if not clean_nodes:
+        return jsonify({'status': 'error', 'error': '原始 EPUB 無可處理的文本節點'}), 400
+
+    translated_nodes = {}
+    matched_count = 0
+    for node in clean_nodes:
+        orig_text = str(node.get('text') or '')
+        cached_dst = trans_by_hash.get(db.compute_source_hash(orig_text))
+        if cached_dst:
+            matched_count += 1
+        translated_nodes.setdefault(node['file'], []).append({
+            'index': node['index'],
+            'original': orig_text,
+            'text': cached_dst or orig_text,
+            'file': node['file'],
+            'type': node['type'],
+        })
+
+    target_out = result_file or f"{Path(file_path).with_suffix('')}_translated.epub"
+    out_dir = str(Path(target_out).resolve().parent)
+    os.makedirs(out_dir, exist_ok=True)
+    fd, tmp_epub = tempfile.mkstemp(suffix='.epub.repair.tmp', dir=out_dir)
+    os.close(fd)
+    try:
+        parser.translate_epub(file_path, translated_nodes, tmp_epub)
+        os.replace(tmp_epub, target_out)
+    except Exception as e:
+        if os.path.exists(tmp_epub):
+            try:
+                os.remove(tmp_epub)
+            except OSError:
+                pass
+        return jsonify({'status': 'error', 'error': f'EPUB 重建失敗: {e}'}), 500
+
+    if user_uid and project:
+        db.update_project(task_id, user_uid=user_uid, meta={'result_file': target_out})
+    if task and isinstance(task, dict):
+        task['result_file'] = target_out
+    ctx['result_file'] = target_out
+    if not ctx.get('report_path'):
+        ctx['report_path'] = f"{Path(target_out).with_suffix('')}_quality_report.json"
+
+    fresh, err = _rescan_task_report(ctx, task_id)
+    summary = (fresh or {}).get('summary', {})
+    return jsonify({
+        'status': 'success',
+        'repaired_nodes': len(clean_nodes),
+        'matched_translations': matched_count,
+        'summary': summary,
+        'problem_count': summary.get('problem_count', 0),
+    })
+
+
 @quality_bp.route('/api/quality-report/<task_id>/dismiss', methods=['POST'])
 def dismiss_quality_item(task_id):
     """Persist dismissed=true|false on one or more quality report paragraphs and recalculate summary."""

@@ -2052,3 +2052,119 @@ def test_quality_report_flags_adjacent_duplicate_when_source_differs():
     assert p1["confidence"] <= 0.35
 
 
+def test_rescan_and_zero_token_repair_epub_endpoints(client, tmp_path):
+    import zipfile
+
+    db.upsert_user("uid-qc-a", "qca@example.com", "QC User A", "password")
+
+    # 1. Rescan stale v4 TXT report with adjacent near-duplicate translation & preserved dismissed flag
+    src_txt = tmp_path / "rescan.txt"
+    out_txt = tmp_path / "rescan_translated.txt"
+    src_txt.write_text("문장 0\n\n문장 1", encoding="utf-8")
+    out_txt.write_text("譯文 0\n\n譯文 1", encoding="utf-8")
+    stale_v4 = {
+        "report_version": 4,
+        "english_leak_checked": True,
+        "file_type": "txt",
+        "all_paragraphs": [
+            {
+                "index": 0,
+                "original": "아침에 일어나 창문을 열었다.",
+                "source_text": "아침에 일어나 창문을 열었다.",
+                "text": "早上醒來打開了窗戶，陽光照進房間。",
+                "translated_text": "早上醒來打開了窗戶，陽光照進房間。",
+                "confidence": 1.0,
+                "issue_types": [],
+                "issues": [],
+                "dismissed": True,
+            },
+            {
+                "index": 1,
+                "original": "갑자기 마법사가 문을 두드렸다.",
+                "source_text": "갑자기 마법사가 문을 두드렸다.",
+                "text": "早上醒來打開了窗戶，陽光照進房間。",
+                "translated_text": "早上醒來打開了窗戶，陽光照進房間。",
+                "confidence": 1.0,
+                "issue_types": [],
+                "issues": [],
+            },
+        ],
+    }
+    (tmp_path / "rescan_translated_quality_report.json").write_text(json.dumps(stale_v4, ensure_ascii=False), encoding="utf-8")
+    db.create_project(
+        project_id="qc_rescan_txt",
+        user_uid="uid-qc-a",
+        filename="rescan.txt",
+        file_type="txt",
+        status="completed",
+        meta={"file_path": str(src_txt), "result_file": str(out_txt)},
+    )
+    res_resp = client.post("/api/quality-report/qc_rescan_txt/rescan", headers={"Authorization": "Bearer token-qc-a"})
+    assert res_resp.status_code == 200
+    assert res_resp.get_json()["summary"]["problem_count"] == 1
+    rep_after = client.get("/api/quality-report/qc_rescan_txt?mode=all", headers={"Authorization": "Bearer token-qc-a"}).get_json()["report"]["all_paragraphs"]
+    assert rep_after[0]["dismissed"] is True
+    assert "anomaly" in rep_after[1]["issue_types"]
+
+    # 2. Repair broken EPUB (had <?xml version= 「1.0」...> & offset chunk_idx in DB) with 0 API calls
+    src_epub = tmp_path / "broken_book.epub"
+    out_epub = tmp_path / "broken_book_translated.epub"
+    clean_xhtml = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">\n'
+        '<html xmlns="http://www.w3.org/1999/xhtml">\n'
+        '<head><title>1장</title></head>\n'
+        '<body>\n'
+        '  <p>첫 번째 문장입니다.</p>\n'
+        '  <p>두 번째 문장입니다.</p>\n'
+        '</body>\n'
+        '</html>\n'
+    )
+    broken_xhtml = (
+        '<?xml version= 「1.0」 encoding= 「utf-8」?>\n'
+        '<!DOCTYPE html PUBLIC 「-//W3C//DTD XHTML 1.1//EN」 「http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd」>\n'
+        '<html xmlns="http://www.w3.org/1999/xhtml">\n'
+        '<head><title>第一章</title></head>\n'
+        '<body>\n'
+        '  <p>第一句已存譯文。</p>\n'
+        '  <p>第二句已存譯文。</p>\n'
+        '</body>\n'
+        '</html>\n'
+    )
+    for ep, content in ((src_epub, clean_xhtml), (out_epub, broken_xhtml)):
+        with zipfile.ZipFile(ep, "w") as zf:
+            zf.writestr("mimetype", "application/epub+zip")
+            zf.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+            zf.writestr("OEBPS/content.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>')
+            zf.writestr("OEBPS/ch1.xhtml", content)
+
+    db.create_project(
+        project_id="qc_repair_ep",
+        user_uid="uid-qc-a",
+        filename="broken_book.epub",
+        file_type="epub",
+        status="completed",
+        meta={"file_path": str(src_epub), "result_file": str(out_epub)},
+    )
+    db.upsert_chunks_batch("qc_repair_ep", [
+        {"chapter_idx": 0, "chunk_idx": 0, "source_text": 'xml version="1.0" encoding="utf-8"?', "translated_text": '<?xml version= 「1.0」 encoding= 「utf-8」?>', "status": "completed", "source_hash": db.compute_source_hash('xml version="1.0" encoding="utf-8"?')},
+        {"chapter_idx": 0, "chunk_idx": 3, "source_text": "첫 번째 문장입니다.", "translated_text": "第一句已存譯文。", "status": "completed", "source_hash": db.compute_source_hash("첫 번째 문장입니다.")},
+        {"chapter_idx": 0, "chunk_idx": 4, "source_text": "두 번째 문장입니다.", "translated_text": "第二句已存譯文。", "status": "completed", "source_hash": db.compute_source_hash("두 번째 문장입니다.")},
+    ], user_uid="uid-qc-a")
+
+    repair_resp = client.post("/api/quality-report/qc_repair_ep/repair-epub", headers={"Authorization": "Bearer token-qc-a"})
+    assert repair_resp.status_code == 200
+    rbody = repair_resp.get_json()
+    assert rbody["repaired_nodes"] == 2
+    assert rbody["matched_translations"] == 2
+
+    with zipfile.ZipFile(out_epub, "r") as zf:
+        fixed_html = zf.read("OEBPS/ch1.xhtml").decode("utf-8")
+    assert '<?xml version="1.0" encoding="utf-8"?>' in fixed_html
+    assert '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">' in fixed_html
+    assert "「1.0」" not in fixed_html
+    assert "第一句已存譯文。" in fixed_html
+    assert "第二句已存譯文。" in fixed_html
+
+
+
