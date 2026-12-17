@@ -1852,6 +1852,14 @@ h1, h2, h3, .serif {
     min-width: 140px;
 }
 
+.glossary-cat-select {
+    padding: 4px 8px;
+    font-size: 12px;
+    min-width: 96px;
+    width: auto;
+    max-width: 140px;
+}
+
 .glossary-sibling-inline {
     background: none;
     border: none;

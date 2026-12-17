@@ -1094,7 +1094,7 @@ function renderReviewList() {
                     ${reviewNote}
                     ${ctxDrawer}
                 </td>
-                <td><span class="glossary-badge-cat">${escapeHtml(catLabel)}</span></td>
+                <td>${_buildGlossaryCategorySelectHtml(idx, catLabel)}</td>
                 <td class="mono" style="white-space:nowrap;color:var(--text-muted);">${freq}</td>
                 <td>
                     <input type="text" class="form-input glossary-dst-input" value="${escapeHtml(term.dst || '')}"
@@ -1527,6 +1527,46 @@ async function runUnifyRelatedNames() {
             btn.disabled = state.glossary.length < 2 || !hasAnyKeyForRole('review');
         }
     }
+}
+
+const GLOSSARY_STANDARD_CATEGORIES = ['人名', '男性人名', '女性人名', '組織', '職稱', '場所', '其他'];
+
+function _buildGlossaryCategorySelectHtml(idx, currentCat) {
+    const cur = String(currentCat || '其他').trim() || '其他';
+    const opts = [...GLOSSARY_STANDARD_CATEGORIES];
+    if (!opts.includes(cur)) {
+        opts.unshift(cur);
+    }
+    const optsHtml = opts.map(opt =>
+        `<option value="${escapeHtml(opt)}"${opt === cur ? ' selected' : ''}>${escapeHtml(opt)}</option>`
+    ).join('');
+    return `
+        <select class="form-select glossary-cat-select" aria-label="編輯分類"
+                onchange="updateGlossaryCategory(${idx}, this.value, this)">
+            ${optsHtml}
+            <option value="__custom__">＋ 自訂分類...</option>
+        </select>
+    `;
+}
+
+function updateGlossaryCategory(index, newValue, selectEl = null) {
+    if (!state.glossary[index]) return;
+    const prev = String(state.glossary[index].category || state.glossary[index].info || '其他').trim() || '其他';
+    let nextCat = String(newValue || '').trim();
+    if (nextCat === '__custom__') {
+        const entered = prompt('請輸入自訂分類名稱：', prev);
+        if (entered === null || !entered.trim()) {
+            if (selectEl) selectEl.value = prev;
+            return;
+        }
+        nextCat = entered.trim();
+    }
+    if (!nextCat) nextCat = '其他';
+    state.glossary[index].category = nextCat;
+    state.glossary[index].info = nextCat;
+    setGlossaryDirty(true);
+    populateGlossaryCategoryDropdown();
+    renderReviewList();
 }
 
 function updateGlossaryTranslation(index, value, refreshBadges = true) {
