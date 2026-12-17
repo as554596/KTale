@@ -902,7 +902,16 @@ class SmartTranslator:
                     self._format_glossary_line(src, dst, note)
                     for src, dst, note in matched_terms
                 ]
-                prompt_parts.append("[Glossary]\n" + "\n".join(lines) + "\n")
+                has_multi_options = any(
+                    "/" in str(dst or "") or "／" in str(dst or "")
+                    for _, dst, _ in matched_terms
+                )
+                header = (
+                    "[Glossary] (For entries separated by '/', pick the single option that best fits the surrounding context; NEVER output '/' or multiple options literally.)"
+                    if has_multi_options
+                    else "[Glossary]"
+                )
+                prompt_parts.append(header + "\n" + "\n".join(lines) + "\n")
                 with self._stats_lock:
                     self.stats["glossary_filtered_count"] += 1
 

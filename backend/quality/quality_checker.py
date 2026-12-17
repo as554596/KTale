@@ -381,7 +381,13 @@ def build_review_prompts(
             if s and d:
                 gl_lines.append(f"{s} -> {d}" + (f" ({info})" if info else ""))
         if gl_lines:
-            sections.append("[Glossary]\n" + "\n".join(gl_lines))
+            has_slash = any("/" in line or "／" in line for line in gl_lines)
+            hdr = (
+                "[Glossary] (When options are separated by '/', either option may fit depending on context)"
+                if has_slash
+                else "[Glossary]"
+            )
+            sections.append(hdr + "\n" + "\n".join(gl_lines))
 
     if context_items:
         ctx_lines = [
@@ -554,7 +560,10 @@ def gate_proposal(
     for g in glossary or ():
         g_src = str(g.get("src") or g.get("source_term") or "").strip()
         g_dst = str(g.get("dst") or g.get("target_term") or "").strip()
-        if g_src and g_dst and g_src in item.src and g_dst in item.dst and g_dst not in suggested:
+        if not (g_src and g_dst and g_src in item.src):
+            continue
+        variants = [v.strip() for v in re.split(r"[|/／]", g_dst) if v.strip()] or [g_dst]
+        if any(v in item.dst for v in variants) and not any(v in suggested for v in variants):
             return {**base_dict, "accepted": False, "failed": ["glossary_dropped"], "dropped_term": g_dst}
 
     # Placeholder & invented number guards

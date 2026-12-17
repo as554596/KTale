@@ -955,3 +955,56 @@ def test_extract_and_review_failure_logs_and_selective_retry(monkeypatch):
     assert ckpt_rev['failed_indices'] == []
     assert any(t['src'] == '실패용어' and t['dst'] == '실패용어譯' for t in final_rev)
 
+
+def test_multi_meaning_slash_glossary_across_extract_review_and_translate():
+    from types import SimpleNamespace
+    from glossary.glossary_extractor_llm import GlossaryExtractor
+    from glossary.glossary_review_engine import GlossaryReviewEngine
+    from quality.epub_quality_report import evaluate_translation_quality
+    from quality.quality_checker import ReviewItem, gate_proposal, parse_review_reply
+    from quality.smart_translator import SmartTranslator
+
+    # 1. Extraction prompt + candidate merge with '/'
+    extractor = GlossaryExtractor(api_key='sk-test', model='deepseek-chat')
+    ex_prompt = extractor.build_extract_prompt('사내에서 그 사내를 만났다.')
+    assert '/' in ex_prompt and '公司內部/男子' in ex_prompt
+
+    merged = extractor._normalize_candidates([
+        {'src': '사내', 'dst': '男子', 'info': '其他'},
+        {'src': '사내', 'dst': '公司內部', 'info': '其他'},
+        {'src': '노아', 'dst': '諾亞', 'info': '男性人名'},
+        {'src': '노아', 'dst': '諾阿', 'info': '男性人名'},
+    ])
+    by_src = {m['src']: m['dst'] for m in merged}
+    assert by_src['사내'] == '男子/公司內部'
+    assert by_src['노아'] == '諾亞'  # Person names stay single/unified
+
+    # 2. Glossary Review prompt includes '/' rule
+    eng = GlossaryReviewEngine(client=SimpleNamespace(), model='deepseek-chat')
+    rev_prompt = eng._build_review_prompt([{'src': '사내', 'dst': '男子/公司內部', 'category': '其他', 'frequency': 5}], '', round_num=1)
+    assert '/' in rev_prompt and '多義詞' in rev_prompt
+
+    # 3. SmartTranslator dynamically injects '/' selection rule when matched term contains '/'
+    translator = SmartTranslator(
+        client=SimpleNamespace(),
+        model='deepseek-chat',
+        glossary_dict={'사내': '男子/公司內部', '노아': '諾亞'},
+    )
+    slash_prompt = translator._build_prompt([{'index': 0, 'text': '사내 이야기'}], [])
+    assert "separated by '/'" in slash_prompt and '男子/公司內部' in slash_prompt
+
+    single_prompt = translator._build_prompt([{'index': 0, 'text': '노아 이야기'}], [])
+    assert "separated by '/'" not in single_prompt
+
+    # 4. Proofreading & AI review gate accept either option from '/' glossary term
+    ev = evaluate_translation_quality('그 사내가 왔다.', '那個男子來了。', glossary=[{'src': '사내', 'dst': '男子/公司內部'}])
+    assert 'glossary' not in ev['issue_types']
+
+    prop = parse_review_reply(
+        '{"id": "0", "dst": "那位公司內部的人來了。", "issue": "other", "reason": "語境為公司內部"}',
+        items_by_id={'0': '那個男子來了。'},
+    )[0]
+    gated = gate_proposal(prop, ReviewItem('0', '그 사내가 왔다.', '那個男子來了。'), glossary=[{'src': '사내', 'dst': '男子/公司內部'}])
+    assert gated['accepted'] is True
+
+

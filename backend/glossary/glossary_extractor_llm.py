@@ -302,7 +302,7 @@ class GlossaryExtractor:
 【強制輸出協議（不可覆蓋）】
 請嚴格返回 JSON 陣列格式的術語列表，每個術語包含：
 - src: 原文術語
-- dst: {effective_target_label}翻譯（人名保持音譯，地名/專有名詞提供恰當翻譯）
+- dst: {effective_target_label}翻譯（人名保持音譯；若同一非人名術語依不同語境確實存在 >1 個合理譯法，請以半形斜線 / 分隔列出，例如「公司內部/男子」或「魔法師/術士」，讓翻譯階段依前後文自行擇一）
 - info: 分類（**對於人名，必須標註性別：男性人名/女性人名/性別不明**；其他為：地名/專有名詞等）
 
 格式範例：
@@ -310,12 +310,14 @@ class GlossaryExtractor:
   {{"src": "노아", "dst": "諾亞", "info": "男性人名"}},
   {{"src": "소피아", "dst": "索菲亞", "info": "女性人名"}},
   {{"src": "갤러리", "dst": "畫廊", "info": "地名/場所"}},
+  {{"src": "사내", "dst": "公司內部/男子", "info": "其他"}},
   {{"src": "드래곤 길드", "dst": "龍之公會", "info": "組織"}}
 ]
 
 重要：
 - 人名必須判斷性別（根據文本中的代詞、描述、互動推斷）
 - 如果完全無法判斷性別，標註為「性別不明」
+- 若多義詞有超過一個譯法，務必用 `/` 分隔寫在 `dst` 內；單義詞與人名保持單一譯名
 - 只返回合法的 JSON 陣列，不要 Markdown 表格或其他說明文字
 """
 
@@ -420,9 +422,24 @@ class GlossaryExtractor:
             if src not in seen:
                 seen[src] = {
                     'src': src,
-                    'dst': item.get('dst', ''),
-                    'info': item.get('info', '')
+                    'dst': str(item.get('dst', '') or '').strip(),
+                    'info': str(item.get('info', '') or '').strip()
                 }
+            else:
+                info_cur = (seen[src].get('info') or item.get('info', '') or '').strip()
+                new_dst = str(item.get('dst', '') or '').strip()
+                if '人名' not in info_cur and new_dst:
+                    existing_parts = [
+                        p.strip() for p in re.split(r'[|/／]', seen[src].get('dst', ''))
+                        if p.strip()
+                    ]
+                    for part in re.split(r'[|/／]', new_dst):
+                        part = part.strip()
+                        if part and part not in existing_parts and len(existing_parts) < 3:
+                            existing_parts.append(part)
+                    seen[src]['dst'] = '/'.join(existing_parts)
+                if not seen[src].get('info') and info_cur:
+                    seen[src]['info'] = info_cur
 
         return list(seen.values())
 
