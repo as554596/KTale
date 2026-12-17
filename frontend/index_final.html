@@ -132,6 +132,10 @@
                         <div class="card-title" style="margin:0;">目前待處理文稿</div>
                         <button class="btn btn-secondary btn-sm" onclick="clearFiles()">清空列表</button>
                     </div>
+                    <div class="hidden" id="fileGroupBar" style="margin-bottom:12px;padding:10px 12px;background:var(--bg-canvas);border:1px solid var(--border-hairline);border-radius:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <input type="text" class="form-input" id="batchSeriesTitleInput" placeholder="輸入合集專案名稱（例如：小說名稱 1~9）" style="flex:1;min-width:200px;margin:0;">
+                        <button type="button" class="btn btn-primary btn-sm" id="btnGroupCurrentFiles" onclick="groupCurrentFilesAsProject()">建立為同一個專案</button>
+                    </div>
                     <div id="fileList"></div>
                 </div>
 
@@ -139,9 +143,14 @@
                     <div class="card-header-row">
                         <div>
                             <div class="card-title" style="margin:0;">已保存專案</div>
-                            <div class="card-subtitle" style="margin:4px 0 0;">繼續未完成的翻譯、重開術語表或進入校對</div>
+                            <div class="card-subtitle" style="margin:4px 0 0;">繼續未完成的翻譯、重開術語表或進入校對；可勾選多個單卷合併為一個專案</div>
                         </div>
                         <button class="btn btn-secondary btn-sm" onclick="loadSavedProjects()">重新整理</button>
+                    </div>
+                    <div class="hidden" id="projectMergeToolbar" style="margin-bottom:12px;padding:10px 12px;background:var(--bg-canvas);border:1px solid var(--border-hairline);border-radius:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <button type="button" class="btn btn-secondary btn-sm" id="btnSelectAllStandalone" onclick="toggleSelectAllStandaloneProjects()">全選未分組</button>
+                        <input type="text" class="form-input" id="mergeSeriesTitleInput" oninput="this.dataset.userEdited='1'" placeholder="輸入合併後的專案名稱（例如：小說 1~9）" style="flex:1;min-width:190px;margin:0;">
+                        <button type="button" class="btn btn-primary btn-sm" id="btnMergeSelectedProjects" onclick="mergeSelectedProjects()" disabled>合併已選為一個專案</button>
                     </div>
                     <div id="savedProjectsMainList">
                         <div style="font-size:13px;color:var(--text-muted);">載入中...</div>
@@ -196,14 +205,6 @@
                             <label class="form-label" for="extractBatchSize">批次大小（每批字數上限）</label>
                             <input type="number" class="form-input mono" id="extractBatchSize" value="3000" min="500" step="500">
                         </div>
-                    </div>
-
-                    <div class="hidden" id="translateBatchQueueCard" style="margin-bottom:16px;padding:12px 14px;background:var(--bg-canvas);border:1px solid var(--border-hairline);border-radius:6px;">
-                        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
-                            <strong id="translateQueueTitle" style="font-size:13px;color:var(--text-ink);">多卷連續翻譯佇列</strong>
-                            <span id="translateQueueSummary" class="mono" style="font-size:12px;color:var(--text-muted);"></span>
-                        </div>
-                        <div id="translateQueueList" style="display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;"></div>
                     </div>
 
                     <div class="stage-action-row">
@@ -312,14 +313,6 @@
                             <label class="form-label" for="reviewBatchSize">批次大小（每批詞條數）</label>
                             <input type="number" class="form-input mono" id="reviewBatchSize" value="10" min="1">
                         </div>
-                    </div>
-
-                    <div class="hidden" id="translateBatchQueueCard" style="margin-bottom:16px;padding:12px 14px;background:var(--bg-canvas);border:1px solid var(--border-hairline);border-radius:6px;">
-                        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
-                            <strong id="translateQueueTitle" style="font-size:13px;color:var(--text-ink);">多卷連續翻譯佇列</strong>
-                            <span id="translateQueueSummary" class="mono" style="font-size:12px;color:var(--text-muted);"></span>
-                        </div>
-                        <div id="translateQueueList" style="display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;"></div>
                     </div>
 
                     <div class="stage-action-row">

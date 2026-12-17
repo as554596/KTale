@@ -1442,3 +1442,84 @@ def test_multi_project_glossary_sync_via_put_and_recount(client, tmp_path):
     assert freq >= 2
     assert db.get_glossary("uid-qc-a", "sync_v1")[0]["frequency"] == freq
     assert db.get_glossary("uid-qc-a", "sync_v2")[0]["frequency"] == freq
+
+
+def test_group_ungroup_and_delete_series_projects(client, tmp_path):
+    db.upsert_user("uid-qc-a", "qca@example.com", "QC User A", "password")
+    db.upsert_user("uid-qc-b", "qcb@example.com", "QC User B", "password")
+
+    pids = []
+    for i in range(1, 4):
+        pid = f"ser_v{i}"
+        pids.append(pid)
+        db.create_project(
+            project_id=pid,
+            user_uid="uid-qc-a",
+            filename=f"Novel_{i}.epub",
+            file_type="epub",
+            status="uploaded",
+            meta={"file_path": str(tmp_path / f"Novel_{i}.epub")},
+        )
+    db.save_glossary("uid-qc-a", "ser_v1", [{"src": "이현", "dst": "李賢", "category": "人名", "frequency": 12}], replace=True)
+
+    db.create_project(
+        project_id="ser_foreign",
+        user_uid="uid-qc-b",
+        filename="Other.epub",
+        file_type="epub",
+        status="uploaded",
+    )
+
+    # Grouping foreign project fails with 403
+    bad_resp = client.post(
+        "/api/projects/group",
+        headers={"Authorization": "Bearer token-qc-a"},
+        json={"project_ids": ["ser_v1", "ser_foreign"], "series_title": "Test"},
+    )
+    assert bad_resp.status_code == 403
+
+    # Group volumes 1..3 cleanly and share glossary across all 3
+    grp_resp = client.post(
+        "/api/projects/group",
+        headers={"Authorization": "Bearer token-qc-a"},
+        json={"project_ids": pids, "series_title": "Novel (1～3卷)"},
+    )
+    assert grp_resp.status_code == 200
+    grp_data = grp_resp.get_json()
+    sid = grp_data["series_id"]
+    assert grp_data["series_title"] == "Novel (1～3卷)"
+    assert grp_data["synced_glossary_count"] == 1
+
+    for idx, pid in enumerate(pids, start=1):
+        proj = db.get_project(pid, "uid-qc-a")
+        assert proj["meta"]["series_id"] == sid
+        assert proj["meta"]["series_title"] == "Novel (1～3卷)"
+        assert proj["meta"]["volume_index"] == idx
+        assert db.get_glossary("uid-qc-a", pid)[0]["target_term"] == "李賢"
+
+    # Ungroup clears series metadata
+    ungrp_resp = client.post(
+        "/api/projects/ungroup",
+        headers={"Authorization": "Bearer token-qc-a"},
+        json={"series_id": sid},
+    )
+    assert ungrp_resp.status_code == 200
+    for pid in pids:
+        proj = db.get_project(pid, "uid-qc-a")
+        assert proj["meta"].get("series_id", "") == ""
+
+    # Re-group and delete the entire series at once
+    grp2_resp = client.post(
+        "/api/projects/group",
+        headers={"Authorization": "Bearer token-qc-a"},
+        json={"project_ids": pids, "series_title": "Novel"},
+    )
+    sid2 = grp2_resp.get_json()["series_id"]
+    del_resp = client.delete(
+        f"/api/projects/series/{sid2}",
+        headers={"Authorization": "Bearer token-qc-a"},
+    )
+    assert del_resp.status_code == 200
+    assert set(del_resp.get_json()["deleted_ids"]) == set(pids)
+    for pid in pids:
+        assert db.get_project(pid, "uid-qc-a") is None

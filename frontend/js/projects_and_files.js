@@ -77,6 +77,13 @@ function navigateTo(page) {
     }
 
     if (page === 'quality-check') {
+        const batchIds = Array.isArray(state.completedBatchTasks)
+            ? state.completedBatchTasks.map(t => t && (t.taskId || t.projectId)).filter(Boolean)
+            : [];
+        if (batchIds.length > 1) {
+            window.open(`quality_checker.html?task_ids=${encodeURIComponent(batchIds.join(','))}`, '_blank');
+            return;
+        }
         const taskId = state.lastTranslateTaskId || state.currentProjectId || localStorage.getItem('last_translate_task_id');
         if (taskId) {
             window.open(`quality_checker.html?task_id=${encodeURIComponent(taskId)}`, '_blank');
@@ -343,6 +350,195 @@ async function stopStageTask(stage) {
     }
 }
 
+function _naturalCompare(a, b) {
+    return String(a || '').localeCompare(String(b || ''), undefined, { numeric: true, sensitivity: 'base' });
+}
+
+function _deriveSeriesTitle(names, count) {
+    const sorted = [...(names || [])].sort(_naturalCompare);
+    const first = sorted[0] || '';
+    let base = String(first).split(/[\\/]/).pop() || '';
+    base = base.replace(/\.(epub|txt)$/i, '');
+    base = base.replace(/^(?:\d{10,16}[_-]+)+/, '');
+    base = base.replace(/[\s_.-]*(?:第?\s*\d+\s*[卷集冊話章]?|vol(?:ume)?\.?\s*\d+|v\d+|\(\d+\)|\[\d+\])$/i, '').trim();
+    if (!base) base = '多卷小說';
+    return count > 1 ? `${base} (1～${count}卷)` : base;
+}
+
+function _groupProjectsIntoDisplayEntries(projects) {
+    const seriesBuckets = new Map();
+    const entries = [];
+    (projects || []).forEach(p => {
+        const meta = p.meta || {};
+        const sid = (meta.series_id || '').trim();
+        if (sid) {
+            if (!seriesBuckets.has(sid)) {
+                const bucket = {
+                    kind: 'series',
+                    seriesId: sid,
+                    title: (meta.series_title || '').trim() || _deriveSeriesTitle([p.filename], 1),
+                    volumes: []
+                };
+                seriesBuckets.set(sid, bucket);
+                entries.push(bucket);
+            }
+            const b = seriesBuckets.get(sid);
+            if (!b.title && meta.series_title) b.title = meta.series_title;
+            b.volumes.push(p);
+        } else {
+            entries.push({ kind: 'single', project: p });
+        }
+    });
+
+    return entries.map(entry => {
+        if (entry.kind !== 'series') return entry;
+        entry.volumes.sort((a, b) => {
+            const va = Number((a.meta && a.meta.volume_index) || 0);
+            const vb = Number((b.meta && b.meta.volume_index) || 0);
+            if (va && vb && va !== vb) return va - vb;
+            return _naturalCompare(a.filename, b.filename);
+        });
+        if (entry.volumes.length === 1) {
+            return { kind: 'single', project: entry.volumes[0] };
+        }
+        return entry;
+    });
+}
+
+function _getStandaloneProjects() {
+    return _groupProjectsIntoDisplayEntries(state.projects)
+        .filter(e => e.kind === 'single')
+        .map(e => e.project);
+}
+
+function _updateMergeToolbar() {
+    const toolbar = document.getElementById('projectMergeToolbar');
+    if (!toolbar) return;
+    const standalone = _getStandaloneProjects();
+    const standaloneIds = new Set(standalone.map(p => p.id));
+    state.selectedProjectIdsToGroup = (state.selectedProjectIdsToGroup || []).filter(id => standaloneIds.has(id));
+
+    if (!state.authStatus.authenticated || standalone.length < 2) {
+        toolbar.classList.add('hidden');
+        return;
+    }
+    toolbar.classList.remove('hidden');
+
+    const count = state.selectedProjectIdsToGroup.length;
+    const mergeBtn = document.getElementById('btnMergeSelectedProjects');
+    if (mergeBtn) {
+        mergeBtn.disabled = count < 2;
+        mergeBtn.textContent = count >= 2 ? `合併已選為一個專案 (${count} 卷)` : '合併已選為一個專案';
+    }
+    const selAllBtn = document.getElementById('btnSelectAllStandalone');
+    if (selAllBtn) {
+        selAllBtn.textContent = count === standalone.length ? '取消全選' : `全選未分組 (${standalone.length})`;
+    }
+    const titleInput = document.getElementById('mergeSeriesTitleInput');
+    if (titleInput && count >= 2 && !titleInput.dataset.userEdited) {
+        const picked = standalone.filter(p => state.selectedProjectIdsToGroup.includes(p.id));
+        titleInput.value = _deriveSeriesTitle(picked.map(p => p.filename), picked.length);
+    }
+}
+
+function onToggleProjectMergeCheck(projectId, checked) {
+    const list = new Set(state.selectedProjectIdsToGroup || []);
+    if (checked) list.add(projectId);
+    else list.delete(projectId);
+    state.selectedProjectIdsToGroup = Array.from(list);
+    _updateMergeToolbar();
+}
+
+function toggleSelectAllStandaloneProjects() {
+    const standalone = _getStandaloneProjects();
+    const curCount = (state.selectedProjectIdsToGroup || []).length;
+    if (curCount === standalone.length) {
+        state.selectedProjectIdsToGroup = [];
+    } else {
+        state.selectedProjectIdsToGroup = standalone.map(p => p.id);
+    }
+    renderSavedProjects();
+}
+
+async function mergeSelectedProjects() {
+    const standalone = _getStandaloneProjects();
+    const picked = standalone
+        .filter(p => (state.selectedProjectIdsToGroup || []).includes(p.id))
+        .sort((a, b) => _naturalCompare(a.filename, b.filename));
+    if (picked.length < 2) {
+        showToast('請至少勾選 2 個單卷專案進行合併');
+        return;
+    }
+    const titleInput = document.getElementById('mergeSeriesTitleInput');
+    const seriesTitle = (titleInput && titleInput.value.trim()) || _deriveSeriesTitle(picked.map(p => p.filename), picked.length);
+
+    try {
+        const resp = await apiFetch('/api/projects/group', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                project_ids: picked.map(p => p.id),
+                series_title: seriesTitle,
+                sync_glossary: true
+            })
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || '合併專案失敗');
+        }
+        state.selectedProjectIdsToGroup = [];
+        if (titleInput) {
+            titleInput.value = '';
+            delete titleInput.dataset.userEdited;
+        }
+        state.currentSeriesId = data.series_id;
+        showToast(`已將 ${picked.length} 卷建立為專案「${data.series_title}」`);
+        await loadSavedProjects();
+    } catch (e) {
+        showToast('合併失敗: ' + e.message);
+    }
+}
+
+async function groupCurrentFilesAsProject() {
+    if (!state.authStatus.authenticated) {
+        showToast('請先登入以儲存多卷合集專案');
+        return;
+    }
+    const projectIds = (state.files || []).map(f => f.projectId).filter(Boolean);
+    if (projectIds.length < 2) {
+        showToast('待處理列表至少需要 2 個已上傳檔案');
+        return;
+    }
+    const titleInput = document.getElementById('batchSeriesTitleInput');
+    const seriesTitle = (titleInput && titleInput.value.trim()) || _deriveSeriesTitle(state.files.map(f => f.name), state.files.length);
+
+    try {
+        const resp = await apiFetch('/api/projects/group', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                project_ids: projectIds,
+                series_title: seriesTitle,
+                sync_glossary: true
+            })
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || '建立專案失敗');
+        }
+        state.currentSeriesId = data.series_id;
+        state.files.forEach((f, idx) => {
+            f.seriesId = data.series_id;
+            f.seriesTitle = data.series_title;
+            f.volumeIndex = idx + 1;
+        });
+        showToast(`已建立合集專案「${data.series_title}」（共 ${projectIds.length} 卷）`);
+        await loadSavedProjects();
+    } catch (e) {
+        showToast('建立失敗: ' + e.message);
+    }
+}
+
 function renderSavedProjects() {
     const sidebarEl = document.getElementById('sidebarProjectsList');
     const mainEl = document.getElementById('savedProjectsMainList');
@@ -366,6 +562,7 @@ function renderSavedProjects() {
         `;
         if (sidebarEl) sidebarEl.innerHTML = guestSidebar;
         if (mainEl) mainEl.innerHTML = guestMain;
+        _updateMergeToolbar();
         return;
     }
 
@@ -373,11 +570,38 @@ function renderSavedProjects() {
         const emptyHtml = '<div style="font-size:13px;color:var(--text-muted);padding:8px 0;">尚無已保存專案，請先上傳文稿。</div>';
         if (sidebarEl) sidebarEl.innerHTML = emptyHtml;
         if (mainEl) mainEl.innerHTML = emptyHtml;
+        _updateMergeToolbar();
         return;
     }
 
+    const displayEntries = _groupProjectsIntoDisplayEntries(state.projects);
+
     if (sidebarEl) {
-        sidebarEl.innerHTML = state.projects.slice(0, 6).map(p => {
+        sidebarEl.innerHTML = displayEntries.slice(0, 6).map(entry => {
+            if (entry.kind === 'series') {
+                const sid = escapeHtml(entry.seriesId);
+                const vols = entry.volumes;
+                const doneCount = vols.filter(v => v.status === 'completed').length;
+                const allDone = doneCount === vols.length;
+                const avgPct = Math.round(vols.reduce((s, v) => s + Number((v.progress && v.progress.percent) || 0), 0) / vols.length);
+                return `
+                    <div class="project-drawer-item" style="cursor:pointer;" onclick="openSeriesForExtraction('${sid}')">
+                        <div class="project-drawer-title" title="${escapeHtml(entry.title)}">${escapeHtml(entry.title)}</div>
+                        <div class="project-drawer-meta">
+                            <span class="badge ${allDone ? 'badge-completed' : 'badge-processing'}">共 ${vols.length} 卷</span>
+                            <span>完成 ${doneCount}/${vols.length} · ${avgPct}%</span>
+                        </div>
+                        <div class="project-drawer-actions" onclick="event.stopPropagation()">
+                            <button class="btn btn-primary btn-sm" onclick="openSeriesForExtraction('${sid}')">開啟全部卷</button>
+                            ${!allDone ? `<button class="btn btn-secondary btn-sm" onclick="resumeSeriesTranslation('${sid}')">連續翻譯</button>` : ''}
+                            ${doneCount > 0 ? `<button class="btn btn-secondary btn-sm" onclick="openSeriesQuality('${sid}')">一次校對</button>` : ''}
+                            <button class="btn btn-danger-outline btn-sm" onclick="deleteSavedSeries('${sid}')">刪除</button>
+                        </div>
+                    </div>
+                `;
+            }
+
+            const p = entry.project;
             const prog = p.progress || {};
             const percent = Number(prog.percent || 0);
             const isUntranslated = (p.status === 'uploaded' || (percent === 0 && p.status !== 'completed'));
@@ -407,7 +631,46 @@ function renderSavedProjects() {
     }
 
     if (mainEl) {
-        mainEl.innerHTML = state.projects.map(p => {
+        mainEl.innerHTML = displayEntries.map(entry => {
+            if (entry.kind === 'series') {
+                const sid = escapeHtml(entry.seriesId);
+                const vols = entry.volumes;
+                const doneCount = vols.filter(v => v.status === 'completed').length;
+                const allDone = doneCount === vols.length;
+                const hasAnyResult = vols.some(v => (v.meta && v.meta.result_file) || v.status === 'completed');
+                const avgPct = Math.round(vols.reduce((s, v) => s + Number((v.progress && v.progress.percent) || 0), 0) / vols.length);
+                const volsHtml = vols.map((v, idx) => {
+                    const vp = v.progress || {};
+                    const vpct = Number(vp.percent || 0);
+                    const vtag = v.status === 'completed' ? '✓ 完成' : (vpct > 0 ? `${vpct}%` : _statusLabel(v.status));
+                    return `<span class="badge ${v.status === 'completed' ? 'badge-completed' : ''}" style="font-size:11px;padding:3px 7px;" title="${escapeHtml(v.filename)}">第${idx + 1}卷 · ${vtag}</span>`;
+                }).join('');
+
+                return `
+                    <div class="file-item" style="flex-direction:column;align-items:stretch;gap:10px;border-left:3px solid var(--accent-primary, #2F5241);">
+                        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
+                            <div class="file-item-info">
+                                <div class="file-item-name" style="font-weight:600;">${escapeHtml(entry.title)}</div>
+                                <div class="file-item-size">
+                                    <span class="badge ${allDone ? 'badge-completed' : 'badge-processing'}">合集專案 · 共 ${vols.length} 卷</span>
+                                    <span style="margin-left:8px;">已完成 ${doneCount} / ${vols.length} 卷 · 總進度 ${avgPct}%</span>
+                                </div>
+                            </div>
+                            <div style="display:flex;gap:8px;flex-wrap:wrap;" onclick="event.stopPropagation()">
+                                <button class="btn btn-primary btn-sm" onclick="openSeriesForExtraction('${sid}')">開啟全部 ${vols.length} 卷（02 術語提取）</button>
+                                ${!allDone ? `<button class="btn btn-secondary btn-sm" onclick="resumeSeriesTranslation('${sid}')">連續翻譯剩餘卷</button>` : ''}
+                                ${doneCount > 0 ? `<button class="btn btn-secondary btn-sm" onclick="openSeriesQuality('${sid}')">一次校對所有卷</button>` : ''}
+                                ${hasAnyResult ? `<button class="btn btn-secondary btn-sm" onclick="downloadSeriesZip('${sid}')">下載全部 ZIP</button>` : ''}
+                                <button class="btn btn-secondary btn-sm" onclick="ungroupSeries('${sid}')">拆分為單卷</button>
+                                <button class="btn btn-danger-outline btn-sm" onclick="deleteSavedSeries('${sid}')">刪除</button>
+                            </div>
+                        </div>
+                        <div style="display:flex;gap:6px;flex-wrap:wrap;">${volsHtml}</div>
+                    </div>
+                `;
+            }
+
+            const p = entry.project;
             const prog = p.progress || {};
             const meta = p.meta || {};
             const percent = Number(prog.percent || 0);
@@ -416,14 +679,18 @@ function renderSavedProjects() {
                 ? `${prog.completed_chunks} / ${prog.total_chunks} 段 (${percent}%)`
                 : `${percent}%`;
             const pid = escapeHtml(p.id);
+            const isChecked = (state.selectedProjectIdsToGroup || []).includes(p.id);
             return `
                 <div class="file-item" style="flex-wrap:wrap;${isUntranslated ? 'cursor:pointer;' : ''}"${isUntranslated ? ` onclick="openProjectForExtraction('${pid}')"` : ''}>
-                    <div class="file-item-info">
-                        <div class="file-item-name">${escapeHtml(p.filename)}</div>
-                        <div class="file-item-size">
-                            <span class="badge ${_badgeClass(p.status)}">${_statusLabel(p.status)}</span>
-                            <span style="margin-left:8px;">${escapeHtml((p.file_type || '').toUpperCase())}</span>
-                            <span style="margin-left:8px;">進度: ${countText}</span>
+                    <div class="file-item-info" style="display:flex;align-items:flex-start;gap:8px;">
+                        <input type="checkbox" class="proj-merge-cb" value="${pid}" ${isChecked ? 'checked' : ''} onchange="onToggleProjectMergeCheck('${pid}', this.checked)" onclick="event.stopPropagation()" style="margin-top:4px;cursor:pointer;" title="勾選以合併為單一專案">
+                        <div>
+                            <div class="file-item-name">${escapeHtml(p.filename)}</div>
+                            <div class="file-item-size">
+                                <span class="badge ${_badgeClass(p.status)}">${_statusLabel(p.status)}</span>
+                                <span style="margin-left:8px;">${escapeHtml((p.file_type || '').toUpperCase())}</span>
+                                <span style="margin-left:8px;">進度: ${countText}</span>
+                            </div>
                         </div>
                     </div>
                     <div style="display:flex;gap:8px;flex-wrap:wrap;" onclick="event.stopPropagation()">
@@ -440,6 +707,7 @@ function renderSavedProjects() {
             `;
         }).join('');
     }
+    _updateMergeToolbar();
 }
 
 function updateLoadedProjectFileBanner(filename) {
@@ -589,6 +857,206 @@ function openProjectQuality(projectId) {
     window.open(`quality_checker.html?task_id=${encodeURIComponent(projectId)}`, '_blank');
 }
 
+function _getSeriesEntry(seriesId) {
+    return _groupProjectsIntoDisplayEntries(state.projects)
+        .find(e => e.kind === 'series' && e.seriesId === seriesId) || null;
+}
+
+async function _loadSeriesIntoWorkspace(seriesId) {
+    const entry = _getSeriesEntry(seriesId);
+    if (!entry || !entry.volumes.length) {
+        throw new Error('找不到該合集專案');
+    }
+    const vols = entry.volumes;
+    const loadedFiles = [];
+    let sharedGlossary = [];
+
+    for (let idx = 0; idx < vols.length; idx++) {
+        const v = vols[idx];
+        const response = await apiFetch(`/api/projects/${encodeURIComponent(v.id)}`);
+        const data = await response.json();
+        if (!response.ok || data.status !== 'success') {
+            throw new Error(data.error || `載入第 ${idx + 1} 卷失敗`);
+        }
+        const proj = data.project || {};
+        const meta = proj.meta || {};
+        const filename = proj.original_filename || proj.filename || v.filename || `第 ${idx + 1} 卷`;
+        const fileId = proj.file_id || meta.file_path || '';
+        const fileType = proj.file_type || (filename.toLowerCase().endsWith('.txt') ? 'txt' : 'epub');
+        if ((!sharedGlossary || sharedGlossary.length === 0) && Array.isArray(data.glossary) && data.glossary.length > 0) {
+            sharedGlossary = data.glossary;
+        }
+        loadedFiles.push({
+            name: filename,
+            path: fileId,
+            fileId,
+            size: 0,
+            type: fileType,
+            projectId: v.id,
+            seriesId,
+            seriesTitle: entry.title
+        });
+    }
+
+    state.currentProjectId = vols[0].id;
+    state.currentSeriesId = seriesId;
+    state.glossary = sharedGlossary;
+    state.files = loadedFiles;
+    setFileType(loadedFiles[0].type || 'epub');
+
+    renderFileList();
+    updateLoadedProjectFileBanner(`${entry.title}（共 ${loadedFiles.length} 卷）`);
+    if (typeof setGlossaryDirty === 'function') setGlossaryDirty(false);
+    state.glossaryReviewSummary = null;
+    if (state.glossaryUI) state.glossaryUI.selectedIndices = [];
+    if (typeof syncGlossaryReviewState === 'function') {
+        syncGlossaryReviewState({ showResult: true });
+    } else {
+        renderReviewList();
+        if (state.glossary.length > 0) {
+            document.getElementById('reviewResult')?.classList.remove('hidden');
+        }
+        updateTermCount();
+    }
+    if (state.glossary.length > 0) {
+        if (typeof renderGlossaryList === 'function') renderGlossaryList();
+        document.getElementById('glossaryResult')?.classList.remove('hidden');
+    }
+    clearStageResumeState(null);
+    updateUI();
+    return entry;
+}
+
+async function openSeriesForExtraction(seriesId) {
+    try {
+        const entry = await _loadSeriesIntoWorkspace(seriesId);
+        closeSidebar();
+        navigateTo('glossary-extract');
+        showToast(`已載入合集「${entry.title}」（共 ${entry.volumes.length} 卷）`);
+    } catch (e) {
+        showToast('載入合集失敗: ' + e.message);
+    }
+}
+
+async function resumeSeriesTranslation(seriesId) {
+    if (!hasAnyKeyForRole('translate')) {
+        showToast('請先設定翻譯 API 金鑰');
+        openAccessModal('translate');
+        return;
+    }
+    try {
+        const entry = await _loadSeriesIntoWorkspace(seriesId);
+        const vols = entry.volumes;
+        const pendingIndices = [];
+        state.completedBatchTasks = [];
+        state.translateQueue = vols.map((v, idx) => {
+            if (v.status === 'completed') {
+                state.completedBatchTasks.push({
+                    taskId: v.id,
+                    projectId: v.id,
+                    title: v.filename,
+                    fileType: v.file_type || 'epub',
+                    resultFile: (v.meta && v.meta.result_file) || '',
+                    stats: {}
+                });
+                return { index: idx, name: v.filename, status: 'completed', detail: '完成' };
+            }
+            pendingIndices.push(idx);
+            return { index: idx, name: v.filename, status: 'pending', detail: '' };
+        });
+
+        closeSidebar();
+        navigateTo('translate');
+        if (typeof renderTranslateQueue === 'function') renderTranslateQueue();
+
+        if (pendingIndices.length === 0) {
+            showToast('此合集全部卷都已完成翻譯');
+            return;
+        }
+        showToast(`開始連續翻譯「${entry.title}」剩餘 ${pendingIndices.length} 卷`);
+        await _runTranslateFileQueue(pendingIndices, false);
+    } catch (e) {
+        showToast('繼續翻譯失敗: ' + e.message);
+    }
+}
+
+function openSeriesQuality(seriesId) {
+    const entry = _getSeriesEntry(seriesId);
+    if (!entry) return;
+    const completedIds = entry.volumes.filter(v => v.status === 'completed').map(v => v.id);
+    const ids = completedIds.length > 0 ? completedIds : entry.volumes.map(v => v.id);
+    if (ids.length === 0) return;
+    state.lastTranslateTaskId = ids[ids.length - 1];
+    localStorage.setItem('last_translate_task_id', state.lastTranslateTaskId);
+    const query = ids.length > 1
+        ? `task_ids=${encodeURIComponent(ids.join(','))}`
+        : `task_id=${encodeURIComponent(ids[0])}`;
+    window.open(`quality_checker.html?${query}`, '_blank');
+}
+
+function downloadSeriesZip(seriesId) {
+    const entry = _getSeriesEntry(seriesId);
+    if (!entry) return;
+    const ids = entry.volumes
+        .filter(v => (v.meta && v.meta.result_file) || v.status === 'completed')
+        .map(v => v.id);
+    if (ids.length === 0) {
+        showToast('尚無已完成翻譯的卷可供下載');
+        return;
+    }
+    const cleanTitle = (entry.title || 'translated_volumes').replace(/[\\/:*?"<>|]+/g, '_');
+    _triggerAuthenticatedDownload('/api/download-batch-zip', `${cleanTitle}.zh.zip`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            task_ids: ids,
+            archive_name: cleanTitle
+        })
+    });
+}
+
+async function ungroupSeries(seriesId) {
+    if (!confirm('確定要將此合集拆分為獨立的單卷專案嗎？（不會刪除任何翻譯進度與術語表）')) return;
+    try {
+        const resp = await apiFetch('/api/projects/ungroup', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ series_id: seriesId })
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || '拆分失敗');
+        }
+        if (state.currentSeriesId === seriesId) state.currentSeriesId = null;
+        showToast('已拆分為單卷專案');
+        await loadSavedProjects();
+    } catch (e) {
+        showToast('拆分失敗: ' + e.message);
+    }
+}
+
+async function deleteSavedSeries(seriesId) {
+    const entry = _getSeriesEntry(seriesId);
+    const count = entry ? entry.volumes.length : 0;
+    if (!confirm(`確定要刪除此合集專案及底下全部 ${count} 卷的斷點紀錄與術語表嗎？`)) return;
+    try {
+        const resp = await apiFetch(`/api/projects/series/${encodeURIComponent(seriesId)}`, {
+            method: 'DELETE'
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || '刪除失敗');
+        }
+        const deleted = new Set(data.deleted_ids || []);
+        if (state.currentProjectId && deleted.has(state.currentProjectId)) state.currentProjectId = null;
+        if (state.currentSeriesId === seriesId) state.currentSeriesId = null;
+        showToast(`已刪除合集專案（共 ${deleted.size} 卷）`);
+        await loadSavedProjects();
+    } catch (e) {
+        showToast('刪除失敗: ' + e.message);
+    }
+}
+
 function _cleanDownloadFilename(name, fallbackFilename) {
     const cleaned = String(name || '').trim().replace(/^(?:\d{10,16}[_-]+)+/, '');
     return cleaned || fallbackFilename;
@@ -688,25 +1156,49 @@ function setFileType(type) {
 }
 
 async function handleFileSelect(event) {
-    const files = Array.from(event.target.files);
-    if (files.length === 0) return;
+    const rawFiles = Array.from(event.target.files || []);
+    if (rawFiles.length === 0) return;
 
-    for (const file of files) {
+    const validFiles = [];
+    for (const file of rawFiles) {
         if (file.size > 50 * 1024 * 1024) {
             showToast(`${file.name} 超過 50MB 限制`);
             continue;
         }
-
         const isEpub = file.name.toLowerCase().endsWith('.epub') || file.type === 'application/epub+zip';
         const isTxt = file.name.toLowerCase().endsWith('.txt') || file.type === 'text/plain';
-
         if (!isEpub && !isTxt) {
             showToast(`${file.name} 不支持的格式`);
             continue;
         }
+        validFiles.push(file);
+    }
 
+    if (validFiles.length === 0) {
+        event.target.value = '';
+        return;
+    }
+
+    validFiles.sort((a, b) => _naturalCompare(a.name, b.name));
+
+    const shouldGroupAsSeries = validFiles.length >= 2 && state.authStatus.authenticated;
+    const batchSeriesId = shouldGroupAsSeries
+        ? `series_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+        : '';
+    const batchSeriesTitle = shouldGroupAsSeries
+        ? _deriveSeriesTitle(validFiles.map(f => f.name), validFiles.length)
+        : '';
+    let uploadedCount = 0;
+
+    for (let idx = 0; idx < validFiles.length; idx++) {
+        const file = validFiles[idx];
         const formData = new FormData();
         formData.append('file', file);
+        if (shouldGroupAsSeries) {
+            formData.append('series_id', batchSeriesId);
+            formData.append('series_title', batchSeriesTitle);
+            formData.append('volume_index', String(idx + 1));
+        }
 
         try {
             const response = await apiFetch('/api/upload', {
@@ -720,21 +1212,33 @@ async function handleFileSelect(event) {
 
             const data = await response.json();
             if (data.status === 'success') {
+                uploadedCount++;
                 state.currentProjectId = data.project_id || state.currentProjectId;
+                if (batchSeriesId) state.currentSeriesId = batchSeriesId;
                 state.files.push({
                     name: file.name,
                     path: data.filepath,
                     size: file.size,
                     type: data.file_type,
-                    projectId: data.project_id
+                    projectId: data.project_id,
+                    seriesId: batchSeriesId || null,
+                    seriesTitle: batchSeriesTitle || null
                 });
-                showToast(`${file.name} 上傳成功`);
-                await loadSavedProjects();
+                if (!shouldGroupAsSeries) {
+                    showToast(`${file.name} 上傳成功`);
+                }
             } else {
                 showToast(`${file.name} 上傳失敗: ${data.error || '未知錯誤'}`);
             }
         } catch (error) {
             showToast(`上傳失敗: ${error.message}`);
+        }
+    }
+
+    if (uploadedCount > 0 && state.authStatus.authenticated) {
+        await loadSavedProjects();
+        if (shouldGroupAsSeries) {
+            showToast(`已將 ${uploadedCount} 卷建立為專案「${batchSeriesTitle}」`);
         }
     }
 
@@ -747,17 +1251,27 @@ async function handleFileSelect(event) {
 function renderFileList() {
     const card = document.getElementById('fileListCard');
     const list = document.getElementById('fileList');
+    const groupBar = document.getElementById('fileGroupBar');
+    const titleInput = document.getElementById('batchSeriesTitleInput');
 
     if (state.files.length === 0) {
         card.classList.add('hidden');
+        if (groupBar) groupBar.classList.add('hidden');
         return;
     }
 
     card.classList.remove('hidden');
+    if (groupBar) {
+        const showGroupBar = state.authStatus.authenticated && state.files.length >= 2;
+        groupBar.classList.toggle('hidden', !showGroupBar);
+        if (showGroupBar && titleInput && !titleInput.value.trim()) {
+            titleInput.value = _deriveSeriesTitle(state.files.map(f => f.name), state.files.length);
+        }
+    }
     list.innerHTML = state.files.map((file, index) => `
         <div class="file-item">
             <div class="file-item-info">
-                <div class="file-item-name">${escapeHtml(file.name)}</div>
+                <div class="file-item-name">${state.files.length > 1 ? `<span class="mono" style="color:var(--text-muted);margin-right:6px;">#${index + 1}</span>` : ''}${escapeHtml(file.name)}</div>
                 <div class="file-item-size">${file.size ? formatFileSize(file.size) : (file.type || '').toUpperCase()}</div>
             </div>
             <button class="file-item-remove" onclick="removeFile(${index})">移除</button>

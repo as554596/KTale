@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import uuid
 import zipfile
 
 from flask import Blueprint, after_this_request, g, jsonify, request, send_file
@@ -59,6 +60,16 @@ def upload_file():
         return jsonify(result), 500
 
     if g.current_user:
+        meta = {'file_path': result.get('filepath', '')}
+        series_id = (request.form.get('series_id') or '').strip()
+        series_title = (request.form.get('series_title') or '').strip()
+        raw_vol_idx = request.form.get('volume_index')
+        if series_id:
+            meta['series_id'] = series_id
+            if series_title:
+                meta['series_title'] = series_title
+            if raw_vol_idx is not None and str(raw_vol_idx).strip().isdigit():
+                meta['volume_index'] = int(str(raw_vol_idx).strip())
         project = db.create_project(
             user_uid=g.current_user['uid'],
             filename=result.get('filename') or secure_filename(file.filename),
@@ -66,9 +77,10 @@ def upload_file():
             source_lang=request.form.get('source_lang', 'ko'),
             target_lang=request.form.get('target_lang', 'zh'),
             status='uploaded',
-            meta={'file_path': result.get('filepath', '')},
+            meta=meta,
         )
         result['project_id'] = project['id']
+        result['series_id'] = series_id or None
     else:
         result['project_id'] = None
     return jsonify(result)
@@ -479,3 +491,143 @@ def api_project_glossary(project_id):
         'count': len(saved),
         'synced_project_ids': synced_ids,
     })
+
+
+@projects_bp.route('/api/projects/group', methods=['POST'])
+def api_group_projects():
+    """Group multiple volume projects into a single multi-volume series project and share their glossary."""
+    if not g.current_user:
+        return jsonify({'status': 'error', 'error': 'Unauthorized'}), 401
+    user_uid = g.current_user['uid']
+    data = request.get_json(silent=True) or {}
+
+    raw_ids = data.get('project_ids') or []
+    project_ids = []
+    seen = set()
+    for pid in raw_ids:
+        p = str(pid or '').strip()
+        if p and p not in seen:
+            seen.add(p)
+            project_ids.append(p)
+
+    if len(project_ids) < 2:
+        return jsonify({'status': 'error', 'error': '請至少選擇 2 個專案合併為一個專案'}), 400
+
+    proj_records = []
+    for pid in project_ids:
+        ownership = db.check_project_ownership(pid, user_uid)
+        if ownership == 'not_found':
+            return jsonify({'status': 'error', 'error': f'找不到專案: {pid}'}), 404
+        if ownership == 'forbidden':
+            return jsonify({'status': 'error', 'error': f'無權訪問專案: {pid}'}), 403
+        proj = db.get_project(pid, user_uid=user_uid)
+        if proj:
+            proj_records.append(proj)
+
+    series_id = str(data.get('series_id') or '').strip() or f'series_{uuid.uuid4().hex[:12]}'
+    series_title = str(data.get('series_title') or '').strip()
+    if not series_title and proj_records:
+        first_name = Path(proj_records[0].get('filename') or '合集專案').stem
+        series_title = re.sub(r'^(?:\d{10,16}[_-]+)+', '', first_name).strip() or '合集專案'
+
+    for idx, pid in enumerate(project_ids, start=1):
+        db.update_project(
+            pid,
+            user_uid=user_uid,
+            meta={
+                'series_id': series_id,
+                'series_title': series_title,
+                'volume_index': idx,
+            },
+        )
+
+    merged_entries = []
+    if data.get('sync_glossary', True):
+        merged_by_src = {}
+        for pid in project_ids:
+            rows = db.get_glossary(user_uid, pid)
+            for item in db.to_translator_glossary(rows):
+                src = (item.get('src') or '').strip()
+                if not src:
+                    continue
+                if src not in merged_by_src:
+                    merged_by_src[src] = dict(item)
+                else:
+                    existing = merged_by_src[src]
+                    if not (existing.get('dst') or '').strip() and (item.get('dst') or '').strip():
+                        existing['dst'] = item['dst']
+                    existing['frequency'] = max(
+                        int(existing.get('frequency') or 0),
+                        int(item.get('frequency') or 0),
+                    )
+        merged_entries = list(merged_by_src.values())
+        if merged_entries:
+            for pid in project_ids:
+                db.save_glossary(user_uid, pid, merged_entries, replace=True)
+
+    return jsonify({
+        'status': 'success',
+        'series_id': series_id,
+        'series_title': series_title,
+        'project_ids': project_ids,
+        'synced_glossary_count': len(merged_entries),
+    })
+
+
+@projects_bp.route('/api/projects/ungroup', methods=['POST'])
+def api_ungroup_projects():
+    """Ungroup a series project back into individual standalone volume projects."""
+    if not g.current_user:
+        return jsonify({'status': 'error', 'error': 'Unauthorized'}), 401
+    user_uid = g.current_user['uid']
+    data = request.get_json(silent=True) or {}
+    series_id = str(data.get('series_id') or '').strip()
+    target_ids = [str(p or '').strip() for p in (data.get('project_ids') or []) if str(p or '').strip()]
+
+    if series_id and not target_ids:
+        all_projs = db.list_projects(user_uid)
+        target_ids = [
+            p['id'] for p in all_projs
+            if ((p.get('meta') or {}).get('series_id') or '') == series_id
+        ]
+
+    if not target_ids:
+        return jsonify({'status': 'error', 'error': '找不到對應的合集專案'}), 404
+
+    updated_ids = []
+    for pid in target_ids:
+        if db.check_project_ownership(pid, user_uid) != 'ok':
+            return jsonify({'status': 'error', 'error': '無權操作該專案'}), 403
+        db.update_project(
+            pid,
+            user_uid=user_uid,
+            meta={'series_id': '', 'series_title': '', 'volume_index': None},
+        )
+        updated_ids.append(pid)
+
+    return jsonify({'status': 'success', 'ungrouped_ids': updated_ids})
+
+
+@projects_bp.route('/api/projects/series/<series_id>', methods=['DELETE'])
+def api_delete_series(series_id):
+    """Delete every volume project belonging to a series."""
+    if not g.current_user:
+        return jsonify({'status': 'error', 'error': 'Unauthorized'}), 401
+    user_uid = g.current_user['uid']
+    sid = str(series_id or '').strip()
+    if not sid:
+        return jsonify({'status': 'error', 'error': '缺少 series_id'}), 400
+
+    all_projs = db.list_projects(user_uid)
+    target_ids = [
+        p['id'] for p in all_projs
+        if ((p.get('meta') or {}).get('series_id') or '') == sid
+    ]
+    if not target_ids:
+        return jsonify({'status': 'error', 'error': '找不到該合集專案'}), 404
+
+    for pid in target_ids:
+        db.delete_project(pid, user_uid=user_uid)
+        tasks.pop(pid, None)
+
+    return jsonify({'status': 'success', 'deleted_ids': target_ids})
