@@ -1548,7 +1548,7 @@ async function _runBatchRetryForIndices(uids, autoPersist = true) {
         const workerCount = Math.min(concurrency, subBatches.length);
 
         const _sendSubBatchWithRetry = async (sub, subTaskId, controller) => {
-            const retryBackoffs = [600, 1500];
+            const retryBackoffs = [1200, 3000, 6000];
             const subOwnerTaskId = (sub[0] && sub[0]._taskId) || taskId;
             const glossary = await fetchProjectGlossary(subOwnerTaskId);
             const cleanSub = sub.map(({ index, original, context }) => ({ index, original, context }));
@@ -1576,6 +1576,14 @@ async function _runBatchRetryForIndices(uids, autoPersist = true) {
                         })
                     });
                     handleAuthRedirect(response);
+                    if (response.status === 429 && attempt < retryBackoffs.length) {
+                        const ra = parseInt(response.headers.get('Retry-After') || '0', 10);
+                        const waitMs = (Number.isFinite(ra) && ra > 0)
+                            ? Math.min(ra * 1000, 30000)
+                            : retryBackoffs[attempt];
+                        await _sleepWithSignal(waitMs, controller.signal);
+                        continue;
+                    }
                     const data = await parseJsonResponse(response);
                     if (data.status !== 'success') {
                         throw new Error(data.error || '子批次重譯失敗');

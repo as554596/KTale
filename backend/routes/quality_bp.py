@@ -18,6 +18,7 @@ from app_state import (
     _resolve_existing_report_path,
     _resolve_llm_config,
     _resolve_prompt,
+    batch_rate_limit,
     rate_limit,
     tasks,
 )
@@ -561,7 +562,7 @@ def _translate_single_paragraph_item(
 
 
 @quality_bp.route('/api/retry-paragraph', methods=['POST'])
-@rate_limit
+@batch_rate_limit
 def retry_paragraph():
     """Retranslate a single paragraph"""
     data = request.get_json(silent=True) or {}
@@ -1027,7 +1028,7 @@ def _execute_quality_batch_retry(
 
 
 @quality_bp.route('/api/batch-retry', methods=['POST'])
-@rate_limit
+@batch_rate_limit
 def batch_retry():
     """Batch-retranslate multiple paragraphs (supports sub-batching, per-item isolation, incremental persist & resume)"""
     from routes.translate_bp import _resume_in_memory_or_project_task

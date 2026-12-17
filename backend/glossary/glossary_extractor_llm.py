@@ -5,8 +5,10 @@ Uses an LLM API to extract terms (not simple frequency counting).
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
+import random
 import re
 import threading
+import time
 from collections import Counter
 from urllib.parse import urlparse
 
@@ -330,25 +332,43 @@ class GlossaryExtractor:
             output_language=output_language,
         )
 
-        try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.3,
-                max_tokens=4096
-            )
+        max_retries = 3
+        last_err = None
+        for attempt in range(max_retries + 1):
+            try:
+                response = self.client.chat.completions.create(
+                    model=self.model,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0.3,
+                    max_tokens=4096
+                )
 
-            content = response.choices[0].message.content.strip()
+                content = response.choices[0].message.content.strip()
 
-            # Parse JSON
-            return self._parse_json_response(content)
+                # Parse JSON
+                return self._parse_json_response(content)
 
-        except Exception as e:
-            print(f"API call failed: {e}")
-            print(f"Error type: {type(e).__name__}")
-            import traceback
-            traceback.print_exc()
-            raise Exception(f"術語提取失敗: {str(e)}")
+            except Exception as e:
+                last_err = e
+                code = getattr(e, "status_code", None)
+                if code is None:
+                    resp = getattr(e, "response", None)
+                    code = getattr(resp, "status_code", None)
+                msg_l = str(e).lower()
+                is_retryable = (
+                    (isinstance(code, int) and (code == 429 or 500 <= code < 600))
+                    or any(tok in msg_l for tok in ("429", "rate limit", "too many requests", "timeout", "timed out", "connection", "502", "503", "504"))
+                )
+                if is_retryable and attempt < max_retries:
+                    wait_s = min(30.0, (2 ** attempt) * 0.8 + random.uniform(0.1, 0.6))
+                    time.sleep(wait_s)
+                    continue
+                print(f"API call failed: {e}")
+                print(f"Error type: {type(e).__name__}")
+                import traceback
+                traceback.print_exc()
+                raise Exception(f"術語提取失敗: {str(e)}")
+        raise Exception(f"術語提取失敗: {str(last_err)}")
 
     def _parse_json_response(self, response_text):
         """Parse the JSON returned by the AI (three-layer fallback parsing)."""

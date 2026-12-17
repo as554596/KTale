@@ -67,6 +67,7 @@ tasks = {}
 glossary_cache = {}
 _rate_limit_lock = threading.Lock()
 _rate_limit_buckets = defaultdict(deque)
+_batch_rate_limit_buckets = defaultdict(deque)
 _auth_rate_limit_buckets = defaultdict(deque)
 
 
@@ -349,10 +350,14 @@ def _check_bucket_rate_limit(buckets, env_var: str, default_rpm: int):
         while bucket and bucket[0] < cutoff:
             bucket.popleft()
         if len(bucket) >= max_rpm:
-            return jsonify({
+            retry_after = max(1, int(60.0 - (now - bucket[0])) + 1) if bucket else 15
+            resp = jsonify({
                 'status': 'error',
                 'error': '請求過於頻繁，請稍後再試 (Rate limit exceeded)'
-            }), 429
+            })
+            resp.status_code = 429
+            resp.headers['Retry-After'] = str(retry_after)
+            return resp
         bucket.append(now)
     return None
 
@@ -360,7 +365,17 @@ def _check_bucket_rate_limit(buckets, env_var: str, default_rpm: int):
 def rate_limit(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        limited = _check_bucket_rate_limit(_rate_limit_buckets, 'MAX_REQUESTS_PER_MINUTE', 30)
+        limited = _check_bucket_rate_limit(_rate_limit_buckets, 'MAX_REQUESTS_PER_MINUTE', 120)
+        if limited is not None:
+            return limited
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+def batch_rate_limit(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        limited = _check_bucket_rate_limit(_batch_rate_limit_buckets, 'MAX_BATCH_REQUESTS_PER_MINUTE', 300)
         if limited is not None:
             return limited
         return fn(*args, **kwargs)

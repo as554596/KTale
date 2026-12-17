@@ -853,6 +853,7 @@ def test_extract_and_review_failure_logs_and_selective_retry(monkeypatch):
     from glossary_extractor_llm import GlossaryExtractor
     from glossary_review_engine import GlossaryReviewEngine
 
+    monkeypatch.setattr('glossary_extractor_llm.time.sleep', lambda _s: None)
     # 1. Stage 02 extract tracks failed chunk errors & skips completed chunks on retry
     extract_calls = []
 
