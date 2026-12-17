@@ -2047,15 +2047,23 @@ async function runEpubMerge() {
         if (autoTranslateTitle) {
             const settings = typeof loadSettings === 'function' ? loadSettings() : {};
             const inlineKey = typeof getStageSessionKey === 'function' ? getStageSessionKey('translate') : '';
-            const apiConfigId = inlineKey ? '' : (document.getElementById('translateApiConfigSelect')?.value || '');
-            const baseUrl = document.getElementById('translateApiUrl')?.value.trim() || settings.translate_api_url || '';
-            const model = document.getElementById('translateApiModel')?.value.trim() || settings.translate_api_model || '';
+            const selectCfgId = document.getElementById('translateApiConfigSelect')?.value || '';
+            const settingsCfgId = (settings.translate_api_config_id || '').trim();
+            const defaultCfg = Array.isArray(state.apiConfigs)
+                ? (state.apiConfigs.find(c => c.is_default) || state.apiConfigs[0])
+                : null;
+            const apiConfigId = inlineKey ? '' : (selectCfgId || settingsCfgId || (defaultCfg && defaultCfg.id) || '');
             const outLang = typeof normalizeOutputLanguage === 'function'
                 ? normalizeOutputLanguage(settings.output_language)
                 : (settings.output_language || 'zh-TW');
-            if (apiConfigId) fd.append('api_config_id', apiConfigId);
-            if (baseUrl) fd.append('base_url', baseUrl);
-            if (model) fd.append('model', model);
+            if (apiConfigId) {
+                fd.append('api_config_id', apiConfigId);
+            } else {
+                const baseUrl = document.getElementById('translateApiUrl')?.value.trim() || settings.translate_api_url || '';
+                const model = document.getElementById('translateApiModel')?.value.trim() || settings.translate_api_model || '';
+                if (baseUrl) fd.append('base_url', baseUrl);
+                if (model) fd.append('model', model);
+            }
             if (outLang) fd.append('output_language', outLang);
         }
 
@@ -2073,6 +2081,8 @@ async function runEpubMerge() {
 
         const blob = await response.blob();
         const disp = response.headers.get('Content-Disposition') || '';
+        const titleNote = response.headers.get('X-Epub-Title-Note') || '';
+        const fontsRemoved = parseInt(response.headers.get('X-Epub-Fonts-Removed') || '0', 10) || 0;
         const fallbackName = titleVal ? `${titleVal}.epub` : 'merged_book.epub';
         const dlName = _parseContentDispositionFilename(disp, fallbackName);
         const url = URL.createObjectURL(blob);
@@ -2083,8 +2093,15 @@ async function runEpubMerge() {
         a.click();
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
-        _setEpubMergeStatus(`合併完成，已開始下載：${dlName}`, 'success');
-        showToast(`合併完成，已開始下載：${dlName}`);
+        const notes = [];
+        if (titleNote === 'translated') notes.push('已翻譯書名');
+        else if (titleNote && (titleNote.startsWith('config_error:') || titleNote.startsWith('llm_error:') || titleNote === 'no_api_key')) {
+            notes.push(`書名未翻譯 (${titleNote})`);
+        }
+        if (stripFonts) notes.push(`已刪除字型 ${fontsRemoved} 個`);
+        const suffix = notes.length ? `（${notes.join('、')}）` : '';
+        _setEpubMergeStatus(`合併完成${suffix}，已開始下載：${dlName}`, 'success');
+        showToast(`合併完成${suffix}：${dlName}`);
     } catch (err) {
         const msg = `合併失敗：${err.message || err}`;
         _setEpubMergeStatus(msg, 'error');
@@ -2092,6 +2109,35 @@ async function runEpubMerge() {
     } finally {
         _epubMergeState.isMerging = false;
         _renderEpubMergeQueue();
+    }
+}
+
+function onEpubMergeOptionChange() {
+    const autoTrans = Boolean(document.getElementById('epubMergeAutoTranslateTitle')?.checked);
+    const stripFonts = Boolean(document.getElementById('epubMergeStripFonts')?.checked);
+    state.settings = {
+        ...(state.settings || {}),
+        epub_merge_auto_translate_title: autoTrans,
+        epub_merge_strip_fonts: stripFonts,
+    };
+    try {
+        const guestRaw = localStorage.getItem('ktale_guest_settings');
+        const g = guestRaw ? JSON.parse(guestRaw) : {};
+        g.epub_merge_auto_translate_title = autoTrans;
+        g.epub_merge_strip_fonts = stripFonts;
+        localStorage.setItem('ktale_guest_settings', JSON.stringify(g));
+    } catch (e) {}
+    if (state.authStatus && state.authStatus.authenticated) {
+        apiFetch('/api/settings', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                settings: {
+                    epub_merge_auto_translate_title: autoTrans,
+                    epub_merge_strip_fonts: stripFonts,
+                }
+            })
+        }).catch(() => {});
     }
 }
 

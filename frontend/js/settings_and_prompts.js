@@ -30,7 +30,9 @@ function loadSettings() {
         review_max_workers: 5,
         review_batch_size: 10,
         translate_max_workers: 10,
-        translate_batch_size: 15
+        translate_batch_size: 15,
+        epub_merge_auto_translate_title: true,
+        epub_merge_strip_fonts: true
     };
     const merged = { ...defaults, ...state.settings };
     merged.output_language = normalizeOutputLanguage(merged.output_language);
@@ -76,6 +78,15 @@ function applySettingsToForm(settings) {
             el.value = String(Number.isFinite(n) && n >= 1 ? n : fallback);
         }
     });
+
+    const autoTransEl = document.getElementById('epubMergeAutoTranslateTitle');
+    if (autoTransEl) {
+        autoTransEl.checked = settings.epub_merge_auto_translate_title !== false;
+    }
+    const stripFontsEl = document.getElementById('epubMergeStripFonts');
+    if (stripFontsEl) {
+        stripFontsEl.checked = settings.epub_merge_strip_fonts !== false;
+    }
 }
 
 let _numericSettingSaveTimers = {};

@@ -690,32 +690,58 @@ def _translate_book_title_with_default_api(
 ):
     """Translate a non-Chinese book title using KTale's default translate LLM config.
 
-    Returns (combined_title_for_output, translated_zh_title).
-    Falls back safely to (orig_title, '') when no API key is available or translation fails.
+    Returns (combined_title_for_output, translated_zh_title, status_note).
+    Falls back safely to (orig_title, '', note) when no API key is available or translation fails.
     """
     clean_orig = re.sub(r'^(?:\d{10,16}[_-]+)+', '', str(orig_title or '')).strip()
+    clean_orig = re.sub(r'\s*[\(（]\s*\d+\s*[～~\-]\s*\d+\s*[卷集冊話]?[\)）]\s*$', '', clean_orig).strip()
     if not clean_orig:
-        return '', ''
-    has_non_zh = bool(re.search(r'[\uac00-\ud7af\u3040-\u30ff]', clean_orig)) or (
-        not re.search(r'[\u4e00-\u9fff]', clean_orig) and bool(re.search(r'[A-Za-z]', clean_orig))
-    )
+        return '', '', 'empty_title'
+
+    # Already bilingual (contains both Hanzi and Hangul/Kana) -> do not double-translate
+    has_han = bool(re.search(r'[\u4e00-\u9fff]', clean_orig))
+    has_ko_ja = bool(re.search(r'[\uac00-\ud7af\u3040-\u30ff]', clean_orig))
+    if has_han and has_ko_ja:
+        return clean_orig, clean_orig, 'already_bilingual'
+
+    has_non_zh = has_ko_ja or (not has_han and bool(re.search(r'[A-Za-z]', clean_orig)))
     if not has_non_zh:
-        return clean_orig, clean_orig
+        return clean_orig, clean_orig, 'already_chinese'
+
+    has_inline_key = bool((request.headers.get('X-User-API-Key') or '').strip())
+    effective_cfg_id = str(api_config_id or '').strip()
+    if user_uid and not effective_cfg_id and not has_inline_key:
+        try:
+            user_settings = db.get_all_settings(user_uid) or {}
+            effective_cfg_id = str(user_settings.get('translate_api_config_id') or '').strip()
+        except Exception:
+            pass
+
+    resolve_payload = {'api_config_id': effective_cfg_id}
+    if has_inline_key or not user_uid:
+        resolve_payload['base_url'] = base_url
+        resolve_payload['model'] = model
+    else:
+        # Let encrypted saved/default API config supply its own base_url & model_name unless none exists
+        saved_default = (
+            db.get_api_config(effective_cfg_id, user_uid, include_encrypted=False)
+            if effective_cfg_id
+            else db.get_default_api_config(user_uid, include_encrypted=False)
+        )
+        if not saved_default:
+            resolve_payload['base_url'] = base_url
+            resolve_payload['model'] = model
 
     try:
         api_key, resolved_url, resolved_model = _resolve_llm_config(
-            {
-                'api_config_id': api_config_id,
-                'base_url': base_url,
-                'model': model,
-            },
+            resolve_payload,
             user_uid=user_uid,
             role='translate',
         )
-    except _ApiLookupError:
-        return clean_orig, ''
+    except _ApiLookupError as exc:
+        return clean_orig, '', f'config_error:{exc.message}'
     if not api_key:
-        return clean_orig, ''
+        return clean_orig, '', 'no_api_key'
 
     lang_lower = (output_language or 'zh-TW').lower()
     if 'cn' in lang_lower or 'hans' in lang_lower:
@@ -756,16 +782,17 @@ def _translate_book_title_with_default_api(
                 },
             ],
             temperature=0.2,
-            max_tokens=120,
+            max_tokens=512,
         )
         raw_out = (resp.choices[0].message.content or '').strip()
-        first_line = raw_out.splitlines()[0].strip() if raw_out else ''
+        raw_out = re.sub(r'<think>.*?</think>', '', raw_out, flags=re.IGNORECASE | re.DOTALL).strip()
+        first_line = next((ln.strip() for ln in raw_out.splitlines() if ln.strip()), '')
         zh_title = re.sub(r'^[《「『"\'\s]+|[》」』"\'\s]+$', '', first_line).strip()
         if zh_title and zh_title != clean_orig:
-            return f"{zh_title} {clean_orig}", zh_title
-    except Exception:
-        pass
-    return clean_orig, ''
+            return f"{zh_title} {clean_orig}", zh_title, 'translated'
+        return clean_orig, '', 'empty_output'
+    except Exception as exc:
+        return clean_orig, '', f'llm_error:{type(exc).__name__}'
 
 
 @projects_bp.route('/api/epub/merge', methods=['POST'])
@@ -919,6 +946,7 @@ def api_merge_epub():
             cover_filename = cname
 
         effective_title = title
+        title_note = 'disabled'
         if auto_translate_title:
             orig_base = title or extract_first_epub_title(resolved_sources[0][0]) or first_label
             proj_glossary = []
@@ -929,7 +957,7 @@ def api_merge_epub():
                 )
                 if first_proj_id:
                     proj_glossary = db.get_glossary(user_uid, str(first_proj_id)) or []
-            combined_title, _zh = _translate_book_title_with_default_api(
+            combined_title, _zh, title_note = _translate_book_title_with_default_api(
                 orig_base,
                 user_uid=user_uid,
                 api_config_id=api_config_id,
@@ -965,6 +993,8 @@ def api_merge_epub():
             as_attachment=True,
             download_name=dl_filename,
         )
+        resp.headers['X-Epub-Title-Note'] = title_note
+        resp.headers['X-Epub-Fonts-Removed'] = str(meta.get('fonts_removed', 0))
         resp.call_on_close(_cleanup)
         return resp
     except ValueError as exc:

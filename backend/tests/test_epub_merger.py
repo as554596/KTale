@@ -494,6 +494,8 @@ def test_strip_fonts_option_and_auto_translate_title(client, tmp_path, monkeypat
         content_type="multipart/form-data",
     ) as resp:
         assert resp.status_code == 200
+        assert resp.headers.get("X-Epub-Title-Note") == "translated"
+        assert resp.headers.get("X-Epub-Fonts-Removed") == "2"
         disp = urllib.parse.unquote(resp.headers.get("Content-Disposition", ""))
         assert "天使不會等待天秤傾斜 천사는 천칭이 기울길 기다리지 않는다.zh.epub" in disp
         merged_bytes = resp.get_data()
@@ -506,3 +508,54 @@ def test_strip_fonts_option_and_auto_translate_title(client, tmp_path, monkeypat
         dc_title = opf.find(".//{http://purl.org/dc/elements/1.1/}title")
         assert dc_title is not None
         assert dc_title.text == "天使不會等待天秤傾斜 천사는 천칭이 기울길 기다리지 않는다"
+
+    # 3. Respects saved translate_api_config_id (non-default custom model/url) & strips <think> blocks
+    custom_cfg = db.create_api_config(
+        user_uid="uid-epub-a",
+        label="Custom Flash",
+        provider="custom",
+        base_url="https://custom.llm.local/v1",
+        model_name="deepseek-flash",
+        api_key_encrypted=crypto.encrypt_secret("sk-custom-flash"),
+        key_last4="lash",
+        is_default=False,
+    )
+    db.set_settings("uid-epub-a", {"translate_api_config_id": custom_cfg["id"]})
+    custom_seen = []
+
+    class CustomCompletions:
+        def create(self, **kwargs):
+            custom_seen.append(kwargs["model"])
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="<think>reasoning</think>\n天使不會等待天秤傾斜"))],
+            )
+
+    monkeypatch.setattr(
+        projects_bp,
+        "_build_openai_client",
+        lambda api_key, base_url, max_concurrency=1: (
+            custom_seen.append((api_key, base_url)) or SimpleNamespace(chat=SimpleNamespace(completions=CustomCompletions()))
+        ),
+    )
+
+    with client.post(
+        "/api/epub/merge",
+        headers={"Authorization": "Bearer token-epub-a"},
+        data={
+            "title": "천사는 천칭이 기울길 기다리지 않는다 (1～9卷)",
+            "auto_translate_title": "true",
+            "strip_fonts": "true",
+            "files": [
+                (io.BytesIO(ep1.read_bytes()), "1.epub"),
+                (io.BytesIO(ep2.read_bytes()), "2.epub"),
+            ],
+        },
+        content_type="multipart/form-data",
+    ) as resp2:
+        assert resp2.status_code == 200
+        assert resp2.headers.get("X-Epub-Title-Note") == "translated"
+        assert resp2.headers.get("X-Epub-Fonts-Removed") == "2"
+        disp2 = urllib.parse.unquote(resp2.headers.get("Content-Disposition", ""))
+        assert "天使不會等待天秤傾斜 천사는 천칭이 기울길 기다리지 않는다.zh.epub" in disp2
+
+    assert custom_seen == [("sk-custom-flash", "https://custom.llm.local/v1"), "deepseek-flash"]
