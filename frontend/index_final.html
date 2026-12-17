@@ -151,6 +151,7 @@
                         <button type="button" class="btn btn-secondary btn-sm" id="btnSelectAllStandalone" onclick="toggleSelectAllStandaloneProjects()">全選未分組</button>
                         <input type="text" class="form-input" id="mergeSeriesTitleInput" oninput="this.dataset.userEdited='1'" placeholder="輸入合併後的專案名稱（例如：小說 1~9）" style="flex:1;min-width:190px;margin:0;">
                         <button type="button" class="btn btn-primary btn-sm" id="btnMergeSelectedProjects" onclick="mergeSelectedProjects()" disabled>合併已選為一個專案</button>
+                        <button type="button" class="btn btn-secondary btn-sm" id="btnDirectEpubMergeSelected" onclick="mergeSelectedProjectsToEpub()" disabled>無損合併為 EPUB</button>
                     </div>
                     <div id="savedProjectsMainList">
                         <div style="font-size:13px;color:var(--text-muted);">載入中...</div>
@@ -168,6 +169,7 @@
                     </div>
 
                     <div class="epub-merge-sources">
+                        <div class="epub-merge-auto-bar hidden" id="epubMergeAutoBar"></div>
                         <div class="epub-merge-dropzone" id="epubMergeDropzone"
                              onclick="document.getElementById('epubMergeFileInput').click()"
                              ondragover="event.preventDefault(); this.classList.add('dragover')"
@@ -197,7 +199,7 @@
                     <div class="grid grid-2" style="margin-top:14px;">
                         <div class="form-group" style="margin-bottom:0;">
                             <label class="form-label" for="epubMergeTitleInput">合併後書名（選填，預設沿用首卷）</label>
-                            <input type="text" class="form-input" id="epubMergeTitleInput" placeholder="例如：小說全集 1~9">
+                            <input type="text" class="form-input" id="epubMergeTitleInput" oninput="this.dataset.userEdited='1'" placeholder="例如：小說全集">
                         </div>
                         <div class="form-group" style="margin-bottom:0;">
                             <label class="form-label" for="epubMergeAuthorInput">作者（選填，預設沿用首卷）</label>

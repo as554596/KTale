@@ -2050,6 +2050,47 @@ h1, h2, h3, .serif {
     color: var(--text-muted);
 }
 
+.epub-merge-auto-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+    border-radius: 8px;
+}
+
+.epub-merge-auto-header {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-muted);
+}
+
+.epub-merge-auto-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 8px 10px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+    border-radius: 6px;
+}
+
+.epub-merge-auto-title {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-ink);
+}
+
+.epub-merge-auto-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
 /* Desktop */
 @media (min-width: 900px) {
     .sidebar {
