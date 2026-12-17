@@ -141,18 +141,18 @@
                         <option value="custom">自訂端點 (Custom URL)</option>
                     </select>
                 </div>
-                <div>
+                <div class="qc-field-wide">
                     <label class="qc-field-label" for="qcApiUrl">重譯 API 端點 URL</label>
                     <input type="text" class="qc-input" id="qcApiUrl" value="https://api.deepseek.com" oninput="qcOnUrlInput()">
                 </div>
-                <div>
+                <div class="qc-field-wide">
                     <label class="qc-field-label" for="qcApiKey">API 金鑰</label>
                     <div class="qc-model-row">
                         <input type="password" class="qc-input" id="qcApiKey" placeholder="貼上 API Key（例如 sk-...）" autocomplete="off" oninput="qcOnKeyInput()">
                         <button type="button" class="btn btn-secondary" style="white-space:nowrap;padding:7px 10px;font-size:12px;" id="qcKeyToggleBtn" onclick="qcToggleKeyVisibility(this)">顯示</button>
                     </div>
                 </div>
-                <div>
+                <div class="qc-field-wide">
                     <label class="qc-field-label" for="qcApiModel">重譯模型</label>
                     <div class="qc-model-row">
                         <input type="text" class="qc-input" id="qcApiModel" value="deepseek-chat" placeholder="輸入模型 ID 或取得模型" oninput="qcClearTestStatus()">

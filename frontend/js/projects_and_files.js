@@ -834,6 +834,10 @@ async function groupCurrentFilesAsProject() {
     }
 }
 
+function _cleanDisplayProjectTitle(rawName) {
+    return String(rawName || '').trim().replace(/^(?:\d{10,16}[_-]+)+/, '').trim() || String(rawName || '');
+}
+
 function renderSavedProjects() {
     const sidebarEl = document.getElementById('sidebarProjectsList');
     const mainEl = document.getElementById('savedProjectsMainList');
@@ -906,9 +910,10 @@ function renderSavedProjects() {
                 ? `${prog.completed_chunks}/${prog.total_chunks}`
                 : `${percent}%`;
             const pid = escapeHtml(p.id);
+            const cleanProjName = _cleanDisplayProjectTitle(p.original_filename || p.filename);
             return `
                 <div class="project-drawer-item"${isUntranslated ? ` style="cursor:pointer;" onclick="openProjectForExtraction('${pid}')"` : ''}>
-                    <div class="project-drawer-title" title="${escapeHtml(p.filename)}">${escapeHtml(p.filename)}</div>
+                    <div class="project-drawer-title" title="${escapeHtml(cleanProjName)}">${escapeHtml(cleanProjName)}</div>
                     <div class="project-drawer-meta">
                         <span class="badge ${_badgeClass(p.status)}">${_statusLabel(p.status)}</span>
                         <span>${countText}</span>
@@ -944,26 +949,24 @@ function renderSavedProjects() {
                 }).join('');
 
                 return `
-                    <div class="file-item" style="flex-direction:column;align-items:stretch;gap:10px;border-left:3px solid var(--accent-primary, #2F5241);">
-                        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
-                            <div class="file-item-info">
-                                <div class="file-item-name" style="font-weight:600;">${escapeHtml(entry.title)}</div>
-                                <div class="file-item-size">
-                                    <span class="badge ${allDone ? 'badge-completed' : 'badge-processing'}">合集專案 · 共 ${vols.length} 卷</span>
-                                    <span style="margin-left:8px;">已完成 ${doneCount} / ${vols.length} 卷 · 總進度 ${avgPct}%</span>
-                                </div>
-                            </div>
-                            <div style="display:flex;gap:8px;flex-wrap:wrap;" onclick="event.stopPropagation()">
-                                <button class="btn btn-primary btn-sm" onclick="openSeriesForExtraction('${sid}')">開啟全部 ${vols.length} 卷（02 術語提取）</button>
-                                ${!allDone ? `<button class="btn btn-secondary btn-sm" onclick="resumeSeriesTranslation('${sid}')">連續翻譯剩餘卷</button>` : ''}
-                                ${doneCount > 0 ? `<button class="btn btn-secondary btn-sm" onclick="openSeriesQuality('${sid}')">一次校對所有卷</button>` : ''}
-                                ${hasAnyResult ? `<button class="btn btn-secondary btn-sm" onclick="downloadSeriesZip('${sid}')">下載全部 ZIP</button>` : ''}
-                                ${hasAnyResult && vols.filter(v => v.file_type === 'epub' && ((v.meta && v.meta.result_file) || v.status === 'completed')).length >= 2 ? `<button class="btn btn-secondary btn-sm" onclick="loadSeriesIntoEpubMerger('${sid}', true)">一鍵無損合併 EPUB</button>` : ''}
-                                <button class="btn btn-secondary btn-sm" onclick="ungroupSeries('${sid}')">拆分為單卷</button>
-                                <button class="btn btn-danger-outline btn-sm" onclick="deleteSavedSeries('${sid}')">刪除</button>
+                    <div class="file-item project-card project-series-card">
+                        <div class="project-card-header">
+                            <div class="project-card-title">${escapeHtml(_cleanDisplayProjectTitle(entry.title))}</div>
+                            <div class="project-card-meta">
+                                <span class="badge ${allDone ? 'badge-completed' : 'badge-processing'}">合集專案 · 共 ${vols.length} 卷</span>
+                                <span>已完成 ${doneCount} / ${vols.length} 卷 · 總進度 ${avgPct}%</span>
                             </div>
                         </div>
-                        <div style="display:flex;gap:6px;flex-wrap:wrap;">${volsHtml}</div>
+                        <div class="project-card-actions" onclick="event.stopPropagation()">
+                            <button class="btn btn-primary btn-sm" onclick="openSeriesForExtraction('${sid}')">開啟全部 ${vols.length} 卷（02 術語提取）</button>
+                            ${!allDone ? `<button class="btn btn-secondary btn-sm" onclick="resumeSeriesTranslation('${sid}')">連續翻譯剩餘卷</button>` : ''}
+                            ${doneCount > 0 ? `<button class="btn btn-secondary btn-sm" onclick="openSeriesQuality('${sid}')">一次校對所有卷</button>` : ''}
+                            ${hasAnyResult ? `<button class="btn btn-secondary btn-sm" onclick="downloadSeriesZip('${sid}')">下載全部 ZIP</button>` : ''}
+                            ${hasAnyResult && vols.filter(v => v.file_type === 'epub' && ((v.meta && v.meta.result_file) || v.status === 'completed')).length >= 2 ? `<button class="btn btn-secondary btn-sm" onclick="loadSeriesIntoEpubMerger('${sid}', true)">一鍵無損合併 EPUB</button>` : ''}
+                            <button class="btn btn-secondary btn-sm" onclick="ungroupSeries('${sid}')">拆分為單卷</button>
+                            <button class="btn btn-danger-outline btn-sm" onclick="deleteSavedSeries('${sid}')">刪除</button>
+                        </div>
+                        <div class="project-series-vols">${volsHtml}</div>
                     </div>
                 `;
             }
@@ -978,20 +981,21 @@ function renderSavedProjects() {
                 : `${percent}%`;
             const pid = escapeHtml(p.id);
             const isChecked = (state.selectedProjectIdsToGroup || []).includes(p.id);
+            const cleanName = _cleanDisplayProjectTitle(p.original_filename || p.filename);
             return `
-                <div class="file-item" style="flex-wrap:wrap;${isUntranslated ? 'cursor:pointer;' : ''}"${isUntranslated ? ` onclick="openProjectForExtraction('${pid}')"` : ''}>
-                    <div class="file-item-info" style="display:flex;align-items:flex-start;gap:8px;">
-                        <input type="checkbox" class="proj-merge-cb" value="${pid}" ${isChecked ? 'checked' : ''} onchange="onToggleProjectMergeCheck('${pid}', this.checked)" onclick="event.stopPropagation()" style="margin-top:4px;cursor:pointer;" title="勾選以合併為單一專案">
-                        <div>
-                            <div class="file-item-name">${escapeHtml(p.filename)}</div>
-                            <div class="file-item-size">
-                                <span class="badge ${_badgeClass(p.status)}">${_statusLabel(p.status)}</span>
-                                <span style="margin-left:8px;">${escapeHtml((p.file_type || '').toUpperCase())}</span>
-                                <span style="margin-left:8px;">進度: ${countText}</span>
-                            </div>
+                <div class="file-item project-card"${isUntranslated ? ' style="cursor:pointer;"' : ''}${isUntranslated ? ` onclick="openProjectForExtraction('${pid}')"` : ''}>
+                    <div class="project-card-header">
+                        <div class="project-card-title-row">
+                            <input type="checkbox" class="proj-merge-cb" value="${pid}" ${isChecked ? 'checked' : ''} onchange="onToggleProjectMergeCheck('${pid}', this.checked)" onclick="event.stopPropagation()" title="勾選以合併為單一專案">
+                            <span class="project-card-title" title="${escapeHtml(p.filename)}">${escapeHtml(cleanName)}</span>
+                        </div>
+                        <div class="project-card-meta">
+                            <span class="badge ${_badgeClass(p.status)}">${_statusLabel(p.status)}</span>
+                            <span>${escapeHtml((p.file_type || '').toUpperCase())}</span>
+                            <span>進度：${countText}</span>
                         </div>
                     </div>
-                    <div style="display:flex;gap:8px;flex-wrap:wrap;" onclick="event.stopPropagation()">
+                    <div class="project-card-actions" onclick="event.stopPropagation()">
                         ${isUntranslated
                             ? `<button class="btn btn-primary btn-sm" onclick="openProjectForExtraction('${pid}')">前往 02 術語提取</button>`
                             : `${p.status !== 'completed' ? `<button class="btn btn-primary btn-sm" onclick="resumeProject('${pid}')">繼續翻譯</button>` : ''}

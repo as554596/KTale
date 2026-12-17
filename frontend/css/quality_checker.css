@@ -619,9 +619,13 @@ input, select, textarea, button {
 
 .qc-model-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-    gap: 10px;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 12px;
     align-items: end;
+}
+
+.qc-field-wide {
+    grid-column: span 2;
 }
 
 .qc-field-label {
@@ -652,6 +656,50 @@ input, select, textarea, button {
 .qc-model-row {
     display: flex;
     gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+}
+
+.qc-model-row .qc-input {
+    flex: 1 1 200px;
+    min-width: 170px;
+}
+
+@media (max-width: 720px) {
+    .topbar {
+        padding: 12px 14px;
+        flex-wrap: wrap;
+    }
+
+    .container {
+        margin: 16px auto;
+        padding: 0 14px 40px;
+    }
+
+    .stats-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .qc-field-wide {
+        grid-column: auto;
+    }
+
+    .qc-model-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .qc-model-row .qc-input {
+        min-width: 0;
+        flex: 1 1 100%;
+    }
+
+    .qc-picker-box {
+        grid-template-columns: 1fr;
+    }
+
+    .paragraph-item {
+        padding: 14px;
+    }
 }
 
 .qc-picker-box {
