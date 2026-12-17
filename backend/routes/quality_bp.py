@@ -272,11 +272,26 @@ def get_quality_report(task_id):
                 upgraded['chapters'] = chs
             _atomic_write_json(report_path, upgraded)
             report = upgraded
-        elif ver == 3:
-            from quality.epub_quality_report import compute_report_summary_and_chapters
+        elif ver == 3 or (ver >= 4 and not report.get('english_leak_checked')):
+            from quality.epub_quality_report import (
+                apply_unexpected_english_check,
+                compute_report_summary_and_chapters,
+            )
             all_items = report.get('all_paragraphs') or report.get('items') or []
+            if not report.get('english_leak_checked'):
+                proj_glossary = []
+                if user_uid and project:
+                    proj_glossary = db.to_translator_glossary(db.get_glossary(user_uid, task_id))
+                elif task:
+                    proj_glossary = (task.get('params') or {}).get('glossary') or []
+                src_lang = (project or {}).get('source_lang', 'ko')
+                tgt_lang = (project or {}).get('target_lang', 'zh')
+                apply_unexpected_english_check(
+                    all_items, glossary=proj_glossary, source_lang=src_lang, target_lang=tgt_lang
+                )
             s, probs, chs = compute_report_summary_and_chapters(all_items)
             report['report_version'] = 4
+            report['english_leak_checked'] = True
             report['summary'] = s
             report['low_quality_paragraphs'] = probs
             report['chapters'] = chs

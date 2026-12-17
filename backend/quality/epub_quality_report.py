@@ -29,6 +29,65 @@ _ANOMALY_RULES = [
 ]
 _FOREIGN_SCRIPT_RE = re.compile(r"[\u0400-\u04ff\u0e00-\u0e7f\u0600-\u06ff]")
 _KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
+# Lookarounds on ASCII letters avoid failing at CJK-ASCII boundaries (since CJK chars match \w in Python 3)
+_ENGLISH_WORD_RE = re.compile(r"(?<![A-Za-z])[A-Za-z]{2,}(?![A-Za-z])")
+_URL_OR_TAG_RE = re.compile(r"https?://\S+|www\.\S+|\S+@\S+\.\S+|<[^>]+>", re.I)
+_ALLOWED_EN_ACRONYMS = frozenset({
+    "AI", "OK", "VIP", "MVP", "NPC", "BGM", "CCTV", "SNS", "CEO", "CFO", "CTO", "COO",
+    "DNA", "GPS", "PC", "TV", "ID", "IQ", "EQ", "HP", "MP", "SP", "XP", "LP", "CD",
+    "DVD", "USB", "PDF", "APP", "MC", "PD", "DJ", "MV", "CF", "CG", "OST", "PK", "VS",
+    "KO", "RPG", "MMO", "FPS", "DIY", "ATM", "ICU", "ER", "FBI", "CIA", "UN", "EU",
+    "US", "UK", "IT", "HR", "PR", "UI", "UX", "AR", "VR", "LED", "FAQ",
+})
+_ALLOWED_EN_UNITS = frozenset({"cm", "mm", "km", "kg", "mg", "ml", "dl", "gb", "mb", "kb", "tb", "hz"})
+
+
+def _extract_glossary_en_tokens(glossary) -> set:
+    tokens = set()
+    if not glossary:
+        return tokens
+    items = glossary.items() if isinstance(glossary, dict) else glossary
+    for entry in items:
+        if isinstance(entry, dict):
+            dst = str(entry.get("dst") or "")
+        elif isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            dst = str(entry[1] or "")
+        else:
+            dst = ""
+        for tok in _ENGLISH_WORD_RE.findall(dst):
+            tokens.add(tok.lower())
+    return tokens
+
+
+def detect_unexpected_english(src: str, tgt: str, glossary=None, source_lang: str = "ko", target_lang: str = "zh"):
+    """Detect stray English words in Chinese output when the source text contained no English."""
+    if not (target_lang or "zh").lower().startswith("zh"):
+        return []
+    if (source_lang or "").lower() == "en":
+        return []
+    src_str = (src or "").strip()
+    tgt_str = (tgt or "").strip()
+    if not src_str or not tgt_str or src_str == tgt_str:
+        return []
+
+    src_clean = _URL_OR_TAG_RE.sub(" ", _PLACEHOLDER_RE.sub(" ", src_str))
+    if _ENGLISH_WORD_RE.search(src_clean):
+        return []
+
+    tgt_clean = _URL_OR_TAG_RE.sub(" ", _PLACEHOLDER_RE.sub(" ", tgt_str))
+    candidates = _ENGLISH_WORD_RE.findall(tgt_clean)
+    if not candidates:
+        return []
+
+    glossary_tokens = _extract_glossary_en_tokens(glossary)
+    bad = []
+    for tok in candidates:
+        if tok in _ALLOWED_EN_ACRONYMS:
+            continue
+        if tok.lower() in _ALLOWED_EN_UNITS or tok.lower() in glossary_tokens:
+            continue
+        bad.append(tok)
+    return list(dict.fromkeys(bad))
 
 
 def _strip_for_measure(text: str) -> str:
@@ -153,6 +212,11 @@ def evaluate_translation_quality(
         anomaly_reasons.append("異常外語字元外洩")
     if src_lang == "ko" and _KANA_RE.search(tgt) and not _KANA_RE.search(src):
         anomaly_reasons.append("未預期日文假名外洩")
+    unexpected_en = detect_unexpected_english(
+        src, tgt, glossary=glossary, source_lang=source_lang, target_lang=target_lang
+    )
+    if unexpected_en:
+        anomaly_reasons.append(f"未預期英文外洩：{', '.join(unexpected_en[:4])}")
     if anomaly_reasons:
         _add("anomaly", f"模型異常（{'、'.join(anomaly_reasons)}）")
         score = min(score - 40, 40)
@@ -350,6 +414,7 @@ def build_quality_report_v2(
     summary, problems, chapters = compute_report_summary_and_chapters(normalized_items)
     return {
         "report_version": 4,
+        "english_leak_checked": True,
         "file_type": file_type,
         "output_file": str(output_file or ""),
         "stats": stats or {},
@@ -358,6 +423,42 @@ def build_quality_report_v2(
         "low_quality_paragraphs": problems,
         "all_paragraphs": normalized_items,
     }
+
+
+def apply_unexpected_english_check(items, glossary=None, source_lang: str = "ko", target_lang: str = "zh") -> bool:
+    """Backfill unexpected English leakage detection onto existing report items without overwriting edits."""
+    changed = False
+    for item in items or []:
+        if item.get("dismissed") or item.get("edited"):
+            continue
+        issues = list(item.get("issues") or [])
+        if any("未預期英文外洩" in str(iss) for iss in issues):
+            continue
+        src = item.get("source_text")
+        if src is None:
+            src = item.get("original", "")
+        tgt = item.get("translated_text")
+        if tgt is None:
+            tgt = item.get("text", "")
+        unexpected_en = detect_unexpected_english(
+            src, tgt, glossary=glossary, source_lang=source_lang, target_lang=target_lang
+        )
+        if not unexpected_en:
+            continue
+        issue_types = list(item.get("issue_types") or [])
+        if "anomaly" not in issue_types:
+            issue_types.append("anomaly")
+        issues.append(f"模型異常（未預期英文外洩：{', '.join(unexpected_en[:4])}）")
+        conf = item.get("confidence", 1.0)
+        try:
+            conf_f = float(conf if conf is not None else 1.0)
+        except (TypeError, ValueError):
+            conf_f = 1.0
+        item["issue_types"] = issue_types
+        item["issues"] = issues
+        item["confidence"] = max(0.0, round(min(conf_f - 0.4, 0.4), 2))
+        changed = True
+    return changed
 
 
 def _collect_xhtml_text_nodes(soup: BeautifulSoup) -> List[NavigableString]:

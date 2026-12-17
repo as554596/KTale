@@ -1670,3 +1670,88 @@ def test_batch_retry_multi_sentence_single_api_call_with_selective_fallback(clie
     assert resp_gl.status_code == 200
     assert "한국어 -> 韓語(語言名)" in captured_batch_prompts[-1]
     assert "존재하지않는단어" not in captured_batch_prompts[-1]
+
+
+def test_unexpected_english_leak_detection_and_v4_backfill(client, tmp_path):
+    from quality.epub_quality_report import evaluate_translation_quality
+
+    # 1. Source without English + stray English in translation -> flagged as anomaly
+    ev1 = evaluate_translation_quality("그녀는 조용히 말했다.", "她突然說了hello world。", source_lang="ko", target_lang="zh")
+    assert "anomaly" in ev1["issue_types"]
+    assert any("未預期英文外洩" in iss for iss in ev1["issues"])
+    assert ev1["confidence"] <= 0.4
+
+    # CJK-ASCII boundary (no spaces around English word)
+    ev2 = evaluate_translation_quality("이것은 책이다.", "這是the書", source_lang="ko", target_lang="zh")
+    assert "anomaly" in ev2["issue_types"]
+    assert any("the" in iss for iss in ev2["issues"])
+
+    # 2. Source WITH English, allowed acronym/unit, or glossary English term -> not flagged
+    ev_src_en = evaluate_translation_quality("그녀는 hello라고 말했다.", "她說了 hello。", source_lang="ko", target_lang="zh")
+    assert "anomaly" not in ev_src_en["issue_types"]
+
+    ev_acronym = evaluate_translation_quality(
+        "에이아이 시스템과 키 180센티.",
+        "啟動 AI 系統，身高 180cm。",
+        source_lang="ko",
+        target_lang="zh",
+    )
+    assert "anomaly" not in ev_acronym["issue_types"]
+
+    ev_glossary = evaluate_translation_quality(
+        "길드 마스터",
+        "Guild 會長",
+        glossary=[{"src": "길드", "dst": "Guild"}],
+        source_lang="ko",
+        target_lang="zh",
+    )
+    assert "anomaly" not in ev_glossary["issue_types"]
+
+    # 3. Cached report_version=4 without english_leak_checked gets backfilled on GET
+    db.upsert_user("uid-qc-a", "qca@example.com", "QC User A", "password")
+    txt_src = tmp_path / "en_leak.txt"
+    txt_out = tmp_path / "en_leak_translated.txt"
+    txt_src.write_text("문장 하나\n문장 둘", encoding="utf-8")
+    txt_out.write_text("第一句\n第二句 chapter 壞掉了", encoding="utf-8")
+
+    report_path = tmp_path / "en_leak_translated_quality_report.json"
+    items = [
+        {"index": 0, "original": "문장 하나", "source_text": "문장 하나", "text": "第一句", "translated_text": "第一句", "confidence": 1.0, "issue_types": [], "issues": []},
+        {"index": 1, "original": "문장 둘", "source_text": "문장 둘", "text": "第二句 chapter 壞掉了", "translated_text": "第二句 chapter 壞掉了", "confidence": 1.0, "issue_types": [], "issues": []},
+    ]
+    report_path.write_text(
+        json.dumps({
+            "report_version": 4,
+            "file_type": "txt",
+            "summary": {"total": 2, "problem_count": 0, "low_quality_count": 0},
+            "low_quality_paragraphs": [],
+            "all_paragraphs": items,
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    db.create_project(
+        project_id="qc_en_leak_v4",
+        user_uid="uid-qc-a",
+        filename="en_leak.txt",
+        file_type="txt",
+        source_lang="ko",
+        target_lang="zh",
+        status="completed",
+        meta={"file_path": str(txt_src), "result_file": str(txt_out)},
+    )
+
+    res = client.get(
+        "/api/quality-report/qc_en_leak_v4",
+        headers={"Authorization": "Bearer token-qc-a"},
+    )
+    assert res.status_code == 200
+    report = res.get_json()["report"]
+    assert report["report_version"] == 4
+    assert report["english_leak_checked"] is True
+    assert report["summary"]["problem_count"] == 1
+    assert "anomaly" in report["all_paragraphs"][1]["issue_types"]
+    assert any("未預期英文外洩" in iss and "chapter" in iss for iss in report["all_paragraphs"][1]["issues"])
+
+    persisted = json.loads(report_path.read_text(encoding="utf-8"))
+    assert persisted["english_leak_checked"] is True
+    assert persisted["summary"]["problem_count"] == 1
