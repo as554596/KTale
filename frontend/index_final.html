@@ -207,6 +207,17 @@
                         </div>
                     </div>
 
+                    <div class="epub-merge-options-row">
+                        <label class="epub-merge-option-check">
+                            <input type="checkbox" id="epubMergeAutoTranslateTitle" checked>
+                            <span>合併時使用預設翻譯 API 翻譯書名（存為 <code>中文 原文書名.zh.epub</code>）</span>
+                        </label>
+                        <label class="epub-merge-option-check">
+                            <input type="checkbox" id="epubMergeStripFonts">
+                            <span>刪除 EPUB 中的全部字型檔（.ttf / .otf / .woff，大幅縮小體積）</span>
+                        </label>
+                    </div>
+
                     <div class="epub-merge-footer">
                         <div class="epub-merge-cover-row">
                             <input type="file" id="epubMergeCoverInput" accept="image/jpeg,image/png,image/webp,image/gif,image/svg+xml" style="display:none" onchange="handleEpubMergeCoverChange(event)">

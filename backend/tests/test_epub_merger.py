@@ -407,3 +407,102 @@ def test_api_epub_merge_saved_projects_and_ownership(client, tmp_path, monkeypat
     with zipfile.ZipFile(io.BytesIO(merged), "r") as zf:
         assert "第一冊內容" in zf.read("OEBPS/book_001/Text/ch1.xhtml").decode("utf-8")
         assert "第二冊內容" in zf.read("OEBPS/book_002/Text/ch1.xhtml").decode("utf-8")
+
+
+def test_strip_fonts_option_and_auto_translate_title(client, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import crypto
+    import routes.projects_bp as projects_bp
+
+    ep1 = _make_synthetic_epub(
+        tmp_path / "k1.epub",
+        title="천사는 천칭이 기울길 기다리지 않는다",
+        author="Author K",
+        language="ko",
+        css_text="@font-face { font-family: 'MyFont'; src: url('../Fonts/font.ttf'); } body { color: #333; }",
+        cover_bytes=b"\xff\xd8\xffK1",
+        chapter_text="段落一",
+        chapter_title="1권",
+    )
+    ep2 = _make_synthetic_epub(
+        tmp_path / "k2.epub",
+        title="천사는 천칭이 기울길 기다리지 않는다 2",
+        author="Author K",
+        language="ko",
+        css_text="@font-face { font-family: 'MyFont2'; src: url('../Fonts/font.ttf'); } p { margin: 0; }",
+        cover_bytes=b"\xff\xd8\xffK2",
+        chapter_text="段落二",
+        chapter_title="2권",
+    )
+
+    # 1. Direct merge_epubs with strip_fonts=True removes .ttf and @font-face cleanly
+    stripped_out = tmp_path / "stripped.epub"
+    stats = merge_epubs([ep1, ep2], stripped_out, strip_fonts=True)
+    assert stats["fonts_removed"] == 2
+    with zipfile.ZipFile(stripped_out, "r") as zf:
+        names = zf.namelist()
+        assert "OEBPS/book_001/Fonts/font.ttf" not in names
+        assert "OEBPS/book_002/Fonts/font.ttf" not in names
+        css1 = zf.read("OEBPS/book_001/Styles/style.css").decode("utf-8")
+        assert "@font-face" not in css1
+        assert "body { color: #333; }" in css1
+
+    # 2. API endpoint with default encrypted translate API config translates Korean title + sets .zh.epub
+    db.upsert_user("uid-epub-a", "epuba@example.com", "EPUB User A", "password")
+    db.create_api_config(
+        user_uid="uid-epub-a",
+        label="Default DeepSeek",
+        provider="deepseek",
+        base_url="https://api.deepseek.com",
+        model_name="deepseek-chat",
+        api_key_encrypted=crypto.encrypt_secret("sk-default-translate"),
+        key_last4="late",
+        is_default=True,
+    )
+
+    captured_calls = []
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            captured_calls.append(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="天使不會等待天秤傾斜"))],
+            )
+
+    monkeypatch.setattr(
+        projects_bp,
+        "_build_openai_client",
+        lambda api_key, base_url, max_concurrency=1: SimpleNamespace(
+            chat=SimpleNamespace(completions=FakeCompletions())
+        ),
+    )
+
+    data = {
+        "auto_translate_title": "true",
+        "strip_fonts": "true",
+        "output_language": "zh-TW",
+        "files": [
+            (io.BytesIO(ep1.read_bytes()), "천사는 천칭이 기울길 기다리지 않는다 1권.epub"),
+            (io.BytesIO(ep2.read_bytes()), "천사는 천칭이 기울길 기다리지 않는다 2권.epub"),
+        ],
+    }
+
+    with client.post(
+        "/api/epub/merge",
+        headers={"Authorization": "Bearer token-epub-a"},
+        data=data,
+        content_type="multipart/form-data",
+    ) as resp:
+        assert resp.status_code == 200
+        disp = urllib.parse.unquote(resp.headers.get("Content-Disposition", ""))
+        assert "天使不會等待天秤傾斜 천사는 천칭이 기울길 기다리지 않는다.zh.epub" in disp
+        merged_bytes = resp.get_data()
+
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["model"] == "deepseek-chat"
+    with zipfile.ZipFile(io.BytesIO(merged_bytes), "r") as zf:
+        assert not any(n.endswith(".ttf") for n in zf.namelist())
+        opf = ET.fromstring(zf.read("OEBPS/content.opf").decode("utf-8"))
+        dc_title = opf.find(".//{http://purl.org/dc/elements/1.1/}title")
+        assert dc_title is not None
+        assert dc_title.text == "天使不會等待天秤傾斜 천사는 천칭이 기울길 기다리지 않는다"

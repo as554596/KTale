@@ -22,6 +22,21 @@ _EPUB_CONTENT_DIR = "OEBPS"
 _OPF_MEDIA_TYPE = "application/oebps-package+xml"
 _NCX_MEDIA_TYPE = "application/x-dtbncx+xml"
 _HTML_MEDIA_TYPES = frozenset({"application/xhtml+xml", "text/html"})
+_FONT_SUFFIXES = frozenset({".ttf", ".otf", ".woff", ".woff2", ".eot"})
+_FONT_MEDIA_TYPES = frozenset({
+    "font/ttf",
+    "font/otf",
+    "font/woff",
+    "font/woff2",
+    "application/x-font-ttf",
+    "application/x-font-truetype",
+    "application/x-font-opentype",
+    "application/vnd.ms-opentype",
+    "application/font-woff",
+    "application/font-woff2",
+    "application/font-sfnt",
+})
+_FONT_FACE_RE = re.compile(r"@font-face\s*\{[^{}]*\}", re.IGNORECASE | re.DOTALL)
 
 _IMAGE_MIME_BY_EXT = {
     ".jpg": "image/jpeg",
@@ -180,18 +195,40 @@ def _strip_timestamp_prefix(name: str) -> str:
     return re.sub(r"^(?:\d{10,16}[_-]+)+", "", name or "").strip()
 
 
-def build_merged_download_filename(raw_title: Optional[str], default_stem: str = "merged_book") -> str:
-    """Return clean UTF-8 `<title>.epub` without leading upload timestamp prefixes or duplicate extensions."""
+def extract_first_epub_title(epub_path: Path) -> str:
+    """Read `<dc:title>` from an EPUB file's OPF metadata, returning empty string on failure."""
+    try:
+        with zipfile.ZipFile(epub_path, "r") as archive:
+            opf_entry = _find_opf_path(archive)
+            opf_root = ET.fromstring(_read_archive_text(archive, opf_entry))
+            dc_ns = "{http://purl.org/dc/elements/1.1/}"
+            title_el = opf_root.find(f".//{dc_ns}title")
+            if title_el is not None:
+                return _clean_text("".join(title_el.itertext()))
+    except Exception:
+        pass
+    return ""
+
+
+def build_merged_download_filename(
+    raw_title: Optional[str],
+    default_stem: str = "merged_book",
+    append_zh: bool = False,
+) -> str:
+    """Return clean UTF-8 `<title>.epub` (or `<title>.zh.epub`) without timestamp prefixes or duplicate extensions."""
     stem = Path(str(raw_title or "")).name.strip()
     if stem.lower().endswith(".epub"):
         stem = stem[:-5]
     stem = _strip_timestamp_prefix(stem)
     stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", stem).strip(" .")
-    while stem.lower().endswith(".epub"):
-        stem = stem[:-5].strip(" .")
+    while stem.lower().endswith(".epub") or stem.lower().endswith(".zh"):
+        if stem.lower().endswith(".epub"):
+            stem = stem[:-5].strip(" .")
+        elif stem.lower().endswith(".zh"):
+            stem = stem[:-3].strip(" .")
     if not stem:
         stem = default_stem
-    return f"{stem}.epub"
+    return f"{stem}.zh.epub" if append_zh else f"{stem}.epub"
 
 
 def _detect_image_type(data: bytes, filename: Optional[str] = None) -> Tuple[str, str]:
@@ -234,6 +271,7 @@ class _LosslessEpubMerger:
         language: Optional[str] = None,
         cover_bytes: Optional[bytes] = None,
         cover_filename: Optional[str] = None,
+        strip_fonts: bool = False,
     ) -> None:
         self.book_uuid = str(uuid.uuid4())
         self.custom_title = _clean_text(title or "") if title else ""
@@ -241,6 +279,8 @@ class _LosslessEpubMerger:
         self.custom_language = _clean_text(language or "") if language else ""
         self.cover_bytes = cover_bytes
         self.cover_filename = cover_filename
+        self.strip_fonts = bool(strip_fonts)
+        self.fonts_removed = 0
 
         self.derived_title = ""
         self.author = self.custom_author
@@ -363,6 +403,7 @@ class _LosslessEpubMerger:
             "spine_count": len(self.spine),
             "manifest_count": len(self.manifest),
             "toc_entries": _count_nav_entries(self.nav),
+            "fonts_removed": self.fonts_removed,
         }
 
     def _merge_one_book(self, book_num: int, src_path: Path, label: str) -> None:
@@ -452,6 +493,13 @@ class _LosslessEpubMerger:
                     continue
                 if "nav" in props and item["id"] not in spine_id_set:
                     continue
+                if self.strip_fonts and (
+                    posixpath.splitext(href.lower())[1] in _FONT_SUFFIXES
+                    or mtype.lower() in _FONT_MEDIA_TYPES
+                    or mtype.lower().startswith("font/")
+                ):
+                    self.fonts_removed += 1
+                    continue
                 target_rel = _resolve_epub_href(opf_dir, href)
                 matched = _find_archive_entry(archive, target_rel)
                 if not matched:
@@ -503,7 +551,19 @@ class _LosslessEpubMerger:
                 if filtered_props:
                     manifest_entry["properties"] = " ".join(filtered_props)
 
-                self.files[new_href] = archive.read(entry_name)
+                raw_bytes = archive.read(entry_name)
+                if self.strip_fonts and (
+                    item["media-type"].lower() == "text/css"
+                    or entry_name.lower().endswith(".css")
+                ):
+                    try:
+                        css_text = raw_bytes.decode("utf-8-sig")
+                    except UnicodeDecodeError:
+                        css_text = raw_bytes.decode("utf-8", errors="replace")
+                    css_text = _FONT_FACE_RE.sub("", css_text)
+                    raw_bytes = css_text.encode("utf-8")
+
+                self.files[new_href] = raw_bytes
                 self.manifest.append(manifest_entry)
 
                 if not self.fallback_cover_id and item["id"] == declared_cover_orig_id:
@@ -862,6 +922,7 @@ def merge_epubs(
     language: Optional[str] = None,
     cover_bytes: Optional[bytes] = None,
     cover_filename: Optional[str] = None,
+    strip_fonts: bool = False,
 ) -> Dict[str, object]:
     """Merge 2+ EPUBs losslessly into `output_path` and return summary metadata."""
     merger = _LosslessEpubMerger(
@@ -870,5 +931,6 @@ def merge_epubs(
         language=language,
         cover_bytes=cover_bytes,
         cover_filename=cover_filename,
+        strip_fonts=strip_fonts,
     )
     return merger.merge(sources, Path(output_path))

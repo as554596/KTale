@@ -2035,7 +2035,27 @@ async function runEpubMerge() {
         if (authorVal) fd.append('author', authorVal);
         if (_epubMergeState.coverFile) fd.append('cover', _epubMergeState.coverFile, _epubMergeState.coverFile.name);
 
-        const response = await apiFetch('/api/epub/merge', { method: 'POST', body: fd });
+        const autoTranslateTitle = Boolean(document.getElementById('epubMergeAutoTranslateTitle')?.checked);
+        const stripFonts = Boolean(document.getElementById('epubMergeStripFonts')?.checked);
+        fd.append('auto_translate_title', autoTranslateTitle ? 'true' : 'false');
+        fd.append('strip_fonts', stripFonts ? 'true' : 'false');
+
+        if (autoTranslateTitle) {
+            const settings = typeof loadSettings === 'function' ? loadSettings() : {};
+            const inlineKey = typeof getStageSessionKey === 'function' ? getStageSessionKey('translate') : '';
+            const apiConfigId = inlineKey ? '' : (document.getElementById('translateApiConfigSelect')?.value || '');
+            const baseUrl = document.getElementById('translateApiUrl')?.value.trim() || settings.translate_api_url || '';
+            const model = document.getElementById('translateApiModel')?.value.trim() || settings.translate_api_model || '';
+            const outLang = typeof normalizeOutputLanguage === 'function'
+                ? normalizeOutputLanguage(settings.output_language)
+                : (settings.output_language || 'zh-TW');
+            if (apiConfigId) fd.append('api_config_id', apiConfigId);
+            if (baseUrl) fd.append('base_url', baseUrl);
+            if (model) fd.append('model', model);
+            if (outLang) fd.append('output_language', outLang);
+        }
+
+        const response = await apiFetch('/api/epub/merge', { method: 'POST', body: fd, byokRole: 'translate' });
         if (!response.ok) {
             let errText = 'EPUB 合併失敗';
             try {

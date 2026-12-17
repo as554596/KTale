@@ -16,6 +16,8 @@ import auth
 import db
 from app_state import (
     UPLOAD_FOLDER,
+    _ApiLookupError,
+    _build_openai_client,
     _get_server_api_key,
     _is_safe_download_path,
     _is_server_key_allowed_for_auth_users,
@@ -663,10 +665,117 @@ def api_delete_series(series_id):
     return jsonify({'status': 'success', 'deleted_ids': target_ids})
 
 
+def _parse_bool_flag(val, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    s = str(val).strip().lower()
+    if s in ('1', 'true', 'yes', 'on'):
+        return True
+    if s in ('0', 'false', 'no', 'off', ''):
+        return False
+    return default
+
+
+def _translate_book_title_with_default_api(
+    orig_title: str,
+    *,
+    user_uid,
+    api_config_id: str = '',
+    base_url: str = '',
+    model: str = '',
+    output_language: str = 'zh-TW',
+    glossary_rows=None,
+):
+    """Translate a non-Chinese book title using KTale's default translate LLM config.
+
+    Returns (combined_title_for_output, translated_zh_title).
+    Falls back safely to (orig_title, '') when no API key is available or translation fails.
+    """
+    clean_orig = re.sub(r'^(?:\d{10,16}[_-]+)+', '', str(orig_title or '')).strip()
+    if not clean_orig:
+        return '', ''
+    has_non_zh = bool(re.search(r'[\uac00-\ud7af\u3040-\u30ff]', clean_orig)) or (
+        not re.search(r'[\u4e00-\u9fff]', clean_orig) and bool(re.search(r'[A-Za-z]', clean_orig))
+    )
+    if not has_non_zh:
+        return clean_orig, clean_orig
+
+    try:
+        api_key, resolved_url, resolved_model = _resolve_llm_config(
+            {
+                'api_config_id': api_config_id,
+                'base_url': base_url,
+                'model': model,
+            },
+            user_uid=user_uid,
+            role='translate',
+        )
+    except _ApiLookupError:
+        return clean_orig, ''
+    if not api_key:
+        return clean_orig, ''
+
+    lang_lower = (output_language or 'zh-TW').lower()
+    if 'cn' in lang_lower or 'hans' in lang_lower:
+        target_label = '簡體中文'
+    elif 'hk' in lang_lower:
+        target_label = '香港繁體中文書面語'
+    else:
+        target_label = '繁體中文'
+
+    glossary_hint = ''
+    if glossary_rows:
+        matched_pairs = []
+        for g_row in glossary_rows:
+            src = str(g_row.get('src') or '').strip()
+            dst = str(g_row.get('dst') or '').strip()
+            if src and dst and src in clean_orig:
+                matched_pairs.append(f"{src} -> {dst}")
+            if len(matched_pairs) >= 8:
+                break
+        if matched_pairs:
+            glossary_hint = "\n參考術語表：\n" + "\n".join(matched_pairs)
+
+    try:
+        client = _build_openai_client(api_key, resolved_url, max_concurrency=1)
+        resp = client.chat.completions.create(
+            model=resolved_model,
+            messages=[
+                {
+                    'role': 'system',
+                    'content': (
+                        f'你是專業小說編輯。請將以下小說書名精準翻譯成自然流暢的{target_label}，'
+                        '只輸出翻譯後的書名本身，不要附加書名號、引號、原文或任何解釋。'
+                    ),
+                },
+                {
+                    'role': 'user',
+                    'content': f'書名：{clean_orig}{glossary_hint}',
+                },
+            ],
+            temperature=0.2,
+            max_tokens=120,
+        )
+        raw_out = (resp.choices[0].message.content or '').strip()
+        first_line = raw_out.splitlines()[0].strip() if raw_out else ''
+        zh_title = re.sub(r'^[《「『"\'\s]+|[》」』"\'\s]+$', '', first_line).strip()
+        if zh_title and zh_title != clean_orig:
+            return f"{zh_title} {clean_orig}", zh_title
+    except Exception:
+        pass
+    return clean_orig, ''
+
+
 @projects_bp.route('/api/epub/merge', methods=['POST'])
 def api_merge_epub():
     """Losslessly merge 2+ uploaded and/or saved project EPUBs in user-chosen order."""
-    from epub.epub_merger import build_merged_download_filename, merge_epubs
+    from epub.epub_merger import (
+        build_merged_download_filename,
+        extract_first_epub_title,
+        merge_epubs,
+    )
     from utils.upload_handler import validate_epub_archive
 
     user_uid = g.current_user['uid'] if g.current_user else None
@@ -684,6 +793,12 @@ def api_merge_epub():
             raw_filename = (body.get('filename') or '').strip()
             raw_project_ids = body.get('project_ids') or []
             items_spec = body.get('items') or []
+            strip_fonts = _parse_bool_flag(body.get('strip_fonts'), default=False)
+            auto_translate_title = _parse_bool_flag(body.get('auto_translate_title'), default=False)
+            api_config_id = str(body.get('api_config_id') or '').strip()
+            llm_base_url = str(body.get('base_url') or '').strip()
+            llm_model = str(body.get('model') or '').strip()
+            output_language = str(body.get('output_language') or 'zh-TW').strip()
             uploaded_files = []
             cover_file = None
         else:
@@ -691,6 +806,12 @@ def api_merge_epub():
             author = (request.form.get('author') or '').strip()
             language = (request.form.get('language') or '').strip()
             raw_filename = (request.form.get('filename') or '').strip()
+            strip_fonts = _parse_bool_flag(request.form.get('strip_fonts'), default=False)
+            auto_translate_title = _parse_bool_flag(request.form.get('auto_translate_title'), default=False)
+            api_config_id = str(request.form.get('api_config_id') or '').strip()
+            llm_base_url = str(request.form.get('base_url') or '').strip()
+            llm_model = str(request.form.get('model') or '').strip()
+            output_language = str(request.form.get('output_language') or 'zh-TW').strip()
             uploaded_files = [
                 f for f in (request.files.getlist('files') or request.files.getlist('file'))
                 if f and getattr(f, 'filename', '')
@@ -797,20 +918,45 @@ def api_merge_epub():
                 return jsonify({'status': 'error', 'error': '封面圖片不可超過 10MB'}), 400
             cover_filename = cname
 
+        effective_title = title
+        if auto_translate_title:
+            orig_base = title or extract_first_epub_title(resolved_sources[0][0]) or first_label
+            proj_glossary = []
+            if user_uid:
+                first_proj_id = next(
+                    (s.get('id') for s in items_spec if isinstance(s, dict) and s.get('type') == 'project' and s.get('id')),
+                    None,
+                )
+                if first_proj_id:
+                    proj_glossary = db.get_glossary(user_uid, str(first_proj_id)) or []
+            combined_title, _zh = _translate_book_title_with_default_api(
+                orig_base,
+                user_uid=user_uid,
+                api_config_id=api_config_id,
+                base_url=llm_base_url,
+                model=llm_model,
+                output_language=output_language,
+                glossary_rows=proj_glossary,
+            )
+            if combined_title:
+                effective_title = combined_title
+
         merged_out = tmp_dir / 'merged.epub'
         meta = merge_epubs(
             resolved_sources,
             merged_out,
-            title=title or None,
+            title=effective_title or None,
             author=author or None,
             language=language or None,
             cover_bytes=cover_bytes or None,
             cover_filename=cover_filename,
+            strip_fonts=strip_fonts,
         )
         default_stem = f"{first_label}_合集" if first_label else "merged_book"
         dl_filename = build_merged_download_filename(
-            raw_filename or title or meta.get('title') or first_label,
+            raw_filename or effective_title or meta.get('title') or first_label,
             default_stem=default_stem,
+            append_zh=auto_translate_title,
         )
 
         resp = send_file(
