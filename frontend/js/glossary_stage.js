@@ -62,6 +62,7 @@ async function extractGlossary() {
         const outputLanguage = typeof normalizeOutputLanguage === 'function'
             ? normalizeOutputLanguage(settings.output_language)
             : (settings.output_language || 'zh-HK');
+        const incremental = state.glossary.length > 0 && Boolean(document.getElementById('extractIncrementalMode')?.checked);
         const response = await apiFetch('/api/extract_glossary', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -78,7 +79,9 @@ async function extractGlossary() {
                 custom_prompt: customPrompt,
                 output_language: outputLanguage,
                 concurrency,
-                batch_size: batchSize
+                batch_size: batchSize,
+                incremental,
+                existing_glossary: incremental ? state.glossary : undefined
             })
         });
 
@@ -238,16 +241,29 @@ async function pollExtractProgress(taskId) {
     });
 }
 
+function updateExtractIncrementalUI() {
+    const row = document.getElementById('extractIncrementalRow');
+    const cntEl = document.getElementById('extractExistingCount');
+    const hasExisting = Array.isArray(state.glossary) && state.glossary.length > 0;
+    if (cntEl) cntEl.textContent = hasExisting ? state.glossary.length : 0;
+    if (row) {
+        row.classList.toggle('hidden', !hasExisting);
+    }
+}
+
 function renderGlossaryList() {
     const list = document.getElementById('glossaryList');
     list.innerHTML = state.glossary.map(term => {
         const displayContexts = (term.contexts || []).slice(0, 3);
         const hasMore = (term.contexts || []).length > 3;
+        const originTag = term.is_new
+            ? ' <span class="glossary-badge-amber">新增</span>'
+            : (term.approved ? ' <span class="glossary-badge-sage">沿用</span>' : '');
 
         return `
         <div class="term-item">
             <div class="term-item-left">
-                <div class="term-label">原文</div>
+                <div class="term-label">原文${originTag}</div>
                 <div class="term-text">${escapeHtml(term.src)}</div>
                 <div class="term-freq">出現 ${term.frequency || 1} 次${term.info ? ' · ' + escapeHtml(term.info) : ''}</div>
                 ${displayContexts.length > 0 ? `
@@ -369,6 +385,18 @@ function syncGlossaryReviewState({ showResult = true } = {}) {
     if (unifyBtn) {
         unifyBtn.disabled = state.glossary.length < 2 || !hasAnyKeyForRole('review');
     }
+    const lockedCount = (state.glossary || []).filter(t => Boolean(t.approved) && !Boolean(t.is_new)).length;
+    const newCount = (state.glossary || []).length - lockedCount;
+    const reviewNewBtn = document.getElementById('btnReviewNewOnly');
+    const reviewNewCountEl = document.getElementById('reviewNewCount');
+    if (reviewNewCountEl) reviewNewCountEl.textContent = newCount;
+    if (reviewNewBtn) {
+        reviewNewBtn.classList.toggle('hidden', !(lockedCount > 0 && newCount > 0));
+    }
+    updateExtractIncrementalUI();
+    if (typeof refreshInheritGlossaryOptions === 'function') {
+        refreshInheritGlossaryOptions();
+    }
     if (typeof updateUI === 'function') {
         updateUI();
     }
@@ -451,7 +479,8 @@ function handleGlossaryJsonUpload(event) {
 
 
 
-async function reviewGlossary() {
+async function reviewGlossary(options = {}) {
+    const onlyNew = Boolean(options && options.onlyNew);
     const settings = loadSettings();
 
     if (!hasAnyKeyForRole('review')) {
@@ -520,7 +549,8 @@ async function reviewGlossary() {
                 novel_background: settings.novel_background || '',
                 output_language: outputLanguage,
                 concurrency,
-                batch_size: batchSize
+                batch_size: batchSize,
+                only_new: onlyNew
             })
         });
 
@@ -798,6 +828,137 @@ function detectGlossaryConflicts(glossary) {
         }
     });
 
+    // 4. Hangul full-name <-> given-name / vocative divergence (e.g., 김도현=金道賢 vs 도현=道憲, 청=清 vs 청이=晴)
+    const hangulMap = new Map();
+    const nonPersonRe = /(組織|地名|場所|조직|장소)/;
+    const cjkParts = dst => String(dst || '')
+        .split(/[|/／]/)
+        .map(s => s.replace(/[^\u4e00-\u9fff]/g, ''))
+        .filter(Boolean);
+    const dstAligned = (shortDst, longDst) => {
+        const sList = cjkParts(shortDst);
+        const lList = cjkParts(longDst);
+        if (sList.length === 0 || lList.length === 0) return true;
+        return sList.some(sp => lList.some(lp => lp.includes(sp) || sp.includes(lp)));
+    };
+    (glossary || []).forEach((term, idx) => {
+        const src = String(term.src || '').trim();
+        const dst = String(term.dst || '').trim();
+        const cat = String(term.category || term.info || '');
+        if (!src || !dst || !/^[가-힣]{1,5}$/.test(src) || nonPersonRe.test(cat)) return;
+        if (!hangulMap.has(src)) hangulMap.set(src, []);
+        hangulMap.get(src).push({ idx, src, dst, locked: Boolean(term.approved) && !Boolean(term.is_new) });
+    });
+    const compareHangulPair = (shortEntry, longEntry, kindLabel) => {
+        if (shortEntry.idx === longEntry.idx) return;
+        if (dstAligned(shortEntry.dst, longEntry.dst)) return;
+        const lockNoteL = longEntry.locked ? '（已鎖定）' : '';
+        const lockNoteS = shortEntry.locked ? '（已鎖定）' : '';
+        addConflict(shortEntry.idx, `${kindLabel}不一致：與「${longEntry.src}（${longEntry.dst}）」${lockNoteL}用字不同`);
+        addConflict(longEntry.idx, `${kindLabel}不一致：與「${shortEntry.src}（${shortEntry.dst}）」${lockNoteS}用字不同`);
+    };
+    hangulMap.forEach((entries, src) => {
+        entries.forEach(e => {
+            if (src.length === 3) {
+                const given = src.slice(1);
+                (hangulMap.get(given) || []).forEach(ge => compareHangulPair(ge, e, '全名／單名譯字'));
+            }
+            if (src.length === 2 && (src.endsWith('이') || src.endsWith('아'))) {
+                const singleBase = src.slice(0, 1);
+                (hangulMap.get(singleBase) || []).forEach(be => compareHangulPair(be, e, '呼稱／暱稱譯字'));
+            }
+            if (src.length >= 3 && (src.endsWith('이') || src.endsWith('아') || src.endsWith('야'))) {
+                const base = src.slice(0, -1);
+                (hangulMap.get(base) || []).forEach(be => compareHangulPair(be, e, '呼稱／原名譯字'));
+                if (base.length === 2) {
+                    hangulMap.forEach((fullList, fullSrc) => {
+                        if (fullSrc.length === 3 && fullSrc.endsWith(base)) {
+                            fullList.forEach(fe => compareHangulPair(e, fe, '呼稱／全名譯字'));
+                        }
+                    });
+                }
+            }
+        });
+    });
+
+    // 5. General stem & token consistency across non-person & multi-word terms (orgs, places, items, skills, titles)
+    const _GENERIC_KO_BRIDGE = new Set([
+        '세가', '가문', '문파', '상단', '그룹', '길드', '회사', '주식회사', '기업',
+        '왕국', '제국', '공국', '기사단', '협회', '센터', '본부', '본점', '지점',
+        '마법탑', '성', '역', '구', '시', '팀', '부', '과', '실',
+        '하급', '중급', '상급', '초급', '고급', '최상급', '최고급'
+    ]);
+    const _hasSharedCjkChar = (aList, bList) => aList.some(a => bList.some(b => [...a].some(ch => b.includes(ch))));
+    const termItems = [];
+    (glossary || []).forEach((term, idx) => {
+        const src = String(term.src || '').trim();
+        const dst = String(term.dst || '').trim();
+        const compact = src.replace(/\s+/g, '');
+        if (!src || !dst || compact.length < 2) return;
+        const rawToks = src.match(/[A-Za-z0-9]{2,}|[가-힣]{2,}/g) || [];
+        const meaningful = rawToks.filter(t => !_GENERIC_KO_BRIDGE.has(t));
+        const cjk = cjkParts(dst);
+        if (cjk.length === 0) return;
+        termItems.push({
+            idx, src, dst, compact,
+            rawToks, meaningful, cjk,
+            locked: Boolean(term.approved) && !Boolean(term.is_new)
+        });
+    });
+
+    const _tokenIndex = new Map();
+    termItems.forEach((item, pos) => {
+        item.meaningful.forEach(tok => {
+            const key = tok.toLowerCase();
+            if (!_tokenIndex.has(key)) _tokenIndex.set(key, []);
+            _tokenIndex.get(key).push(pos);
+        });
+    });
+
+    const _checkedPairs = new Set();
+    _tokenIndex.forEach((positions, tokKey) => {
+        if (positions.length < 2 || positions.length > 25) return;
+        for (let i = 0; i < positions.length; i++) {
+            const a = termItems[positions[i]];
+            for (let j = i + 1; j < positions.length; j++) {
+                const b = termItems[positions[j]];
+                if (a.src === b.src) continue;
+                const pairId = a.idx < b.idx ? `${a.idx}:${b.idx}` : `${b.idx}:${a.idx}`;
+                if (_checkedPairs.has(pairId)) continue;
+                _checkedPairs.add(pairId);
+
+                const sameTrailingTok = a.rawToks.length >= 2 && b.rawToks.length >= 2
+                    && a.rawToks[a.rawToks.length - 1] === b.rawToks[b.rawToks.length - 1]
+                    && !_GENERIC_KO_BRIDGE.has(a.rawToks[a.rawToks.length - 1]);
+                const noSharedCjk = !_hasSharedCjkChar(a.cjk, b.cjk);
+                let tailDiverge = false;
+                if (sameTrailingTok) {
+                    const endCharsA = a.cjk.map(s => s.slice(-1));
+                    const endCharsB = b.cjk.map(s => s.slice(-1));
+                    if (endCharsA.length && endCharsB.length && !endCharsA.some(c => endCharsB.includes(c))) {
+                        tailDiverge = true;
+                    }
+                }
+                let containDiverge = false;
+                const shortItem = a.compact.length <= b.compact.length ? a : b;
+                const longItem = a.compact.length <= b.compact.length ? b : a;
+                if (shortItem.compact.length >= 3 && longItem.compact.includes(shortItem.compact)) {
+                    const sLongest = shortItem.cjk.some(sc => sc.length >= 3);
+                    if (sLongest && !dstAligned(shortItem.dst, longItem.dst)) {
+                        containDiverge = true;
+                    }
+                }
+
+                if (noSharedCjk || tailDiverge || containDiverge) {
+                    const lockA = a.locked ? '（已鎖定）' : '';
+                    const lockB = b.locked ? '（已鎖定）' : '';
+                    addConflict(a.idx, `共用詞根「${tokKey}」譯字分歧：與「${b.src}（${b.dst}）」${lockB}用字不一致`);
+                    addConflict(b.idx, `共用詞根「${tokKey}」譯字分歧：與「${a.src}（${a.dst}）」${lockA}用字不一致`);
+                }
+            }
+        }
+    });
+
     const out = new Map();
     conflicts.forEach((set, idx) => {
         out.set(idx, Array.from(set));
@@ -870,6 +1031,10 @@ function getFilteredSortedGlossaryEntries() {
         rows = rows.filter(r => r.term.review_action === 'modify');
     } else if (statusFilter === 'drop') {
         rows = rows.filter(r => r.term.review_action === 'drop');
+    } else if (statusFilter === 'is_new') {
+        rows = rows.filter(r => Boolean(r.term.is_new) || (!r.term.approved && state.glossary.some(x => x.approved)));
+    } else if (statusFilter === 'locked') {
+        rows = rows.filter(r => Boolean(r.term.approved) && !Boolean(r.term.is_new));
     }
 
     if (selectedCategory) {
@@ -1011,6 +1176,9 @@ function renderReviewList() {
         const conflictBadge = reasons.length > 0
             ? `<span class="glossary-badge-amber" title="${escapeHtml(reasons.join('；'))}">譯名衝突</span>`
             : '';
+        const originBadge = term.is_new
+            ? `<span class="glossary-badge-amber">新增</span>`
+            : (term.approved ? `<span class="glossary-badge-sage">沿用鎖定</span>` : '');
 
         let reviewBadge = '';
         let reviewNote = '';
@@ -1036,6 +1204,7 @@ function renderReviewList() {
                 </div>
             `;
         }
+        reviewBadge = `${originBadge}${reviewBadge}`;
 
         const sibNote = _cleanSiblingNote(term.sibling_note || '');
         const isPerson = _normalizeGlossaryCategoryGroup(term) === 'person';

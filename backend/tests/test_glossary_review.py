@@ -1008,3 +1008,219 @@ def test_multi_meaning_slash_glossary_across_extract_review_and_translate():
     assert gated['accepted'] is True
 
 
+def test_append_volume_to_series_and_inherit_glossary(client_and_db):
+    import db
+
+    client, db_path, _ = client_and_db
+    uid = 'user_test_1'
+    db.upsert_user(uid, email='tester@example.com', db_path=db_path)
+
+    db.create_project(uid, 'novel_vol1.epub', 'epub', status='completed', project_id='proj_v1', meta={'series_id': 'ser_1', 'series_title': '測試小說 (1～2卷)', 'volume_index': 1}, db_path=db_path)
+    db.create_project(uid, 'novel_vol2.epub', 'epub', status='completed', project_id='proj_v2', meta={'series_id': 'ser_1', 'series_title': '測試小說 (1～2卷)', 'volume_index': 2}, db_path=db_path)
+    db.create_project(uid, 'novel_vol3.epub', 'epub', status='uploaded', project_id='proj_v3', meta={}, db_path=db_path)
+    db.create_project(uid, 'novel_vol4.epub', 'epub', status='uploaded', project_id='proj_v4', meta={}, db_path=db_path)
+
+    v1_glossary = [
+        {'src': '노아', 'dst': '諾亞', 'category': '男性人名', 'sibling_note': '有妹妹：莉雅', 'review_action': 'keep'},
+        {'src': '리나', 'dst': '莉娜', 'category': '女性人名', 'review_action': 'modify'},
+        {'src': '잡음', 'dst': '雜音', 'category': '其他', 'review_action': 'drop'},
+    ]
+    db.save_glossary(uid, 'proj_v1', v1_glossary, replace=True, db_path=db_path)
+    db.save_glossary(uid, 'proj_v2', v1_glossary, replace=True, db_path=db_path)
+    # Give standalone v3 a conflicting raw term to confirm existing series wins on append
+    db.save_glossary(uid, 'proj_v3', [
+        {'src': '노아', 'dst': '諾阿', 'category': '人名'},
+        {'src': '카인', 'dst': '凱因', 'category': '男性人名'},
+    ], replace=True, db_path=db_path)
+
+    # 1. GET /api/projects includes glossary_count
+    list_resp = client.get('/api/projects', headers=_auth_headers())
+    assert list_resp.status_code == 200
+    by_pid = {p['id']: p for p in list_resp.get_json()['projects']}
+    assert by_pid['proj_v1']['glossary_count'] == 3
+    assert by_pid['proj_v4']['glossary_count'] == 0
+
+    # 2. Inherit glossary into standalone v4 from series
+    inh_resp = client.post(
+        '/api/projects/proj_v4/inherit-glossary',
+        json={'source_series_id': 'ser_1', 'recount': False},
+        headers=_auth_headers(),
+    )
+    assert inh_resp.status_code == 200
+    inh_data = inh_resp.get_json()
+    assert inh_data['inherited_count'] == 2  # excludes 'drop'
+    inh_by_src = {t['src']: t for t in inh_data['glossary']}
+    assert inh_by_src['노아']['dst'] == '諾亞'
+    assert inh_by_src['노아']['approved'] is True
+    assert inh_by_src['노아']['sibling_note'] == '有妹妹：莉雅'
+    assert '잡음' not in inh_by_src
+
+    # 3. Append single standalone v3 to existing series ser_1
+    grp_resp = client.post(
+        '/api/projects/group',
+        json={'append_to_series_id': 'ser_1', 'project_ids': ['proj_v3'], 'sync_glossary': True},
+        headers=_auth_headers(),
+    )
+    assert grp_resp.status_code == 200
+    grp_data = grp_resp.get_json()
+    assert grp_data['project_ids'] == ['proj_v1', 'proj_v2', 'proj_v3']
+    assert grp_data['added_project_ids'] == ['proj_v3']
+
+    v3_proj = db.get_project('proj_v3', user_uid=uid, db_path=db_path)
+    assert v3_proj['meta']['series_id'] == 'ser_1'
+    assert v3_proj['meta']['volume_index'] == 3
+
+    v3_glossary = {t['src']: t for t in db.to_translator_glossary(db.get_glossary(uid, 'proj_v3', db_path=db_path))}
+    assert v3_glossary['노아']['dst'] == '諾亞'  # Vol 1 preserved, not overwritten by '諾阿'
+    assert v3_glossary['노아']['approved'] is True
+    assert v3_glossary['카인']['dst'] == '凱因'
+
+
+def test_incremental_glossary_extract_preserves_locked_terms():
+    from glossary.glossary_extractor_llm import GlossaryExtractor
+
+    extractor = GlossaryExtractor(api_key='sk-test', model='deepseek-chat')
+    captured_prompts = []
+
+    def fake_create(**kwargs):
+        captured_prompts.append(kwargs['messages'][0]['content'])
+        # LLM erroneously tries to rename '노아' to '諾阿' while extracting new '에단'
+        payload = json.dumps([
+            {'src': '노아', 'dst': '諾阿', 'info': '男性人名'},
+            {'src': '에단', 'dst': '伊森', 'info': '男性人名'},
+        ], ensure_ascii=False)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=payload))])
+
+    extractor.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create)))
+
+    existing = [
+        {'src': '노아', 'dst': '諾亞', 'category': '男性人名', 'info': '男性人名', 'sibling_note': '有妹妹：莉雅'},
+        {'src': '사라진인물', 'dst': '舊角色', 'category': '女性人名', 'info': '女性人名'},
+    ]
+    out = extractor.extract_from_text_chunks(
+        ['제2권에서 노아와 에단이 만났다. 에단은 웃었다.'],
+        output_language='zh-HK',
+        existing_glossary=existing,
+        incremental=True,
+    )
+
+    assert len(captured_prompts) == 1
+    assert '노아→諾亞' in captured_prompts[0]
+    by_src = {t['src']: t for t in out}
+    # Existing terms preserved even if absent from Vol 2 or if LLM returned another translation
+    assert by_src['노아']['dst'] == '諾亞'
+    assert by_src['노아']['sibling_note'] == '有妹妹：莉雅'
+    assert by_src['노아']['approved'] is True
+    assert by_src['노아']['is_new'] is False
+    assert by_src['사라진인물']['dst'] == '舊角色'
+    assert by_src['사라진인물']['frequency'] == 0
+    assert by_src['에단']['dst'] == '伊森'
+    assert by_src['에단']['is_new'] is True
+    assert by_src['에단']['approved'] is False
+
+
+def test_review_only_new_terms_skips_inherited_locked_entries(client_and_db, monkeypatch):
+    import db
+    from routes import glossary_bp
+
+    client, db_path, app_new = client_and_db
+    uid = 'user_test_1'
+    db.upsert_user(uid, email='tester@example.com', db_path=db_path)
+    db.create_project(uid, 'vol2.epub', 'epub', status='uploaded', project_id='proj_only_new', meta={}, db_path=db_path)
+
+    sent_prompts = []
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(create=self._create)
+            )
+
+        def _create(self, **kwargs):
+            sent_prompts.append(kwargs['messages'][-1]['content'])
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=json.dumps([
+                                {
+                                    'source': '에단',
+                                    'original_translation': '伊丹',
+                                    'translation': '伊森',
+                                    'action': 'modify',
+                                    'reason': '常見男名優化',
+                                    'category': '男性人名',
+                                }
+                            ], ensure_ascii=False)
+                        )
+                    )
+                ]
+            )
+
+    monkeypatch.setattr(glossary_bp, '_build_openai_client', lambda api_key, base_url: FakeClient())
+    monkeypatch.setattr(glossary_bp, '_resolve_llm_config', lambda data, user_uid=None, role='review': ('sk-fake', 'https://api.deepseek.com', 'deepseek-chat'))
+
+    mixed_glossary = [
+        {'src': '노아', 'dst': '諾亞', 'info': '男性人名', 'category': '男性人名', 'sibling_note': '鎖定註記', 'approved': True, 'is_new': False},
+        {'src': '에단', 'dst': '伊丹', 'info': '男性人名', 'category': '男性人名', 'approved': False, 'is_new': True},
+    ]
+
+    resp = client.post(
+        '/api/review_glossary',
+        json={
+            'project_id': 'proj_only_new',
+            'glossary': mixed_glossary,
+            'only_new': True,
+            'batch_size': 10,
+            'concurrency': 1,
+        },
+        headers=_auth_headers(),
+    )
+    assert resp.status_code == 200
+    task_id = resp.get_json()['task_id']
+
+    for _ in range(40):
+        st = client.get(f'/api/progress/{task_id}', headers=_auth_headers()).get_json()
+        if st.get('status') in ('completed', 'error'):
+            break
+        time.sleep(0.05)
+
+    assert st['status'] == 'completed'
+    # Only the new term batch should have been reviewed by LLM
+    assert len(sent_prompts) == 1
+    assert '에단' in sent_prompts[0]
+    by_src = {t['src']: t for t in st['result']['glossary']}
+    assert by_src['노아']['dst'] == '諾亞'
+    assert by_src['노아']['approved'] is True
+    assert by_src['노아']['sibling_note'] == '鎖定註記'
+    assert by_src['에단']['dst'] == '伊森'
+
+
+def test_build_locked_reference_context_surfaces_similar_fullname_beyond_general_cap():
+    from routes.glossary_bp import _build_locked_reference_context
+
+    # Place 150 unrelated locked items BEFORE 김도현 so a naive [:120] slice would miss it
+    glossary = [
+        {'src': f'용어{i}', 'dst': f'詞條{i}', 'info': '其他', 'approved': True, 'is_new': False}
+        for i in range(150)
+    ]
+    glossary.append({'src': '김도현', 'dst': '金道賢', 'info': '男性人名', 'approved': True, 'is_new': False})
+    glossary.append({'src': '하급 포션', 'dst': '初級藥水', 'info': '道具', 'approved': True, 'is_new': False})
+    glossary.append({'src': '아르카디아 제국', 'dst': '阿爾卡迪亞帝國', 'info': '地名', 'approved': True, 'is_new': False})
+    glossary.append({'src': '드래곤 길드', 'dst': '龍之公會', 'info': '組織', 'approved': True, 'is_new': False})
+    glossary.append({'src': '도현', 'dst': '道憲', 'info': '男性人名', 'approved': False, 'is_new': True})
+    glossary.append({'src': '상급 포션', 'dst': '高級藥劑', 'info': '道具', 'approved': False, 'is_new': True})
+    glossary.append({'src': '아르카디아 성', 'dst': '阿卡迪亞城', 'info': '地名', 'approved': False, 'is_new': True})
+    glossary.append({'src': '드래곤 마법탑', 'dst': '德拉貢魔法塔', 'info': '組織', 'approved': False, 'is_new': True})
+
+    locked_set = set(range(154))
+    ctx = _build_locked_reference_context(glossary, locked_set, max_general_refs=120)
+    assert '도현' in ctx and '김도현→金道賢' in ctx
+    assert '상급 포션' in ctx and '하급 포션→初級藥水' in ctx
+    assert '아르카디아 성' in ctx and '아르카디아 제국→阿爾卡迪亞帝國' in ctx
+    assert '드래곤 마법탑' in ctx and '드래곤 길드→龍之公會' in ctx
+    assert '高度相似' in ctx
+
+
+
+

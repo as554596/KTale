@@ -2,6 +2,7 @@
 """Glossary extraction, review, manual edit, unification, and global glossary routes."""
 import inspect
 import os
+import re
 import threading
 import time
 
@@ -61,6 +62,8 @@ def _start_extract_task(
     project_id=None,
     project_ids=None,
     resume=False,
+    existing_glossary=None,
+    incremental=False,
 ):
     """Launch or resume a glossary extraction task preserving chunk checkpoints."""
     existing = tasks.get(task_id) if resume else None
@@ -103,6 +106,8 @@ def _start_extract_task(
             'output_language': norm_lang,
             'concurrency': concurrency,
             'batch_size': batch_size,
+            'existing_glossary': list(existing_glossary or []),
+            'incremental': bool(incremental),
         },
         'checkpoint': checkpoint,
     }
@@ -132,6 +137,10 @@ def _start_extract_task(
                 kwargs['batch_size'] = batch_size
             if 'output_language' in sig_params:
                 kwargs['output_language'] = norm_lang
+            if 'existing_glossary' in sig_params and existing_glossary:
+                kwargs['existing_glossary'] = list(existing_glossary)
+            if 'incremental' in sig_params and incremental:
+                kwargs['incremental'] = True
 
             glossary = extract_glossary_with_llm(
                 files,
@@ -267,6 +276,13 @@ def extract_glossary():
         if os.path.getsize(filepath) == 0:
             return jsonify({'status': 'error', 'error': f'文件為空: {os.path.basename(filepath)}'}), 400
 
+    incremental = bool(data.get('incremental', False))
+    existing_glossary = data.get('existing_glossary')
+    if not isinstance(existing_glossary, list):
+        existing_glossary = None
+    if incremental and existing_glossary is None and user_uid and project_id:
+        existing_glossary = db.to_translator_glossary(db.get_glossary(user_uid, project_id))
+
     _start_extract_task(
         task_id=task_id,
         files=files,
@@ -281,6 +297,8 @@ def extract_glossary():
         project_id=project_id,
         project_ids=data.get('project_ids') or [],
         resume=False,
+        existing_glossary=existing_glossary,
+        incremental=incremental,
     )
 
     return jsonify({'status': 'success', 'task_id': task_id})
@@ -307,7 +325,7 @@ def _preserve_glossary_metadata(converted_glossary, source_glossary):
             merged['frequency'] = orig['frequency']
         if 'contexts' in orig:
             merged['contexts'] = list(orig.get('contexts') or [])[:10]
-        for field in ('review_action', 'review_reason', 'original_translation', 'sibling_note', 'approved'):
+        for field in ('review_action', 'review_reason', 'original_translation', 'sibling_note', 'approved', 'is_new'):
             if field in orig and field not in item:
                 merged[field] = orig[field]
         out.append(merged)
@@ -332,6 +350,113 @@ def _enrich_glossary_contexts(glossary, file_paths=None):
     return recount_glossary_entries(glossary, chunks, max_contexts=10, max_chars=200, drop_zero=False)
 
 
+def _build_locked_reference_context(glossary, locked_set, max_general_refs=120):
+    """Build targeted reference text pairing new terms with similar locked terms (e.g. full name vs given name)."""
+    if not glossary or not locked_set:
+        return ''
+    new_indices = [i for i in range(len(glossary)) if i not in locked_set]
+    similar_links = []
+    seen_pairs = set()
+
+    if new_indices:
+        try:
+            try:
+                from name_unifier import find_related_name_clusters
+            except ImportError:
+                from glossary.name_unifier import find_related_name_clusters
+
+            clusters = find_related_name_clusters(glossary)
+            for cluster in clusters:
+                c_entries = cluster.get('entries') or []
+                c_locked = []
+                c_new = []
+                for ce in c_entries:
+                    c_src = str(ce.get('src') or '').strip()
+                    if not c_src:
+                        continue
+                    match_idx = next((i for i, g in enumerate(glossary) if str(g.get('src') or '').strip() == c_src), None)
+                    if match_idx is None:
+                        continue
+                    if match_idx in locked_set:
+                        c_locked.append((c_src, str(glossary[match_idx].get('dst') or '').strip()))
+                    else:
+                        c_new.append(c_src)
+                if c_locked and c_new:
+                    reasons_str = '／'.join(cluster.get('reasons') or ['相似關聯'])
+                    locked_desc = '、'.join(f'{ls}→{ld}' for ls, ld in c_locked if ls and ld)
+                    new_desc = '、'.join(c_new)
+                    pair_key = (new_desc, locked_desc)
+                    if locked_desc and pair_key not in seen_pairs:
+                        seen_pairs.add(pair_key)
+                        similar_links.append(f'新詞「{new_desc}」({reasons_str}) ↔ 已鎖定「{locked_desc}」')
+        except Exception as e:
+            print(f'Cluster anchor lookup skipped: {e}')
+
+        # Substring + shared non-generic token fallback across all categories (names, orgs, locations, items, skills)
+        try:
+            try:
+                from name_unifier import _GENERIC_TERM_SET as _NU_GENERIC
+            except ImportError:
+                from glossary.name_unifier import _GENERIC_TERM_SET as _NU_GENERIC
+        except Exception:
+            _NU_GENERIC = set()
+
+        def _meaningful_tokens(text):
+            toks = re.findall(r'[A-Za-z0-9]{2,}|[가-힣]{2,}', str(text or ''))
+            return {t.lower() for t in toks if t not in _NU_GENERIC}
+
+        locked_info = []
+        for li in sorted(locked_set):
+            lsrc = str(glossary[li].get('src') or '').strip()
+            ldst = str(glossary[li].get('dst') or '').strip()
+            lcompact = ''.join(lsrc.split())
+            if ldst and len(lcompact) >= 2:
+                locked_info.append((li, lsrc, ldst, lcompact, _meaningful_tokens(lsrc)))
+
+        for ni in new_indices:
+            nsrc = str(glossary[ni].get('src') or '').strip()
+            ncompact = ''.join(nsrc.split())
+            if len(ncompact) < 2:
+                continue
+            ntoks = _meaningful_tokens(nsrc)
+            for _, lsrc, ldst, lcompact, ltoks in locked_info:
+                if lsrc == nsrc:
+                    continue
+                pair_key = (nsrc, f'{lsrc}→{ldst}')
+                if pair_key in seen_pairs:
+                    continue
+                if ncompact in lcompact or lcompact in ncompact:
+                    seen_pairs.add(pair_key)
+                    similar_links.append(f'新詞「{nsrc}」與已鎖定「{lsrc}→{ldst}」字根重疊')
+                    continue
+                shared = ntoks & ltoks
+                if shared:
+                    tok = sorted(shared, key=len, reverse=True)[0]
+                    seen_pairs.add(pair_key)
+                    similar_links.append(f'新詞「{nsrc}」與已鎖定「{lsrc}→{ldst}」共用詞元「{tok}」')
+
+    general_refs = []
+    for li in sorted(locked_set):
+        if 0 <= li < len(glossary):
+            lt = glossary[li]
+            ls = str(lt.get('src') or '').strip()
+            ld = str(lt.get('dst') or '').strip()
+            if ls and ld:
+                general_refs.append(f'{ls}→{ld}')
+            if len(general_refs) >= max_general_refs:
+                break
+
+    parts = []
+    if similar_links:
+        parts.append(
+            '【與本批新詞高度相似的已鎖定前卷詞條（無論人名全稱／簡稱、組織、地名、道具、技能或稱謂，只要為同一概念，請強制沿用已鎖定漢字修改新詞譯名）】\n'
+            + '\n'.join(f'- {line}' for line in similar_links[:80])
+        )
+    if general_refs:
+        parts.append('【既定沿用譯名參考（已鎖定，請讓新術語延續相同命名風格）】' + '、'.join(general_refs))
+    return '\n\n'.join(parts)
+
+
 def _start_review_task(
     task_id,
     glossary,
@@ -348,12 +473,23 @@ def _start_review_task(
     project_ids=None,
     resume=False,
     source_files=None,
+    only_new=False,
+    locked_indices=None,
 ):
     """Launch or resume a glossary review task preserving batch checkpoints."""
     existing = tasks.get(task_id) if resume else None
     checkpoint = (existing.get('checkpoint') or {}) if existing else {}
-    checkpoint.setdefault('reviewed_indices', [])
-    checkpoint.setdefault('reviewed_terms', [])
+    initial_locked = sorted(set(locked_indices or [])) if not resume else sorted(set(checkpoint.get('locked_indices') or []))
+    if only_new and not resume and not initial_locked:
+        initial_locked = [
+            i for i, t in enumerate(glossary)
+            if bool(t.get('approved')) and not bool(t.get('is_new'))
+        ]
+    checkpoint['locked_indices'] = initial_locked
+    checkpoint.setdefault('reviewed_indices', list(initial_locked))
+    checkpoint.setdefault('reviewed_terms', [
+        dict(glossary[i]) for i in initial_locked if 0 <= i < len(glossary)
+    ])
     checkpoint.setdefault('modifications', [])
     checkpoint.setdefault('total', len(glossary))
 
@@ -391,6 +527,8 @@ def _start_review_task(
             'project_id': project_id,
             'project_ids': list(project_ids or []),
             'source_files': list(source_files or []),
+            'only_new': bool(only_new),
+            'locked_indices': initial_locked,
         },
         'checkpoint': checkpoint,
     }
@@ -453,9 +591,16 @@ def _start_review_task(
             if 'concurrency' in sig_params:
                 kwargs['concurrency'] = concurrency
 
+            effective_background = novel_background or ''
+            locked_set = set(checkpoint.get('locked_indices') or [])
+            if locked_set:
+                ref_block = _build_locked_reference_context(enriched_glossary, locked_set)
+                if ref_block:
+                    effective_background = f"{effective_background}\n\n{ref_block}".strip()
+
             reviewed_glossary, _ = engine.first_round_review(
                 enriched_glossary,
-                novel_background,
+                effective_background,
                 **kwargs,
             )
 
@@ -465,6 +610,18 @@ def _start_review_task(
             else:
                 converted = unified_glossary(reviewed_glossary, target_lang=norm_lang)
             final_glossary = _preserve_glossary_metadata(converted, reviewed_glossary)
+
+            # Keep locked/inherited entries strictly identical to caller's locked values
+            if locked_set and len(final_glossary) == len(glossary):
+                for li in locked_set:
+                    if 0 <= li < len(glossary):
+                        orig_locked = dict(glossary[li])
+                        orig_locked['approved'] = True
+                        if 'frequency' in final_glossary[li]:
+                            orig_locked['frequency'] = final_glossary[li]['frequency']
+                        if final_glossary[li].get('contexts'):
+                            orig_locked['contexts'] = final_glossary[li]['contexts']
+                        final_glossary[li] = orig_locked
 
             kept_count = sum(1 for t in final_glossary if (t.get('review_action') or 'keep') == 'keep')
             modified_count = sum(1 for t in final_glossary if t.get('review_action') == 'modify')
@@ -621,6 +778,8 @@ def review_glossary():
         project_ids=data.get('project_ids') or [],
         resume=False,
         source_files=source_files,
+        only_new=bool(data.get('only_new', False)),
+        locked_indices=data.get('locked_indices') or None,
     )
 
     return jsonify({'status': 'success', 'task_id': task_id})

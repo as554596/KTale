@@ -497,6 +497,28 @@ def build_quality_report_v2(
 
         normalized_items.append(item)
 
+    # Flag adjacent near-duplicate translations when their source texts clearly differ (context bleed / misalignment)
+    if rescore and len(normalized_items) >= 2:
+        from difflib import SequenceMatcher as _SeqMatch
+        for pos in range(1, len(normalized_items)):
+            prev_it = normalized_items[pos - 1]
+            cur_it = normalized_items[pos]
+            if prev_it.get("chapter_href") != cur_it.get("chapter_href"):
+                continue
+            p_src = str(prev_it.get("source_text") or "").strip()
+            c_src = str(cur_it.get("source_text") or "").strip()
+            p_dst = str(prev_it.get("translated_text") or "").strip()
+            c_dst = str(cur_it.get("translated_text") or "").strip()
+            if len(p_dst) < 12 or len(c_dst) < 12 or len(p_src) < 8 or len(c_src) < 8:
+                continue
+            if p_src != c_src and _SeqMatch(None, p_dst, c_dst).ratio() >= 0.85 and _SeqMatch(None, p_src, c_src).ratio() < 0.65:
+                msg = "譯文與上一段高度相似但原文不同（疑似上下文重複或段落錯位）"
+                if "anomaly" not in cur_it["issue_types"]:
+                    cur_it["issue_types"].append("anomaly")
+                if msg not in cur_it["issues"]:
+                    cur_it["issues"].append(msg)
+                cur_it["confidence"] = min(float(cur_it.get("confidence", 1.0)), 0.35)
+
     summary, problems, chapters = compute_report_summary_and_chapters(normalized_items)
     return {
         "report_version": 4,

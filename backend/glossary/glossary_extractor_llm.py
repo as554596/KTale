@@ -67,7 +67,8 @@ class GlossaryExtractor:
     def extract_from_text_chunks(self, text_chunks, source_lang="韓文", target_lang=None,
                                  chunk_char_limit=3000, callback=None, should_stop=None,
                                  skip_indices=None, initial_candidates=None, checkpoint_out=None,
-                                 custom_prompt=None, concurrency=1, output_language=None):
+                                 custom_prompt=None, concurrency=1, output_language=None,
+                                 existing_glossary=None, incremental=False):
         """
         Extract glossary terms from text chunks.
 
@@ -84,6 +85,8 @@ class GlossaryExtractor:
             custom_prompt: Optional Stage 1 style prompt override
             concurrency: Worker thread count (>= 1)
             output_language: Normalized output language code ('zh-HK', 'zh-TW', 'simplified', or 'traditional')
+            existing_glossary: Optional list of locked/existing glossary terms to preserve & skip re-extracting
+            incremental: If True, keep all existing_glossary terms untouched and only add new terms
 
         Returns:
             List[dict]: Extracted glossary list [{src, dst, info, frequency}]
@@ -92,6 +95,13 @@ class GlossaryExtractor:
             output_language if output_language is not None else (target_lang or getattr(self, "output_language", "zh-HK"))
         )
         effective_target_label = target_lang if (target_lang and target_lang not in ("traditional", "zh", "zh-HK", "zh-TW", "simplified", "traditional_hk", "traditional_tw")) else get_output_language_label(norm_lang)
+
+        known_terms = list(existing_glossary or []) if (incremental or existing_glossary) else []
+        existing_by_src = {}
+        for item in known_terms:
+            src_k = str(item.get('src') or item.get('source') or '').strip()
+            if src_k and src_k not in existing_by_src:
+                existing_by_src[src_k] = dict(item)
 
         all_candidates = list(initial_candidates or [])
         completed_set = set(skip_indices or [])
@@ -165,6 +175,7 @@ class GlossaryExtractor:
                         effective_target_label,
                         custom_prompt=custom_prompt,
                         output_language=norm_lang,
+                        known_terms=known_terms if incremental else None,
                     )
                     all_candidates.extend(candidates)
                     completed_set.add(i)
@@ -198,6 +209,7 @@ class GlossaryExtractor:
                     effective_target_label,
                     custom_prompt=custom_prompt,
                     output_language=norm_lang,
+                    known_terms=known_terms if incremental else None,
                 )
                 return idx, cands
 
@@ -250,6 +262,11 @@ class GlossaryExtractor:
 
         # Merge and normalize
         normalized = self._normalize_candidates(all_candidates)
+        if incremental and existing_by_src:
+            normalized = [
+                c for c in normalized
+                if (c.get('src') or '').strip() not in existing_by_src
+            ]
 
         # Count frequencies
         glossary = self._count_frequencies(normalized, text_chunks)
@@ -258,10 +275,48 @@ class GlossaryExtractor:
         else:
             glossary = unified_glossary(glossary, target_lang=norm_lang)
 
+        if incremental and existing_by_src:
+            try:
+                from glossary_review_engine import recount_glossary_entries
+            except ImportError:
+                from glossary.glossary_review_engine import recount_glossary_entries
+            existing_recounted = recount_glossary_entries(
+                list(existing_by_src.values()),
+                text_chunks,
+                max_contexts=10,
+                max_chars=200,
+                drop_zero=False,
+            )
+            merged_out = []
+            for item in existing_recounted:
+                src_k = str(item.get('src') or item.get('source') or '').strip()
+                orig = existing_by_src.get(src_k, item)
+                locked = dict(orig)
+                locked['src'] = src_k
+                locked['dst'] = orig.get('dst', '')
+                cat = orig.get('category') or orig.get('info') or ''
+                locked['category'] = cat
+                locked['info'] = cat
+                locked['frequency'] = item.get('frequency', orig.get('frequency', 0))
+                if item.get('contexts'):
+                    locked['contexts'] = list(item.get('contexts') or [])[:10]
+                locked['approved'] = True
+                locked['is_new'] = False
+                merged_out.append(locked)
+            for new_item in glossary:
+                new_src = str(new_item.get('src') or '').strip()
+                if not new_src or new_src in existing_by_src:
+                    continue
+                entry = dict(new_item)
+                entry['approved'] = False
+                entry['is_new'] = True
+                merged_out.append(entry)
+            return merged_out
+
         return glossary
 
     def build_extract_prompt(self, text_chunk, source_lang="韓文", target_lang="繁體中文",
-                             custom_prompt=None, output_language=None):
+                             custom_prompt=None, output_language=None, known_terms=None):
         """Build 2-layer extraction prompt: Style/Content rules first, mandatory JSON protocol last."""
         norm_lang = normalize_output_language(
             output_language if output_language is not None else getattr(self, "output_language", target_lang)
@@ -290,11 +345,47 @@ class GlossaryExtractor:
 - 形容詞（大、小、美麗等）
 - 代詞（我、你、他等）"""
 
+        known_section = ""
+        if known_terms:
+            def _known_sort_key(t):
+                if isinstance(t, str):
+                    return (2, 0)
+                cat = str(t.get('category') or t.get('info') or '')
+                pri = 0 if ('人名' in cat or '組織' in cat or '地名' in cat) else 1
+                try:
+                    freq = int(t.get('frequency') or 0)
+                except (TypeError, ValueError):
+                    freq = 0
+                return (pri, -freq)
+
+            sorted_known = sorted(known_terms, key=_known_sort_key) if isinstance(known_terms, list) else list(known_terms)
+            pairs = []
+            char_budget = 0
+            for t in sorted_known:
+                if isinstance(t, str):
+                    pair = t.strip()
+                else:
+                    s = str(t.get('src') or t.get('source') or '').strip()
+                    d = str(t.get('dst') or t.get('translation') or '').strip()
+                    pair = f"{s}→{d}" if (s and d) else s
+                if not pair:
+                    continue
+                if len(pairs) >= 250 or char_budget + len(pair) > 2800:
+                    break
+                pairs.append(pair)
+                char_budget += len(pair) + 1
+            if pairs:
+                known_section = (
+                    "\n【已知並鎖定的既定術語（請勿重複提取，也勿改名；遇相關簡稱、單名、愛稱或職稱連稱，須嚴格沿用對應全名的相同中文字眼）】\n"
+                    + "、".join(pairs)
+                    + "\n請僅提取尚未收錄於上方列表的新出現專有名詞、新角色或上述人物的新簡稱／新稱謂。\n"
+                )
+
         return f"""請從以下{source_lang}文本中提取需要翻譯的術語，並提供{effective_target_label}翻譯。
 
 {guidance_section}
 
-{style_section}
+{style_section}{known_section}
 
 文本：
 {text_chunk}
@@ -321,7 +412,7 @@ class GlossaryExtractor:
 - 只返回合法的 JSON 陣列，不要 Markdown 表格或其他說明文字
 """
 
-    def _extract_chunk(self, text_chunk, source_lang, target_lang, custom_prompt=None, output_language=None):
+    def _extract_chunk(self, text_chunk, source_lang, target_lang, custom_prompt=None, output_language=None, known_terms=None):
         """
         Use an LLM to extract and translate terms from a single text chunk,
         including automatic translation and gender inference.
@@ -332,6 +423,7 @@ class GlossaryExtractor:
             target_lang,
             custom_prompt=custom_prompt,
             output_language=output_language,
+            known_terms=known_terms,
         )
 
         max_retries = 3
@@ -476,7 +568,8 @@ class GlossaryExtractor:
 
 def extract_glossary_with_llm(file_paths, api_key, base_url, model, callback=None, should_stop=None,
                               skip_indices=None, initial_candidates=None, checkpoint_out=None,
-                              custom_prompt="", concurrency=1, batch_size=3000, output_language="zh-HK"):
+                              custom_prompt="", concurrency=1, batch_size=3000, output_language="zh-HK",
+                              existing_glossary=None, incremental=False):
     """
     Extract a glossary from files using an LLM.
 
@@ -597,6 +690,8 @@ def extract_glossary_with_llm(file_paths, api_key, base_url, model, callback=Non
         custom_prompt=custom_prompt,
         concurrency=concurrency,
         output_language=output_language,
+        existing_glossary=existing_glossary,
+        incremental=incremental,
     )
 
     print(f"Extracted {len(glossary)} terms")

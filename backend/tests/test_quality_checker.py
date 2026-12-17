@@ -1935,3 +1935,120 @@ def test_smart_translator_inline_boundary_and_recovery_guard():
     kept = translator._retry_failed_items(chunk, translated, [0], [])
     assert kept[0]["text"] == "前面強調詞結尾。"
 
+
+def test_epub_parser_skips_xml_declaration_doctype_and_matches_quality_nodes(tmp_path):
+    import zipfile
+    from epub.enhanced_epub_parser import EnhancedEPUBParser
+    from quality.epub_quality_report import _extract_epub_nodes
+
+    epub_src = tmp_path / "xhtml11.epub"
+    epub_out = tmp_path / "xhtml11_translated.epub"
+    xhtml = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">\n'
+        '<html xmlns="http://www.w3.org/1999/xhtml">\n'
+        '<head><title>원본 제목</title></head>\n'
+        '<body>\n'
+        '  <p>첫 번째 문장입니다.</p>\n'
+        '  <p>두 번째 문장입니다.</p>\n'
+        '</body>\n'
+        '</html>\n'
+    )
+    with zipfile.ZipFile(epub_src, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip")
+        zf.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+        zf.writestr("OEBPS/content.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>')
+        zf.writestr("OEBPS/ch1.xhtml", xhtml)
+
+    parser = EnhancedEPUBParser()
+    extracted = parser.extract_text_from_epub(str(epub_src))
+    qc_nodes = _extract_epub_nodes(str(epub_src))
+
+    assert [n["text"] for n in extracted] == ["첫 번째 문장입니다.", "두 번째 문장입니다."]
+    assert [n["text"] for n in qc_nodes] == [n["text"] for n in extracted]
+    assert [n["index"] for n in extracted] == [n["node_index"] for n in qc_nodes]
+
+    parser.translate_epub(
+        str(epub_src),
+        {
+            "OEBPS/ch1.xhtml": [
+                {"index": 0, "original": "첫 번째 문장입니다.", "text": "第一句譯文。"},
+                {"index": 1, "original": "두 번째 문장입니다.", "text": "第二句譯文。"},
+            ]
+        },
+        str(epub_out),
+    )
+
+    with zipfile.ZipFile(epub_out, "r") as zf:
+        out_html = zf.read("OEBPS/ch1.xhtml").decode("utf-8")
+    assert '<?xml version="1.0" encoding="utf-8"?>' in out_html
+    assert '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">' in out_html
+    assert "「1.0」" not in out_html
+    assert "「utf-8」" not in out_html
+    assert "第一句譯文。" in out_html
+    assert "第二句譯文。" in out_html
+
+
+def test_epub_batch_translation_halves_on_count_mismatch_and_adjacent_duplicate():
+    from types import SimpleNamespace
+    from epub.translator import _translate_batch_with_status
+
+    calls = []
+
+    class MismatchThenCleanCompletions:
+        def create(self, **kwargs):
+            usr = kwargs["messages"][-1]["content"]
+            calls.append(usr)
+            items = json.loads(usr.split("[Translate Paragraphs]\n")[1].split("\n\nReturn ONLY")[0])
+            if len(items) == 2:
+                # Simulate LLM returning 3 items (translating [Context] + 2 items) -> must NOT shift or accept!
+                out = ["前文錯誤翻譯。", "翻譯A。", "翻譯B。"]
+            elif "첫 번째" in items[0]:
+                # On solo retry with context, first attempt simulates context bleed (2 items), second without context cleanly gives 1
+                out = ["前文翻譯。", "這才是第一句正譯。"] if "[Context" in usr else ["這才是第一句正譯。"]
+            else:
+                out = ["這才是第二句正譯。"]
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(out, ensure_ascii=False)))]
+            )
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=MismatchThenCleanCompletions()))
+    translated, err, retried = _translate_batch_with_status(
+        fake_client,
+        "fake-model",
+        ["첫 번째 완전히 다른 원문입니다.", "두 번째로 완전히 다른 문장입니다."],
+        {},
+        context_texts=["이전 배치의 마지막 문장입니다."],
+    )
+    assert err is None
+    assert translated == ["這才是第一句正譯。", "這才是第二句正譯。"]
+    assert retried >= 1
+    assert len(calls) >= 3
+
+
+def test_quality_report_flags_adjacent_duplicate_when_source_differs():
+    from quality.epub_quality_report import build_quality_report_v2
+
+    rep = build_quality_report_v2(
+        [
+            {
+                "index": 0,
+                "chapter_href": "OEBPS/ch1.xhtml",
+                "source_text": "아침에 일어나 창문을 열었다.",
+                "translated_text": "早上醒來打開了窗戶，陽光照進房間。",
+            },
+            {
+                "index": 1,
+                "chapter_href": "OEBPS/ch1.xhtml",
+                "source_text": "갑자기 마법사가 문을 두드렸다.",
+                "translated_text": "早上醒來打開了窗戶，陽光照進房間。",
+            },
+        ],
+        rescore=True,
+    )
+    p1 = rep["all_paragraphs"][1]
+    assert "anomaly" in p1["issue_types"]
+    assert any("高度相似" in msg for msg in p1["issues"])
+    assert p1["confidence"] <= 0.35
+
+

@@ -7,7 +7,7 @@ import zipfile
 import re
 import tempfile
 import shutil
-from bs4 import BeautifulSoup, NavigableString, Comment
+from bs4 import BeautifulSoup, CData, Comment, Declaration, Doctype, NavigableString, ProcessingInstruction
 from collections import defaultdict
 from pathlib import Path
 
@@ -170,24 +170,26 @@ class EnhancedEPUBParser:
 
     def _get_text_nodes(self, soup):
         """
-        Traverse the BeautifulSoup tree and return all text nodes that need translation
+        Traverse the BeautifulSoup body tree and return all visible text nodes that need translation.
 
         Filter rules:
-        1. Skip comments
-        2. Skip script/style and other tags
-        3. Skip whitespace-only text
+        1. Scope to soup.body when present (never extract <head><title>, <?xml ...?>, or <!DOCTYPE ...>)
+        2. Skip comments, DOCTYPEs, XML processing instructions, CDATA, and declarations
+        3. Skip script/style and other non-content tags
+        4. Skip whitespace-only text
         """
-        for node in soup.find_all(text=True):
-            # Skip comments
-            if isinstance(node, Comment):
+        root = soup.body or soup
+        for node in root.descendants:
+            if not isinstance(node, NavigableString):
+                continue
+            if isinstance(node, (Comment, Doctype, ProcessingInstruction, CData, Declaration)):
                 continue
 
-            # Skip tags that don't need translation
-            if node.parent.name in self.SKIP_TAGS:
+            parent = getattr(node, 'parent', None)
+            if parent is None or getattr(parent, 'name', None) in self.SKIP_TAGS:
                 continue
 
-            # Skip pure whitespace
-            if not node.strip():
+            if not str(node).strip():
                 continue
 
             yield node
@@ -288,7 +290,7 @@ class EnhancedEPUBParser:
 
                 # Perform the replacement (only when there's a translation and it differs from the original)
                 if translated and translated != current_text:
-                    node.replace_with(translated)
+                    node.replace_with(NavigableString(translated))
                     replaced_count += 1
 
         if mismatched_count > 0:

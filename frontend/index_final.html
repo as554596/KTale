@@ -147,11 +147,20 @@
                         </div>
                         <button class="btn btn-secondary btn-sm" onclick="loadSavedProjects()">重新整理</button>
                     </div>
-                    <div class="hidden" id="projectMergeToolbar" style="margin-bottom:12px;padding:10px 12px;background:var(--bg-canvas);border:1px solid var(--border-hairline);border-radius:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                        <button type="button" class="btn btn-secondary btn-sm" id="btnSelectAllStandalone" onclick="toggleSelectAllStandaloneProjects()">全選未分組</button>
-                        <input type="text" class="form-input" id="mergeSeriesTitleInput" oninput="this.dataset.userEdited='1'" placeholder="輸入合併後的專案名稱（例如：小說 1~9）" style="flex:1;min-width:190px;margin:0;">
-                        <button type="button" class="btn btn-primary btn-sm" id="btnMergeSelectedProjects" onclick="mergeSelectedProjects()" disabled>合併已選為一個專案</button>
-                        <button type="button" class="btn btn-secondary btn-sm" id="btnDirectEpubMergeSelected" onclick="mergeSelectedProjectsToEpub()" disabled>無損合併為 EPUB</button>
+                    <div class="hidden" id="projectMergeToolbar" style="margin-bottom:12px;padding:10px 12px;background:var(--bg-canvas);border:1px solid var(--border-hairline);border-radius:6px;display:flex;flex-direction:column;gap:8px;">
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                            <button type="button" class="btn btn-secondary btn-sm" id="btnSelectAllStandalone" onclick="toggleSelectAllStandaloneProjects()">全選未分組</button>
+                            <input type="text" class="form-input" id="mergeSeriesTitleInput" oninput="this.dataset.userEdited='1'" placeholder="輸入新建合集名稱（例如：小說 1~9）" style="flex:1;min-width:190px;margin:0;">
+                            <button type="button" class="btn btn-primary btn-sm" id="btnMergeSelectedProjects" onclick="mergeSelectedProjects()" disabled>合併已選為一個專案</button>
+                            <button type="button" class="btn btn-secondary btn-sm" id="btnDirectEpubMergeSelected" onclick="mergeSelectedProjectsToEpub()" disabled>無損合併為 EPUB</button>
+                        </div>
+                        <div class="hidden" id="appendSeriesRow" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:8px;border-top:1px dashed var(--border-hairline);">
+                            <span style="font-size:12px;color:var(--text-secondary);white-space:nowrap;">或加入現有合集並沿用其術語表：</span>
+                            <select class="form-select" id="appendSeriesSelect" style="flex:1;min-width:180px;margin:0;">
+                                <option value="">選擇現有合集...</option>
+                            </select>
+                            <button type="button" class="btn btn-primary btn-sm" id="btnAppendToSeries" onclick="appendSelectedProjectsToSeries()" disabled>加入合集並繼承術語</button>
+                        </div>
                     </div>
                     <div id="savedProjectsMainList">
                         <div style="font-size:13px;color:var(--text-muted);">載入中...</div>
@@ -243,6 +252,21 @@
                     </div>
                     <div class="alert alert-success hidden" id="extractLoadedFileBanner"></div>
 
+                    <div id="inheritGlossaryBox" style="margin-bottom:14px;padding:12px;background:var(--bg-canvas);border:1px solid var(--border-hairline);border-radius:6px;">
+                        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+                            <div style="font-size:13px;font-weight:600;color:var(--text-primary);">續看續集免重頭提取：沿用已有術語表</div>
+                            <span style="font-size:12px;color:var(--text-secondary);" id="inheritGlossaryStatusTag"></span>
+                        </div>
+                        <div class="hidden" id="inheritGlossaryHint" style="font-size:12px;color:var(--text-secondary);margin-bottom:8px;"></div>
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                            <select class="form-select" id="inheritGlossarySelect" style="flex:1;min-width:210px;margin:0;">
+                                <option value="">選擇已完成校對的卷或合集術語表...</option>
+                            </select>
+                            <button type="button" class="btn btn-secondary btn-sm" id="btnInheritGlossary" onclick="applyInheritedGlossary()">沿用並套用</button>
+                            <button type="button" class="btn btn-primary btn-sm hidden" id="btnDirectTranslateAfterInherit" onclick="goToTranslateWithGlossary()">直接前往 04 翻譯</button>
+                        </div>
+                    </div>
+
                     <div class="grid grid-2">
                         <div class="form-group">
                             <label class="form-label" for="extractApiConfigSelect">選用已保存 API 配置</label>
@@ -279,6 +303,13 @@
                             <label class="form-label" for="extractBatchSize">批次大小（每批字數上限）</label>
                             <input type="number" class="form-input mono" id="extractBatchSize" value="3000" min="500" step="500" onchange="onNumericSettingChange('extract_batch_size', this.value, 500, 50000, true, 3000)" oninput="onNumericSettingChange('extract_batch_size', this.value, 500, 50000, false, 3000)">
                         </div>
+                    </div>
+
+                    <div class="hidden" id="extractIncrementalRow" style="margin-bottom:10px;padding:8px 12px;background:var(--bg-canvas);border:1px solid var(--border-hairline);border-radius:6px;">
+                        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;color:var(--text-primary);margin:0;" for="extractIncrementalMode">
+                            <input type="checkbox" id="extractIncrementalMode" checked>
+                            <span>僅補充未收錄的新術語（鎖定並保留目前 <strong class="mono" id="extractExistingCount">0</strong> 個已有譯名）</span>
+                        </label>
                     </div>
 
                     <div class="stage-action-row">
@@ -399,6 +430,9 @@
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
                             <span>繼續校對</span>
                         </button>
+                        <button type="button" class="btn btn-primary hidden" id="btnReviewNewOnly" onclick="reviewGlossary({ onlyNew: true })">
+                            <span>僅校對新增術語 (<span class="mono" id="reviewNewCount">0</span>)</span>
+                        </button>
                         <button class="btn btn-primary btn-block" id="btnReview" onclick="reviewGlossary()" disabled>
                             <span>開始批次校對</span>
                         </button>
@@ -499,6 +533,8 @@
                     <div class="glossary-filter-bar">
                         <div class="glossary-filter-pills" id="glossaryFilterPills">
                             <button type="button" class="glossary-pill active" data-filter="all" onclick="setGlossaryCategoryFilter('all')">全部</button>
+                            <button type="button" class="glossary-pill" data-filter="is_new" onclick="setGlossaryCategoryFilter('is_new')">新增術語</button>
+                            <button type="button" class="glossary-pill" data-filter="locked" onclick="setGlossaryCategoryFilter('locked')">沿用鎖定</button>
                             <button type="button" class="glossary-pill" data-filter="conflict" onclick="setGlossaryCategoryFilter('conflict')">僅看衝突</button>
                             <button type="button" class="glossary-pill" data-filter="modified" onclick="setGlossaryCategoryFilter('modified')">已優化</button>
                             <button type="button" class="glossary-pill" data-filter="drop" onclick="setGlossaryCategoryFilter('drop')">建議移除</button>

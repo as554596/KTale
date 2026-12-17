@@ -537,16 +537,18 @@ def _build_batch_user_prompt(
         if matched_items:
             sections.append("[Glossary]\n" + "\n".join(matched_items[:50]))
 
-    if context_texts:
+    has_ctx = bool(context_texts and any(str(c or "").strip() for c in context_texts))
+    if has_ctx:
         ctx_lines = [str(c).strip() for c in context_texts if str(c or "").strip()]
-        if ctx_lines:
-            sections.append("[Context - for reference only, do not translate]\n" + "\n".join(ctx_lines))
+        sections.append("[Context - for reference only, do not translate]\n" + "\n".join(ctx_lines))
 
     texts_json = json.dumps(texts, ensure_ascii=False)
+    ctx_rule = "do NOT translate [Context], and " if has_ctx else ""
     sections.append(
         "[Translate Paragraphs]\n"
         f"{texts_json}\n\n"
-        "Return ONLY the JSON array of translations matching input order:\n"
+        f"Return ONLY the JSON array of EXACTLY {len(texts)} translated string(s) matching input order "
+        f"({ctx_rule}do NOT merge, split, or duplicate lines):\n"
         '["翻譯1", "翻譯2", ...]'
     )
     return "\n\n".join(sections)
@@ -574,20 +576,72 @@ def _build_batch_prompt(texts, glossary_dict, custom_prompt=""):
     return f"{style}\n\n{usr}" if style else usr
 
 
+def _are_adjacent_duplicates_suspicious(texts, translated):
+    """Detect adjacent near-identical translations when their source texts clearly differ."""
+    if not texts or len(texts) < 2 or len(translated) != len(texts):
+        return False
+    from difflib import SequenceMatcher
+    for i in range(1, len(texts)):
+        s_prev = str(texts[i - 1] or '').strip()
+        s_cur = str(texts[i] or '').strip()
+        t_prev = str(translated[i - 1] or '').strip()
+        t_cur = str(translated[i] or '').strip()
+        if len(t_prev) < 12 or len(t_cur) < 12:
+            continue
+        if len(s_prev) < 8 or len(s_cur) < 8:
+            continue
+        t_sim = SequenceMatcher(None, t_prev, t_cur).ratio()
+        if t_sim >= 0.88:
+            s_sim = SequenceMatcher(None, s_prev, s_cur).ratio()
+            if s_sim < 0.45:
+                return True
+    return False
+
+
 def _parse_batch_response(content, texts):
-    content = (content or "").strip()
-    if content.startswith('```'):
-        content = content.split('```')[1]
-        if content.startswith('json'):
-            content = content[4:]
-    content = content.strip()
-    translated = json.loads(content)
+    raw = (content or "").strip()
+    if raw.startswith('```'):
+        parts = raw.split('```')
+        raw = parts[1] if len(parts) >= 2 else raw
+        if raw.lstrip().startswith('json'):
+            raw = raw.lstrip()[4:]
+    raw = raw.strip()
+    # Recover outer [...] array if prose surrounded it
+    if not raw.startswith('['):
+        m = re.search(r'\[[\s\S]*\]', raw) if 're' in globals() else None
+        if m is None:
+            import re as _re
+            m = _re.search(r'\[[\s\S]*\]', raw)
+        if m:
+            raw = m.group(0)
+
+    translated = json.loads(raw)
+    if not isinstance(translated, list):
+        raise ValueError(f'模型未返回 JSON 陣列（收到 {type(translated).__name__}）')
+
+    # Support optional [{"index": i, "text": ...}] objects cleanly if emitted
+    if translated and all(isinstance(x, dict) for x in translated):
+        by_idx = {}
+        for x in translated:
+            try:
+                ix = int(x.get('index'))
+                val = x.get('text') if x.get('text') is not None else x.get('translation')
+                if val is not None:
+                    by_idx[ix] = str(val)
+            except (TypeError, ValueError):
+                pass
+        if len(by_idx) == len(texts) and all(i in by_idx for i in range(len(texts))):
+            translated = [by_idx[i] for i in range(len(texts))]
+        else:
+            raise ValueError(f'段落數量不對齊 ({len(by_idx)} != {len(texts)})')
+
     if len(translated) != len(texts):
-        print(f"Warning: translation count mismatch ({len(translated)} != {len(texts)})")
-        while len(translated) < len(texts):
-            translated.append(texts[len(translated)])
-        translated = translated[:len(texts)]
-    return translated
+        raise ValueError(f'段落數量不對齊 ({len(translated)} != {len(texts)})')
+
+    out = [str(item if item is not None else '') for item in translated]
+    if _are_adjacent_duplicates_suspicious(texts, out):
+        raise ValueError('偵測到相鄰段落譯文高度重複且原文不同，自動拆批重譯')
+    return out
 
 
 async def _translate_batch_async_with_status(
@@ -615,6 +669,7 @@ async def _translate_batch_async_with_status(
     )
     max_attempts = 4
     last_err = None
+    last_exc = None
     retried_count = 0
     for attempt in range(max_attempts):
         if should_stop and should_stop():
@@ -631,14 +686,48 @@ async def _translate_batch_async_with_status(
                 raise ValueError('模型回傳空白內容')
             return _parse_batch_response(content, texts), None, retried_count
         except Exception as e:
+            last_exc = e
             last_err = str(e)
-            if attempt < max_attempts - 1 and (_is_retryable_exc(e) or isinstance(e, ValueError)):
+            is_val = isinstance(e, ValueError)
+            # On ValueError (count mismatch/duplicate), retry briefly before halving or dropping context
+            max_for_err = 1 if is_val else (max_attempts - 1)
+            if attempt < max_for_err and (_is_retryable_exc(e) or is_val):
                 retried_count += 1
-                wait_s = min(30.0, (2 ** attempt) * 0.6 + random.uniform(0.05, 0.5))
+                wait_s = 0.25 if is_val else min(30.0, (2 ** attempt) * 0.6 + random.uniform(0.05, 0.5))
                 await asyncio.sleep(wait_s)
                 continue
-            print(f"Translation batch failed: {e}")
-            return texts, last_err, retried_count
+            break
+
+    # Recursive halving split-and-retry on alignment/parse/duplicate errors so paragraphs NEVER shift
+    if isinstance(last_exc, ValueError) and len(texts) > 1 and not (should_stop and should_stop()):
+        mid = len(texts) // 2
+        left_res, left_err, left_ret = await _translate_batch_async_with_status(
+            async_client, model, texts[:mid], glossary_dict,
+            custom_prompt=custom_prompt, should_stop=should_stop,
+            output_language=output_language, context_texts=context_texts,
+            glossary_notes=glossary_notes, sibling_notes=sibling_notes,
+        )
+        right_ctx = texts[max(0, mid - 2):mid] if context_texts else None
+        right_res, right_err, right_ret = await _translate_batch_async_with_status(
+            async_client, model, texts[mid:], glossary_dict,
+            custom_prompt=custom_prompt, should_stop=should_stop,
+            output_language=output_language, context_texts=right_ctx,
+            glossary_notes=glossary_notes, sibling_notes=sibling_notes,
+        )
+        comb_err = '; '.join(x for x in (left_err, right_err) if x) or None
+        return left_res + right_res, comb_err, retried_count + 1 + left_ret + right_ret
+
+    # If a 1-item batch failed with count mismatch because [Context] leaked into the output array, retry without context
+    if isinstance(last_exc, ValueError) and len(texts) == 1 and context_texts and not (should_stop and should_stop()):
+        solo_res, solo_err, solo_ret = await _translate_batch_async_with_status(
+            async_client, model, texts, glossary_dict,
+            custom_prompt=custom_prompt, should_stop=should_stop,
+            output_language=output_language, context_texts=None,
+            glossary_notes=glossary_notes, sibling_notes=sibling_notes,
+        )
+        return solo_res, solo_err, retried_count + 1 + solo_ret
+
+    print(f"Translation batch failed: {last_err}")
     return texts, (last_err or '翻譯失敗'), retried_count
 
 
@@ -662,7 +751,7 @@ def _translate_batch_with_status(
     sibling_notes=None,
 ):
     """
-    Translate a batch of text with exponential backoff + jitter and return (texts, error_or_None, retried_count).
+    Translate a batch of text with exponential backoff + jitter and recursive halving on alignment mismatch.
     """
     if not texts:
         return [], None, 0
@@ -677,6 +766,7 @@ def _translate_batch_with_status(
     )
     max_attempts = 4
     last_err = None
+    last_exc = None
     retried_count = 0
     for attempt in range(max_attempts):
         if should_stop and should_stop():
@@ -693,14 +783,45 @@ def _translate_batch_with_status(
                 raise ValueError('模型回傳空白內容')
             return _parse_batch_response(content, texts), None, retried_count
         except Exception as e:
+            last_exc = e
             last_err = str(e)
-            if attempt < max_attempts - 1 and (_is_retryable_exc(e) or isinstance(e, ValueError)):
+            is_val = isinstance(e, ValueError)
+            max_for_err = 1 if is_val else (max_attempts - 1)
+            if attempt < max_for_err and (_is_retryable_exc(e) or is_val):
                 retried_count += 1
-                wait_s = min(30.0, (2 ** attempt) * 0.6 + random.uniform(0.05, 0.5))
+                wait_s = 0.25 if is_val else min(30.0, (2 ** attempt) * 0.6 + random.uniform(0.05, 0.5))
                 time.sleep(wait_s)
                 continue
-            print(f"Translation batch failed: {e}")
-            return texts, last_err, retried_count
+            break
+
+    if isinstance(last_exc, ValueError) and len(texts) > 1 and not (should_stop and should_stop()):
+        mid = len(texts) // 2
+        left_res, left_err, left_ret = _translate_batch_with_status(
+            client, model, texts[:mid], glossary_dict,
+            custom_prompt=custom_prompt, should_stop=should_stop,
+            output_language=output_language, context_texts=context_texts,
+            glossary_notes=glossary_notes, sibling_notes=sibling_notes,
+        )
+        right_ctx = texts[max(0, mid - 2):mid] if context_texts else None
+        right_res, right_err, right_ret = _translate_batch_with_status(
+            client, model, texts[mid:], glossary_dict,
+            custom_prompt=custom_prompt, should_stop=should_stop,
+            output_language=output_language, context_texts=right_ctx,
+            glossary_notes=glossary_notes, sibling_notes=sibling_notes,
+        )
+        comb_err = '; '.join(x for x in (left_err, right_err) if x) or None
+        return left_res + right_res, comb_err, retried_count + 1 + left_ret + right_ret
+
+    if isinstance(last_exc, ValueError) and len(texts) == 1 and context_texts and not (should_stop and should_stop()):
+        solo_res, solo_err, solo_ret = _translate_batch_with_status(
+            client, model, texts, glossary_dict,
+            custom_prompt=custom_prompt, should_stop=should_stop,
+            output_language=output_language, context_texts=None,
+            glossary_notes=glossary_notes, sibling_notes=sibling_notes,
+        )
+        return solo_res, solo_err, retried_count + 1 + solo_ret
+
+    print(f"Translation batch failed: {last_err}")
     return texts, (last_err or '翻譯失敗'), retried_count
 
 

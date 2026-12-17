@@ -173,6 +173,7 @@ def _normalize_entry(t: Dict[str, Any]) -> Dict[str, Any]:
         'category': cat,
         'frequency': freq,
         'contexts': contexts,
+        'locked': bool(t.get('approved')) and not bool(t.get('is_new')),
     }
 
 
@@ -884,6 +885,7 @@ def unify_related_names(
                         'current_translation': e['dst'],
                         'category': e['category'],
                         'frequency': e['frequency'],
+                        'locked': bool(e.get('locked', False)),
                         'contexts': e['contexts'][:5],
                     }
                     for e in c['entries']
@@ -892,9 +894,18 @@ def unify_related_names(
             for c in chunk
         ]
 
+        has_any_locked = any(e.get('locked') for c in chunk for e in c.get('entries', []))
+        locked_rule = (
+            '\n重要：凡標註 "locked": true 的詞條為前卷已鎖定譯名（權威基準）。'
+            '若群組內有未鎖定新詞與其指同一角色／稱謂／組織，請將未鎖定新詞向 "locked": true 詞條的用字對齊，'
+            '絕不可提議修改任何 "locked": true 詞條本身。'
+            if has_any_locked else ''
+        )
+
         user_prompt = (
             '請檢查以下已分組的關聯韓文術語群組（涵蓋人名、機構品牌、地名、數字與等級系列、專有名詞核心詞根及跨角色職稱）。\n'
-            '先依據詞條名稱與 `contexts` 確認實體身分與一致性，再提出需要統一或區隔（撞名）的譯名建議，絕不可刪除任何詞條。\n\n'
+            '先依據詞條名稱與 `contexts` 確認實體身分與一致性，再提出需要統一或區隔（撞名）的譯名建議，絕不可刪除任何詞條。'
+            f'{locked_rule}\n\n'
             f'候選關聯詞群：\n{json.dumps(payload, ensure_ascii=False, indent=2)}\n\n'
             '請嚴格返回 JSON 物件，僅包含**確實需要修改譯名**的詞條：\n'
             '{\n'
@@ -939,6 +950,8 @@ def unify_related_names(
         for prop in parsed_items:
             src = str(prop.get('source') or prop.get('src') or '').strip()
             if not src or src not in current_by_src or src in seen_proposed_sources:
+                continue
+            if current_by_src[src].get('locked'):
                 continue
             orig_dst = current_by_src[src]['dst']
             suggested = str(prop.get('suggested_translation') or '').strip()

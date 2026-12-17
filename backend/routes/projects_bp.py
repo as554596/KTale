@@ -355,7 +355,21 @@ def download_batch_zip():
 
 @projects_bp.route('/api/projects', methods=['GET'])
 def api_list_projects():
-    projects = db.list_projects(g.current_user['uid'])
+    user_uid = g.current_user['uid']
+    projects = db.list_projects(user_uid)
+    counts_by_pid = {}
+    try:
+        with db.get_connection() as conn:
+            rows = conn.execute(
+                'SELECT project_id, COUNT(*) AS cnt FROM glossaries WHERE user_uid = ? AND project_id IS NOT NULL GROUP BY project_id',
+                (user_uid,),
+            ).fetchall()
+            for r in rows:
+                counts_by_pid[str(r['project_id'])] = int(r['cnt'] or 0)
+    except Exception:
+        counts_by_pid = {}
+    for p in projects:
+        p['glossary_count'] = counts_by_pid.get(str(p.get('id') or ''), 0)
     return jsonify({'status': 'success', 'projects': projects})
 
 
@@ -525,28 +539,154 @@ def api_project_glossary(project_id):
     })
 
 
+@projects_bp.route('/api/projects/<project_id>/inherit-glossary', methods=['POST'])
+def api_inherit_project_glossary(project_id):
+    """Copy an existing/reviewed glossary from another project or series into target project(s), locking inherited translations."""
+    if not g.current_user:
+        return jsonify({'status': 'error', 'error': 'Unauthorized'}), 401
+    user_uid = g.current_user['uid']
+    ownership = db.check_project_ownership(project_id, user_uid)
+    if ownership == 'not_found':
+        return jsonify({'status': 'error', 'error': '專案不存在'}), 404
+    if ownership == 'forbidden':
+        return jsonify({'status': 'error', 'error': '無權訪問該專案'}), 403
+
+    data = request.get_json(silent=True) or {}
+    source_pid = str(data.get('source_project_id') or '').strip()
+    source_sid = str(data.get('source_series_id') or '').strip()
+    mode = str(data.get('mode') or 'merge').strip().lower()
+    recount = bool(data.get('recount', True))
+
+    if not source_pid and source_sid:
+        all_projs = db.list_projects(user_uid)
+        series_vols = [
+            p for p in all_projs
+            if ((p.get('meta') or {}).get('series_id') or '') == source_sid
+        ]
+        series_vols.sort(key=lambda p: int((p.get('meta') or {}).get('volume_index') or 999999))
+        for vol in series_vols:
+            if vol['id'] != project_id and db.get_glossary(user_uid, vol['id']):
+                source_pid = vol['id']
+                break
+        if not source_pid and series_vols:
+            source_pid = series_vols[0]['id']
+
+    if not source_pid:
+        return jsonify({'status': 'error', 'error': '請指定來源專案或合集'}), 400
+    if source_pid == project_id:
+        return jsonify({'status': 'error', 'error': '來源與目標不可為同一專案'}), 400
+    src_own = db.check_project_ownership(source_pid, user_uid)
+    if src_own == 'not_found':
+        return jsonify({'status': 'error', 'error': '來源專案不存在'}), 404
+    if src_own == 'forbidden':
+        return jsonify({'status': 'error', 'error': '無權訪問來源專案'}), 403
+
+    source_rows = db.get_glossary(user_uid, source_pid)
+    source_entries = db.to_translator_glossary(source_rows)
+    if not source_entries:
+        return jsonify({'status': 'error', 'error': '來源專案尚未有術語表可供沿用'}), 400
+
+    locked_source = []
+    seen_src = set()
+    for item in source_entries:
+        src = str(item.get('src') or '').strip()
+        if not src or src in seen_src:
+            continue
+        if (item.get('review_action') or '') == 'drop':
+            continue
+        seen_src.add(src)
+        copied = dict(item)
+        copied['approved'] = True
+        locked_source.append(copied)
+
+    if mode == 'replace':
+        combined = locked_source
+    else:
+        existing_target = db.to_translator_glossary(db.get_glossary(user_uid, project_id))
+        combined = list(locked_source)
+        for item in existing_target:
+            src = str(item.get('src') or '').strip()
+            if src and src not in seen_src:
+                seen_src.add(src)
+                combined.append(item)
+
+    target_ids = [project_id]
+    for extra in (data.get('target_project_ids') or []):
+        epid = str(extra or '').strip()
+        if epid and epid not in target_ids and db.check_project_ownership(epid, user_uid) == 'ok':
+            target_ids.append(epid)
+
+    if recount and combined:
+        try:
+            from routes.glossary_bp import _enrich_glossary_contexts
+            target_files = []
+            for tid in target_ids:
+                prow = db.get_project(tid, user_uid=user_uid)
+                fp = (prow.get('meta') or {}).get('file_path') if prow else None
+                if fp and os.path.exists(fp) and fp not in target_files:
+                    target_files.append(fp)
+            if target_files:
+                combined = _enrich_glossary_contexts(combined, target_files)
+        except Exception as e:
+            print(f"Inherit glossary recount skipped: {e}")
+
+    saved = db.save_glossary(user_uid, project_id, combined, replace=True)
+    for extra_pid in target_ids[1:]:
+        db.save_glossary(user_uid, extra_pid, combined, replace=True)
+
+    result_glossary = db.to_translator_glossary(saved)
+    return jsonify({
+        'status': 'success',
+        'glossary': result_glossary,
+        'count': len(result_glossary),
+        'inherited_count': len(locked_source),
+        'synced_project_ids': target_ids,
+    })
+
+
 @projects_bp.route('/api/projects/group', methods=['POST'])
 def api_group_projects():
-    """Group multiple volume projects into a single multi-volume series project and share their glossary."""
+    """Group multiple volume projects (or append new volumes to an existing series) and share their glossary."""
     if not g.current_user:
         return jsonify({'status': 'error', 'error': 'Unauthorized'}), 401
     user_uid = g.current_user['uid']
     data = request.get_json(silent=True) or {}
+    append_series_id = str(data.get('append_to_series_id') or '').strip()
 
     raw_ids = data.get('project_ids') or []
-    project_ids = []
+    incoming_ids = []
     seen = set()
     for pid in raw_ids:
         p = str(pid or '').strip()
         if p and p not in seen:
             seen.add(p)
-            project_ids.append(p)
+            incoming_ids.append(p)
+
+    existing_series_vols = []
+    if append_series_id:
+        all_projs = db.list_projects(user_uid)
+        existing_series_vols = [
+            p for p in all_projs
+            if ((p.get('meta') or {}).get('series_id') or '') == append_series_id
+        ]
+        existing_series_vols.sort(key=lambda p: (
+            int((p.get('meta') or {}).get('volume_index') or 999999),
+            str(p.get('filename') or ''),
+        ))
+        if not existing_series_vols:
+            return jsonify({'status': 'error', 'error': '找不到要加入的目標合集'}), 404
+
+    existing_id_set = {p['id'] for p in existing_series_vols}
+    new_ids = [pid for pid in incoming_ids if pid not in existing_id_set]
+    project_ids = [p['id'] for p in existing_series_vols] + new_ids
 
     if len(project_ids) < 2:
         return jsonify({'status': 'error', 'error': '請至少選擇 2 個專案合併為一個專案'}), 400
+    if append_series_id and not new_ids:
+        return jsonify({'status': 'error', 'error': '請至少選擇 1 個未分組專案加入此合集'}), 400
 
-    proj_records = []
-    for pid in project_ids:
+    proj_records = list(existing_series_vols)
+    for pid in new_ids:
         ownership = db.check_project_ownership(pid, user_uid)
         if ownership == 'not_found':
             return jsonify({'status': 'error', 'error': f'找不到專案: {pid}'}), 404
@@ -556,8 +696,11 @@ def api_group_projects():
         if proj:
             proj_records.append(proj)
 
-    series_id = str(data.get('series_id') or '').strip() or f'series_{uuid.uuid4().hex[:12]}'
-    series_title = str(data.get('series_title') or '').strip()
+    series_id = append_series_id or str(data.get('series_id') or '').strip() or f'series_{uuid.uuid4().hex[:12]}'
+    existing_title = ''
+    if existing_series_vols:
+        existing_title = str((existing_series_vols[0].get('meta') or {}).get('series_title') or '').strip()
+    series_title = str(data.get('series_title') or '').strip() or existing_title
     if not series_title and proj_records:
         first_name = Path(proj_records[0].get('filename') or '合集專案').stem
         series_title = re.sub(r'^(?:\d{10,16}[_-]+)+', '', first_name).strip() or '合集專案'
@@ -578,23 +721,33 @@ def api_group_projects():
         merged_by_src = {}
         for pid in project_ids:
             rows = db.get_glossary(user_uid, pid)
+            is_existing_vol = pid in existing_id_set
             for item in db.to_translator_glossary(rows):
                 src = (item.get('src') or '').strip()
                 if not src:
                     continue
+                if is_existing_vol and (item.get('review_action') or '') != 'drop':
+                    item = dict(item)
+                    item['approved'] = True
                 if src not in merged_by_src:
                     merged_by_src[src] = dict(item)
                 else:
                     existing = merged_by_src[src]
                     if not (existing.get('dst') or '').strip() and (item.get('dst') or '').strip():
                         existing['dst'] = item['dst']
+                    if not (existing.get('category') or '').strip() and (item.get('category') or '').strip():
+                        existing['category'] = item['category']
+                        existing['info'] = item['category']
+                    if not (existing.get('sibling_note') or '').strip() and (item.get('sibling_note') or '').strip():
+                        existing['sibling_note'] = item['sibling_note']
                     existing['frequency'] = max(
                         int(existing.get('frequency') or 0),
                         int(item.get('frequency') or 0),
                     )
         merged_entries = list(merged_by_src.values())
         if merged_entries:
-            for pid in project_ids:
+            sync_targets = new_ids if append_series_id else project_ids
+            for pid in sync_targets:
                 db.save_glossary(user_uid, pid, merged_entries, replace=True)
 
     return jsonify({
@@ -602,6 +755,7 @@ def api_group_projects():
         'series_id': series_id,
         'series_title': series_title,
         'project_ids': project_ids,
+        'added_project_ids': new_ids,
         'synced_glossary_count': len(merged_entries),
     })
 

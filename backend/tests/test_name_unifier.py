@@ -424,3 +424,51 @@ def test_choseong_cn_stem_single_nicknames_and_bridge_stopwords():
     ])
     assert c_stop == []
 
+
+def test_unify_related_names_protects_locked_vol1_anchors():
+    from types import SimpleNamespace
+    import json
+    from glossary.name_unifier import unify_related_names
+
+    seen_payloads = []
+
+    def fake_create(**kwargs):
+        seen_payloads.append(kwargs['messages'][1]['content'])
+        # Even if AI erroneously tries to propose changing locked 김도현, backend must drop it
+        reply = json.dumps({
+            'proposals': [
+                {
+                    'cluster_id': 1,
+                    'source': '김도현',
+                    'current_translation': '金道賢',
+                    'suggested_translation': '金道玄',
+                    'canonical_source': '도현',
+                    'reason': '不應修改已鎖定舊詞',
+                },
+                {
+                    'cluster_id': 1,
+                    'source': '도현',
+                    'current_translation': '道憲',
+                    'suggested_translation': '道賢',
+                    'canonical_source': '김도현',
+                    'reason': '對齊已鎖定全名 김도현（金道賢）',
+                },
+            ]
+        }, ensure_ascii=False)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=reply))])
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create)))
+    result = unify_related_names(
+        [
+            {'src': '김도현', 'dst': '金道賢', 'info': '男性人名', 'approved': True, 'is_new': False},
+            {'src': '도현', 'dst': '道憲', 'info': '男性人名', 'approved': False, 'is_new': True},
+        ],
+        client=fake_client,
+        output_language='zh-HK',
+    )
+    assert len(seen_payloads) == 1
+    assert '"locked": true' in seen_payloads[0]
+    assert [p['source'] for p in result['proposals']] == ['도현']
+    assert result['proposals'][0]['suggested_translation'] == '道賢'
+
+

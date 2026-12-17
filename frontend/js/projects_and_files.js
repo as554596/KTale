@@ -695,14 +695,24 @@ function _getStandaloneProjects() {
         .map(e => e.project);
 }
 
+function _getSeriesListForSelect() {
+    return _groupProjectsIntoDisplayEntries(state.projects)
+        .filter(e => e.kind === 'series')
+        .map(e => {
+            const maxTerms = e.volumes.reduce((m, v) => Math.max(m, Number(v.glossary_count || 0)), 0);
+            return { ...e, glossaryCount: maxTerms };
+        });
+}
+
 function _updateMergeToolbar() {
     const toolbar = document.getElementById('projectMergeToolbar');
     if (!toolbar) return;
     const standalone = _getStandaloneProjects();
     const standaloneIds = new Set(standalone.map(p => p.id));
     state.selectedProjectIdsToGroup = (state.selectedProjectIdsToGroup || []).filter(id => standaloneIds.has(id));
+    const seriesList = _getSeriesListForSelect();
 
-    if (!state.authStatus.authenticated || standalone.length < 2) {
+    if (!state.authStatus.authenticated || (standalone.length < 2 && !(standalone.length >= 1 && seriesList.length >= 1))) {
         toolbar.classList.add('hidden');
         return;
     }
@@ -732,6 +742,40 @@ function _updateMergeToolbar() {
         );
         directEpubBtn.disabled = epubPicked.length < 2;
         directEpubBtn.textContent = epubPicked.length >= 2 ? `無損合併為 EPUB (${epubPicked.length} 卷)` : '無損合併為 EPUB';
+    }
+
+    const appendRow = document.getElementById('appendSeriesRow');
+    const appendSel = document.getElementById('appendSeriesSelect');
+    const appendBtn = document.getElementById('btnAppendToSeries');
+    if (appendRow && appendSel && appendBtn) {
+        if (seriesList.length === 0) {
+            appendRow.classList.add('hidden');
+        } else {
+            appendRow.classList.remove('hidden');
+            const prevVal = appendSel.value;
+            appendSel.innerHTML = '<option value="">選擇現有合集...</option>' + seriesList.map(s =>
+                `<option value="${escapeHtml(s.seriesId)}">${escapeHtml(s.title)}（共 ${s.volumes.length} 卷 · ${s.glossaryCount} 詞）</option>`
+            ).join('');
+            const picked = standalone.filter(p => state.selectedProjectIdsToGroup.includes(p.id));
+            let matchedSid = prevVal && seriesList.some(s => s.seriesId === prevVal) ? prevVal : '';
+            if (!matchedSid && picked.length > 0) {
+                const pickedBases = picked.map(p => _stripVolumeSuffixForBase(p.original_filename || p.filename || '').toLowerCase()).filter(Boolean);
+                const hit = seriesList.find(s => {
+                    const sb = _stripVolumeSuffixForBase(s.title || '').toLowerCase();
+                    return sb && pickedBases.some(pb => pb === sb || pb.includes(sb) || sb.includes(pb));
+                });
+                if (hit) matchedSid = hit.seriesId;
+            }
+            if (matchedSid) appendSel.value = matchedSid;
+            appendSel.onchange = () => {
+                appendBtn.disabled = count < 1 || !appendSel.value;
+            };
+            appendBtn.disabled = count < 1 || !appendSel.value;
+            appendBtn.textContent = count >= 1 ? `加入合集並繼承術語 (${count} 卷)` : '加入合集並繼承術語';
+        }
+    }
+    if (typeof refreshInheritGlossaryOptions === 'function') {
+        refreshInheritGlossaryOptions();
     }
 }
 
@@ -791,6 +835,45 @@ async function mergeSelectedProjects() {
         await loadSavedProjects();
     } catch (e) {
         showToast('合併失敗: ' + e.message);
+    }
+}
+
+async function appendSelectedProjectsToSeries() {
+    const appendSel = document.getElementById('appendSeriesSelect');
+    const targetSeriesId = appendSel ? appendSel.value : '';
+    if (!targetSeriesId) {
+        showToast('請先選擇要加入的現有合集');
+        return;
+    }
+    const standalone = _getStandaloneProjects();
+    const picked = standalone
+        .filter(p => (state.selectedProjectIdsToGroup || []).includes(p.id))
+        .sort((a, b) => _naturalCompare(a.filename, b.filename));
+    if (picked.length < 1) {
+        showToast('請至少勾選 1 個未分組專案');
+        return;
+    }
+    try {
+        const resp = await apiFetch('/api/projects/group', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                append_to_series_id: targetSeriesId,
+                project_ids: picked.map(p => p.id),
+                sync_glossary: true
+            })
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || '加入合集失敗');
+        }
+        state.selectedProjectIdsToGroup = [];
+        state.currentSeriesId = data.series_id;
+        const termNote = data.synced_glossary_count > 0 ? `並繼承 ${data.synced_glossary_count} 個術語` : '';
+        showToast(`已將 ${picked.length} 卷加入「${data.series_title}」${termNote}`);
+        await loadSavedProjects();
+    } catch (e) {
+        showToast('加入合集失敗: ' + e.message);
     }
 }
 
@@ -1082,6 +1165,8 @@ async function openProjectForExtraction(projectId) {
             document.getElementById('glossaryResult')?.classList.remove('hidden');
         }
         clearStageResumeState(null);
+        if (typeof refreshInheritGlossaryOptions === 'function') refreshInheritGlossaryOptions();
+        if (typeof updateExtractIncrementalUI === 'function') updateExtractIncrementalUI();
         updateUI();
         closeSidebar();
         navigateTo('glossary-extract');
@@ -1226,8 +1311,140 @@ async function _loadSeriesIntoWorkspace(seriesId) {
         document.getElementById('glossaryResult')?.classList.remove('hidden');
     }
     clearStageResumeState(null);
+    if (typeof refreshInheritGlossaryOptions === 'function') refreshInheritGlossaryOptions();
+    if (typeof updateExtractIncrementalUI === 'function') updateExtractIncrementalUI();
     updateUI();
     return entry;
+}
+
+function refreshInheritGlossaryOptions() {
+    const sel = document.getElementById('inheritGlossarySelect');
+    const box = document.getElementById('inheritGlossaryBox');
+    const hint = document.getElementById('inheritGlossaryHint');
+    const statusTag = document.getElementById('inheritGlossaryStatusTag');
+    const directBtn = document.getElementById('btnDirectTranslateAfterInherit');
+    if (!sel || !box) return;
+
+    const entries = _groupProjectsIntoDisplayEntries(state.projects || []);
+    const options = [];
+    entries.forEach(e => {
+        if (e.kind === 'series') {
+            if (state.currentSeriesId && e.seriesId === state.currentSeriesId) return;
+            const withGlossary = e.volumes.find(v => Number(v.glossary_count || 0) > 0);
+            if (withGlossary) {
+                const cnt = e.volumes.reduce((m, v) => Math.max(m, Number(v.glossary_count || 0)), 0);
+                options.push({
+                    value: `series:${e.seriesId}`,
+                    label: `合集「${e.title}」（共 ${e.volumes.length} 卷 · ${cnt} 詞）`,
+                    baseTitle: _stripVolumeSuffixForBase(e.title || ''),
+                    count: cnt
+                });
+            }
+        } else if (e.project) {
+            const p = e.project;
+            const cnt = Number(p.glossary_count || 0);
+            if (cnt > 0 && p.id !== state.currentProjectId) {
+                const cleanName = _stripTimestampPrefix(p.original_filename || p.filename || '未命名');
+                options.push({
+                    value: `project:${p.id}`,
+                    label: `單卷「${cleanName}」（${cnt} 詞）`,
+                    baseTitle: _stripVolumeSuffixForBase(cleanName),
+                    count: cnt
+                });
+            }
+        }
+    });
+
+    const prevVal = sel.value;
+    sel.innerHTML = '<option value="">選擇已完成校對的卷或合集術語表...</option>' + options.map(o =>
+        `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`
+    ).join('');
+
+    const curFileName = (state.files && state.files[0] && state.files[0].name) || '';
+    const curBase = _stripVolumeSuffixForBase(_stripTimestampPrefix(curFileName)).toLowerCase();
+    const matchedOpt = curBase
+        ? options.find(o => {
+            const ob = (o.baseTitle || '').toLowerCase();
+            return ob && (ob === curBase || curBase.includes(ob) || ob.includes(curBase));
+        })
+        : null;
+
+    if (prevVal && options.some(o => o.value === prevVal)) {
+        sel.value = prevVal;
+    } else if (matchedOpt) {
+        sel.value = matchedOpt.value;
+    }
+
+    if (statusTag) {
+        statusTag.textContent = (state.glossary && state.glossary.length > 0)
+            ? `目前已載入 ${state.glossary.length} 詞`
+            : (options.length > 0 ? `${options.length} 份可沿用` : '尚無可沿用專案');
+    }
+    if (directBtn) {
+        directBtn.classList.toggle('hidden', !state.glossary || state.glossary.length === 0);
+    }
+    if (hint) {
+        if (matchedOpt && (!state.glossary || state.glossary.length === 0)) {
+            hint.textContent = `偵測到同系列「${matchedOpt.label}」，點擊「沿用並套用」即可直接跳去 04 翻譯，無需重頭提取或校對。`;
+            hint.classList.remove('hidden');
+        } else {
+            hint.classList.add('hidden');
+        }
+    }
+    const inheritBtn = document.getElementById('btnInheritGlossary');
+    if (inheritBtn) {
+        inheritBtn.disabled = options.length === 0;
+    }
+}
+
+async function applyInheritedGlossary() {
+    const sel = document.getElementById('inheritGlossarySelect');
+    const val = sel ? sel.value : '';
+    if (!val) {
+        showToast('請先選擇要沿用的來源術語表');
+        return;
+    }
+    if (!state.currentProjectId) {
+        showToast('請先上傳或開啟目標專案檔案');
+        return;
+    }
+    const [kind, rawId] = val.split(':');
+    const payload = {
+        mode: 'merge',
+        recount: true,
+        target_project_ids: _getUploadedProjectIds()
+    };
+    if (kind === 'series') payload.source_series_id = rawId;
+    else payload.source_project_id = rawId;
+
+    const btn = document.getElementById('btnInheritGlossary');
+    if (btn) btn.disabled = true;
+    try {
+        const resp = await apiFetch(`/api/projects/${encodeURIComponent(state.currentProjectId)}/inherit-glossary`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || '沿用術語表失敗');
+        }
+        state.glossary = data.glossary || [];
+        state.glossaryReviewSummary = null;
+        if (typeof setGlossaryDirty === 'function') setGlossaryDirty(false);
+        if (typeof renderGlossaryList === 'function') renderGlossaryList();
+        document.getElementById('glossaryResult')?.classList.toggle('hidden', state.glossary.length === 0);
+        if (typeof syncGlossaryReviewState === 'function') {
+            syncGlossaryReviewState({ showResult: state.glossary.length > 0 });
+        }
+        if (typeof updateExtractIncrementalUI === 'function') updateExtractIncrementalUI();
+        refreshInheritGlossaryOptions();
+        showToast(`已沿用 ${data.inherited_count || state.glossary.length} 個術語（已鎖定譯名），可直接前往 04 翻譯或勾選僅補充新詞！`);
+    } catch (e) {
+        showToast('沿用術語表失敗: ' + e.message);
+    } finally {
+        if (btn) btn.disabled = false;
+    }
 }
 
 async function openSeriesForExtraction(seriesId) {
@@ -1583,6 +1800,9 @@ function renderFileList() {
             <button class="file-item-remove" onclick="removeFile(${index})">移除</button>
         </div>
     `).join('');
+    if (typeof refreshInheritGlossaryOptions === 'function') {
+        refreshInheritGlossaryOptions();
+    }
 }
 
 function removeFile(index) {
