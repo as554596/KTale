@@ -41,9 +41,15 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
                              batch_size=10,
                              delay=0.0,
                              custom_prompt="",
-                             should_stop=None):
+                             should_stop=None,
+                             checkpoint_out=None,
+                             project_id=None,
+                             user_uid=None,
+                             db_path=None,
+                             ignore_cache=False):
     """
-    Translate an EPUB file in a streaming fashion using high-concurrency async pooled HTTP I/O.
+    Translate an EPUB file in a streaming fashion using high-concurrency async pooled HTTP I/O,
+    with incremental SQLite/in-memory checkpointing and resume support.
     """
     workers = _clamp_workers(max_workers, default=3)
     output_path = epub_path.replace('.epub', '_translated.epub')
@@ -65,32 +71,136 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
         if total_nodes == 0:
             raise Exception("EPUB 中沒有找到可翻譯的文本")
 
-        glossary_dict = {term['src']: term['dst'] for term in glossary if term.get('dst')}
+        glossary_dict = {term['src']: term['dst'] for term in glossary if term.get('src') and term.get('dst')}
+
+        db_mod = None
+        if user_uid and project_id:
+            try:
+                import db as _db_mod
+                db_mod = _db_mod
+            except ImportError:
+                db_mod = None
+
+        mem_completed = {}
+        if not ignore_cache and isinstance(checkpoint_out, dict):
+            raw_mem = checkpoint_out.get('completed_paragraphs') or {}
+            if isinstance(raw_mem, dict):
+                mem_completed = raw_mem
+
+        db_completed_by_idx = {}
+        db_completed_by_hash = {}
+        if not ignore_cache and db_mod and project_id and user_uid:
+            try:
+                for row in db_mod.get_chunks(project_id, user_uid=user_uid, db_path=db_path):
+                    if row.get('status') == 'completed' and row.get('translated_text'):
+                        db_completed_by_idx[(row['chapter_idx'], row['chunk_idx'])] = row
+                        db_completed_by_hash[row['source_hash']] = row
+            except Exception as e:
+                print(f"[EPUB Resume] Cache lookup warning: {e}")
+
+        completed_by_seq = {}
+        pending_nodes_by_file = defaultdict(list)
+        cache_backfill_rows = []
+        file_groups = defaultdict(list)
+        cached_count = 0
+
+        for seq_idx, node in enumerate(text_nodes):
+            node_with_seq = {**node, '_seq_idx': seq_idx}
+            file_groups[node['file']].append(node_with_seq)
+            nkey = f"{node['file']}::{node['index']}"
+
+            cached_text = None
+            mem_entry = mem_completed.get(nkey)
+            if isinstance(mem_entry, dict) and mem_entry.get('text') and mem_entry.get('original') == node['text']:
+                cached_text = mem_entry['text']
+            elif db_mod and not ignore_cache:
+                shash = db_mod.compute_source_hash(node['text'])
+                db_row = db_completed_by_idx.get((0, seq_idx))
+                if not (db_row and db_row.get('source_hash') == shash and db_row.get('translated_text')):
+                    db_row = db_completed_by_hash.get(shash)
+                if db_row and db_row.get('translated_text'):
+                    cached_text = db_row['translated_text']
+                    if (0, seq_idx) not in db_completed_by_idx:
+                        cache_backfill_rows.append({
+                            'chapter_idx': 0,
+                            'chunk_idx': seq_idx,
+                            'source_text': node['text'],
+                            'translated_text': cached_text,
+                            'status': 'completed',
+                            'source_hash': shash,
+                        })
+
+            if cached_text is not None:
+                cached_count += 1
+                completed_by_seq[seq_idx] = {
+                    'index': node['index'],
+                    'text': cached_text,
+                    'original': node['text'],
+                    'file': node['file'],
+                    'type': node['type'],
+                }
+                if isinstance(checkpoint_out, dict):
+                    checkpoint_out.setdefault('completed_paragraphs', {})[nkey] = {
+                        'text': cached_text,
+                        'original': node['text'],
+                    }
+            else:
+                pending_nodes_by_file[node['file']].append(node_with_seq)
+
+        if isinstance(checkpoint_out, dict):
+            checkpoint_out['total_paragraphs'] = total_nodes
 
         if callback:
+            init_msg = (
+                f'恢復翻譯進度：已跳過 {cached_count}/{total_nodes} 段...'
+                if cached_count > 0
+                else f'開始翻譯 {total_nodes} 個文本節點...'
+            )
             callback({
-                'current': 0,
+                'current': cached_count,
                 'total': total_nodes,
-                'percent': 10,
-                'message': f'開始翻譯 {total_nodes} 個文本節點...'
+                'percent': int((cached_count / total_nodes) * 90) if cached_count else 10,
+                'message': init_msg,
+                'stats': {
+                    'total_paragraphs': total_nodes,
+                    'translated': cached_count,
+                    'retried': 0,
+                    'failed': 0,
+                    'error_logs': [],
+                    'failed_nodes': [],
+                },
             })
 
-        file_groups = defaultdict(list)
-        for node in text_nodes:
-            file_groups[node['file']].append(node)
+        flusher = None
+        if db_mod and project_id and user_uid:
+            try:
+                from smart_translator import _BatchChunkFlusher
+                flusher = _BatchChunkFlusher(
+                    db_mod=db_mod,
+                    project_id=project_id,
+                    user_uid=user_uid,
+                    db_path=db_path,
+                    flush_batch_size=50,
+                    flush_interval=1.5,
+                )
+                if cache_backfill_rows:
+                    flusher.enqueue(cache_backfill_rows)
+            except Exception as e:
+                print(f"[EPUB Flusher] init skipped: {e}")
+                flusher = None
 
-        # Flatten all file batches so high concurrency saturates across chapters
+        # Flatten pending batches across chapters
+        step_size = max(1, int(batch_size or 10))
         work_batches = []
-        for filename, nodes in file_groups.items():
-            for batch_idx, start in enumerate(range(0, len(nodes), max(1, int(batch_size or 10)))):
-                work_batches.append((filename, batch_idx, nodes[start:start + max(1, int(batch_size or 10))]))
+        for filename, p_nodes in pending_nodes_by_file.items():
+            for batch_idx, start in enumerate(range(0, len(p_nodes), step_size)):
+                work_batches.append((filename, batch_idx, p_nodes[start:start + step_size]))
 
-        batch_results = defaultdict(dict)
-        processed_count = 0
+        processed_count = cached_count
         failed_batches_list = []
         stats_state = {
             'total_paragraphs': total_nodes,
-            'translated': 0,
+            'translated': cached_count,
             'retried': 0,
             'failed': 0,
             'error_logs': [],
@@ -115,17 +225,18 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
             async def _run_one(filename, batch_idx, batch):
                 nonlocal processed_count
                 if should_stop and should_stop():
-                    batch_results[filename][batch_idx] = list(batch)
                     return
                 async with sem:
                     if should_stop and should_stop():
-                        batch_results[filename][batch_idx] = list(batch)
                         return
                     texts = [node['text'] for node in batch]
                     translated_texts, batch_err, retried_cnt = await _translate_batch_async_with_status(
                         async_client, model, texts, glossary_dict, custom_prompt, should_stop=should_stop
                     )
+                    if should_stop and should_stop() and batch_err == '已手動停止':
+                        return
                     stats_state['retried'] += retried_cnt
+                    db_rows = []
                     if batch_err:
                         stats_state['failed'] += len(batch)
                         short_file = os.path.basename(filename)
@@ -150,22 +261,41 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
                         failed_batches_list.append((filename, batch_idx, batch_err))
                     else:
                         stats_state['translated'] += len(batch)
-                    batch_results[filename][batch_idx] = [
-                        {
+
+                    for node, translated in zip(batch, translated_texts):
+                        seq_idx = node['_seq_idx']
+                        item = {
                             'index': node['index'],
                             'text': translated,
                             'original': node['text'],
                             'file': node['file'],
                             'type': node['type'],
                         }
-                        for node, translated in zip(batch, translated_texts)
-                    ]
+                        completed_by_seq[seq_idx] = item
+                        if not batch_err:
+                            if isinstance(checkpoint_out, dict):
+                                nkey = f"{node['file']}::{node['index']}"
+                                checkpoint_out.setdefault('completed_paragraphs', {})[nkey] = {
+                                    'text': translated,
+                                    'original': node['text'],
+                                }
+                            if flusher and db_mod:
+                                db_rows.append({
+                                    'chapter_idx': 0,
+                                    'chunk_idx': seq_idx,
+                                    'source_text': node['text'],
+                                    'translated_text': translated,
+                                    'status': 'completed',
+                                    'source_hash': db_mod.compute_source_hash(node['text']),
+                                })
+                    if flusher and db_rows:
+                        flusher.enqueue(db_rows)
                     processed_count += len(batch)
                     if callback:
                         callback({
                             'current': processed_count,
                             'total': total_nodes,
-                            'percent': 10 + int((processed_count / total_nodes) * 80),
+                            'percent': 10 + int((processed_count / total_nodes) * 80) if total_nodes else 10,
                             'message': f'翻譯中... ({processed_count}/{total_nodes})',
                             'stats': {
                                 'total_paragraphs': total_nodes,
@@ -180,7 +310,8 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
                         await asyncio.sleep(delay)
 
             try:
-                await asyncio.gather(*(_run_one(fn, bi, b) for fn, bi, b in work_batches))
+                if work_batches:
+                    await asyncio.gather(*(_run_one(fn, bi, b) for fn, bi, b in work_batches))
             finally:
                 try:
                     await async_client.close()
@@ -191,16 +322,28 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
                 except Exception:
                     pass
 
-        asyncio.run(_run_async_batches())
+        try:
+            asyncio.run(_run_async_batches())
+        finally:
+            if flusher:
+                flusher.close()
 
         translated_nodes = {}
         for filename, nodes in file_groups.items():
             ordered = []
-            for bi in sorted(batch_results[filename].keys()):
-                ordered.extend(batch_results[filename][bi])
-            translated_nodes[filename] = ordered if ordered else nodes
+            for node in nodes:
+                seq_idx = node['_seq_idx']
+                ordered.append(completed_by_seq.get(seq_idx) or {
+                    'index': node['index'],
+                    'text': node['text'],
+                    'original': node['text'],
+                    'file': node['file'],
+                    'type': node['type'],
+                })
+            translated_nodes[filename] = ordered
 
-        if callback:
+        was_stopped = bool(should_stop and should_stop())
+        if callback and not was_stopped:
             callback({
                 'current': total_nodes,
                 'total': total_nodes,
@@ -212,10 +355,14 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
 
         if callback:
             callback({
-                'current': total_nodes,
+                'current': processed_count if was_stopped else total_nodes,
                 'total': total_nodes,
-                'percent': 100,
-                'message': '翻譯完成！' + (f'（{stats_state["failed"]} 段失敗）' if stats_state['failed'] else ''),
+                'percent': int((processed_count / total_nodes) * 100) if (was_stopped and total_nodes) else 100,
+                'message': (
+                    f'已手動停止（已完成 {processed_count}/{total_nodes}，已保留目前進度）'
+                    if was_stopped
+                    else ('翻譯完成！' + (f'（{stats_state["failed"]} 段失敗）' if stats_state['failed'] else ''))
+                ),
                 'stats': {
                     'total_paragraphs': total_nodes,
                     'translated': stats_state['translated'],
@@ -223,6 +370,7 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
                     'failed': stats_state['failed'],
                     'error_logs': list(stats_state['error_logs']),
                     'failed_nodes': list(stats_state['failed_nodes']),
+                    'stopped': was_stopped,
                 },
             })
 
@@ -276,10 +424,21 @@ def translate_file_nodes(nodes, client, model, glossary_dict, batch_size=10, cus
 
 
 def _build_batch_prompt(texts, glossary_dict, custom_prompt=""):
+    import re
     glossary_str = ""
     if glossary_dict:
-        glossary_items = [f"{k} -> {v}" for k, v in list(glossary_dict.items())[:50]]
-        glossary_str = "\n術語表：\n" + "\n".join(glossary_items)
+        batch_text = "\n".join(str(t or "") for t in (texts or []))
+        batch_lower = batch_text.lower()
+        matched_items = []
+        for k, v in glossary_dict.items():
+            if not k or not v:
+                continue
+            has_latin = bool(re.search(r"[A-Za-z]", str(k)))
+            is_match = (str(k).lower() in batch_lower) if has_latin else (str(k) in batch_text)
+            if is_match:
+                matched_items.append(f"{k} -> {v}")
+        if matched_items:
+            glossary_str = "\n術語表：\n" + "\n".join(matched_items[:50])
 
     texts_json = json.dumps(texts, ensure_ascii=False)
     base_prompt = f"""請將以下韓文文本翻譯成繁體中文。

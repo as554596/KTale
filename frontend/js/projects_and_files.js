@@ -294,6 +294,11 @@ async function resumeStageTask(stage) {
         } else if (stage === 'translate') {
             state.taskId = activeId;
             const outcome = await pollTranslationProgress();
+            if (outcome && outcome.status === 'stopped'
+                && Array.isArray(stopped.remainingFileIndices) && stopped.remainingFileIndices.length > 0
+                && state.stoppedTasks && state.stoppedTasks.translate) {
+                state.stoppedTasks.translate.remainingFileIndices = stopped.remainingFileIndices;
+            }
             if (outcome && outcome.status === 'completed'
                 && Array.isArray(stopped.remainingFileIndices) && stopped.remainingFileIndices.length > 0
                 && typeof _runTranslateFileQueue === 'function') {

@@ -209,7 +209,7 @@ def _start_translation_job(
 
                 epub_sig = inspect.signature(translate_epub_streaming).parameters
                 kwargs = {
-                    'callback': streaming_callback,
+                    'callback': progress_callback if 'should_stop' in epub_sig else streaming_callback,
                     'base_url': base_url,
                     'model': model,
                     'max_workers': max_workers,
@@ -219,6 +219,14 @@ def _start_translation_job(
                 }
                 if 'should_stop' in epub_sig:
                     kwargs['should_stop'] = cancel_event.is_set
+                if 'checkpoint_out' in epub_sig:
+                    kwargs['checkpoint_out'] = checkpoint
+                if 'project_id' in epub_sig:
+                    kwargs['project_id'] = project_id if user_uid else None
+                if 'user_uid' in epub_sig:
+                    kwargs['user_uid'] = user_uid
+                if 'ignore_cache' in epub_sig:
+                    kwargs['ignore_cache'] = bool(restart and not resume)
                 if 'target_lang' in epub_sig:
                     kwargs['target_lang'] = effective_lang
                 if 'output_language' in epub_sig:

@@ -452,3 +452,109 @@ def test_stage04_retry_failed_endpoint_patches_epub_and_clears_error_logs(tmp_pa
         patched = zf.read("ch1.xhtml").decode("utf-8")
     assert "重譯成功之句。" in patched
     assert "第一段已完成。" in patched
+
+
+def test_epub_streaming_stop_preserves_progress_and_filters_glossary(tmp_path, monkeypatch):
+    import zipfile
+    import openai
+    from translator import _build_batch_prompt, translate_epub_streaming
+
+    # 1. _build_batch_prompt filters glossary_dict to only terms present in texts
+    prompt = _build_batch_prompt(
+        ["강태호가 검을 뽑았다."],
+        {"강태호": "姜泰浩", "백련문": "白蓮門"},
+    )
+    assert "강태호 -> 姜泰浩" in prompt
+    assert "백련문" not in prompt
+
+    # 2. EPUB stop preserves completed batches in SQLite/checkpoint and resume skips them
+    test_db = str(tmp_path / "epub_resume.db")
+    db.init_db(test_db)
+    db.upsert_user("uid-epub-res", "ep@example.com", "EP User", "password", db_path=test_db)
+    db.create_project(
+        project_id="ep_res_1",
+        user_uid="uid-epub-res",
+        filename="res.epub",
+        file_type="epub",
+        status="processing",
+        db_path=test_db,
+    )
+
+    src_epub = tmp_path / "res.epub"
+    xhtml = (
+        '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+        '<p>첫 번째 문장입니다.</p>'
+        '<p>두 번째 문장입니다.</p>'
+        '<p>세 번째 문장입니다.</p>'
+        '</body></html>'
+    )
+    with zipfile.ZipFile(src_epub, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip")
+        zf.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+        zf.writestr("content.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>')
+        zf.writestr("ch1.xhtml", xhtml)
+
+    calls = []
+    stop_flag = {"stop": False}
+
+    class FakeAsyncCompletions:
+        async def create(self, **kwargs):
+            msg = kwargs["messages"][0]["content"]
+            calls.append(msg)
+            if "첫 번째" in msg:
+                stop_flag["stop"] = True
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(["第一句譯文。"], ensure_ascii=False)))])
+            if "두 번째" in msg:
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(["第二句譯文。"], ensure_ascii=False)))])
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(["第三句譯文。"], ensure_ascii=False)))])
+
+    class FakeAsyncClient:
+        def __init__(self, **_kw):
+            self.chat = SimpleNamespace(completions=FakeAsyncCompletions())
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", FakeAsyncClient)
+
+    ckpt = {}
+    out_path = translate_epub_streaming(
+        str(src_epub),
+        [],
+        "sk-test",
+        max_workers=1,
+        batch_size=1,
+        should_stop=lambda: stop_flag["stop"],
+        checkpoint_out=ckpt,
+        project_id="ep_res_1",
+        user_uid="uid-epub-res",
+        db_path=test_db,
+    )
+    assert len(calls) == 1
+    assert len(ckpt["completed_paragraphs"]) == 1
+
+    # Resume using ONLY SQLite cache (empty in-memory checkpoint) -> must skip node 0!
+    calls.clear()
+    stop_flag["stop"] = False
+    fresh_ckpt = {}
+    res_events = []
+    translate_epub_streaming(
+        str(src_epub),
+        [],
+        "sk-test",
+        callback=res_events.append,
+        max_workers=1,
+        batch_size=1,
+        should_stop=lambda: False,
+        checkpoint_out=fresh_ckpt,
+        project_id="ep_res_1",
+        user_uid="uid-epub-res",
+        db_path=test_db,
+    )
+    assert len(calls) == 2
+    assert not any("첫 번째" in c for c in calls)
+    with zipfile.ZipFile(out_path, "r") as zf:
+        final_html = zf.read("ch1.xhtml").decode("utf-8")
+    assert "第一句譯文。" in final_html
+    assert "第二句譯文。" in final_html
+    assert "第三句譯文。" in final_html
