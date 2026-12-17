@@ -495,16 +495,22 @@ def test_epub_streaming_stop_preserves_progress_and_filters_glossary(tmp_path, m
         zf.writestr("ch1.xhtml", xhtml)
 
     calls = []
+    sys_calls = []
     stop_flag = {"stop": False}
 
     class FakeAsyncCompletions:
         async def create(self, **kwargs):
-            msg = kwargs["messages"][0]["content"]
+            sys_msg = kwargs["messages"][0]["content"]
+            msg = kwargs["messages"][-1]["content"]
+            assert kwargs["messages"][0]["role"] == "system"
+            assert kwargs["messages"][-1]["role"] == "user"
+            sys_calls.append(sys_msg)
             calls.append(msg)
-            if "첫 번째" in msg:
+            target_part = msg.split("[Translate Paragraphs]")[-1]
+            if "첫 번째" in target_part:
                 stop_flag["stop"] = True
                 return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(["第一句譯文。"], ensure_ascii=False)))])
-            if "두 번째" in msg:
+            if "두 번째" in target_part:
                 return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(["第二句譯文。"], ensure_ascii=False)))])
             return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(["第三句譯文。"], ensure_ascii=False)))])
 
@@ -535,16 +541,19 @@ def test_epub_streaming_stop_preserves_progress_and_filters_glossary(tmp_path, m
 
     # Resume using ONLY SQLite cache (empty in-memory checkpoint) -> must skip node 0!
     calls.clear()
+    sys_calls.clear()
     stop_flag["stop"] = False
     fresh_ckpt = {}
     res_events = []
     translate_epub_streaming(
         str(src_epub),
-        [],
+        [{"src": "두 번째", "dst": "第二", "info": "專有名詞", "sibling_note": "序數"}],
         "sk-test",
         callback=res_events.append,
         max_workers=1,
         batch_size=1,
+        custom_prompt="保持古風文體。",
+        output_language="zh-TW",
         should_stop=lambda: False,
         checkpoint_out=fresh_ckpt,
         project_id="ep_res_1",
@@ -552,9 +561,50 @@ def test_epub_streaming_stop_preserves_progress_and_filters_glossary(tmp_path, m
         db_path=test_db,
     )
     assert len(calls) == 2
-    assert not any("첫 번째" in c for c in calls)
+    assert len(sys_calls) == 2 and sys_calls[0] == sys_calls[1]  # Identical static system prompt for Context Cache
+    assert "台灣" in sys_calls[0] and "保持古風文體。" in sys_calls[0]
+    assert "[Context - for reference only, do not translate]" in calls[0]
+    assert "첫 번째 문장입니다." in calls[0]  # Preceding context included for node 1
+    assert "두 번째 -> 第二(序數)（專有名詞）" in calls[0]
+    assert "두 번째 ->" not in calls[1]  # Dynamic glossary omitted when absent in node 2
+    assert not any("첫 번째" in c.split("[Translate Paragraphs]")[-1] for c in calls)
     with zipfile.ZipFile(out_path, "r") as zf:
         final_html = zf.read("ch1.xhtml").decode("utf-8")
     assert "第一句譯文。" in final_html
     assert "第二句譯文。" in final_html
     assert "第三句譯文。" in final_html
+
+    # 3. Verify max_batch_chars adaptive splitting in EPUB streaming
+    calls.clear()
+    sys_calls.clear()
+    long_epub = tmp_path / "long_chars.epub"
+    long_text = "가" * 150
+    long_xhtml = (
+        '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+        f'<p>{long_text} A</p><p>{long_text} B</p><p>{long_text} C</p>'
+        '</body></html>'
+    )
+    with zipfile.ZipFile(long_epub, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip")
+        zf.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+        zf.writestr("content.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>')
+        zf.writestr("ch1.xhtml", long_xhtml)
+
+    class LongBatchCompletions:
+        async def create(self, **kwargs):
+            usr = kwargs["messages"][-1]["content"]
+            calls.append(usr)
+            arr_raw = usr.split("[Translate Paragraphs]\n")[1].split("\n\nReturn ONLY")[0]
+            items = json.loads(arr_raw)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps([f"長段譯_{i}" for i in range(len(items))], ensure_ascii=False)))])
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **_kw: SimpleNamespace(chat=SimpleNamespace(completions=LongBatchCompletions()), close=FakeAsyncClient().close))
+    translate_epub_streaming(
+        str(long_epub),
+        [],
+        "sk-test",
+        max_workers=1,
+        batch_size=10,
+        max_batch_chars=220,
+    )
+    assert len(calls) == 3  # 152 chars each > 220 when combined, so batch_size=10 splits cleanly into 3 batches!

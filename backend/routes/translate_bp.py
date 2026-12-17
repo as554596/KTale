@@ -841,7 +841,15 @@ def retry_failed_task(task_id):
             from smart_translator import apply_epub_quality_edits
 
             client = _build_openai_client(api_key, base_url, max_concurrency=max_workers)
-            glossary_dict = {t['src']: t['dst'] for t in glossary if t.get('dst')}
+            glossary_dict = {t['src']: t['dst'] for t in glossary if t.get('src') and t.get('dst')}
+            glossary_notes = {
+                t['src']: (t.get('info') or t.get('category') or '')
+                for t in glossary if t.get('src') and (t.get('info') or t.get('category'))
+            }
+            sibling_notes = {
+                t['src']: t.get('sibling_note')
+                for t in glossary if t.get('src') and t.get('sibling_note')
+            }
             batches = [
                 retry_items[i:i + batch_size]
                 for i in range(0, len(retry_items), batch_size)
@@ -858,7 +866,15 @@ def retry_failed_task(task_id):
                     return batch, [it['original'] for it in batch], '已手動停止', 0
                 texts = [it['original'] for it in batch]
                 trans_texts, err_msg, r_cnt = _translate_batch_with_status(
-                    client, model, texts, glossary_dict, custom_prompt, should_stop=cancel_event.is_set
+                    client,
+                    model,
+                    texts,
+                    glossary_dict,
+                    custom_prompt,
+                    should_stop=cancel_event.is_set,
+                    output_language=eff_lang,
+                    glossary_notes=glossary_notes,
+                    sibling_notes=sibling_notes,
                 )
                 return batch, trans_texts, err_msg, r_cnt
 

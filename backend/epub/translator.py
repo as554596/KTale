@@ -14,6 +14,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import openai
 from enhanced_epub_parser import EnhancedEPUBParser
 
+try:
+    from traditional_converter import get_language_prompt_guidance, normalize_output_language
+except ImportError:
+    from language.traditional_converter import get_language_prompt_guidance, normalize_output_language
+
 
 def _clamp_workers(val, default=3):
     try:
@@ -46,10 +51,15 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
                              project_id=None,
                              user_uid=None,
                              db_path=None,
-                             ignore_cache=False):
+                             ignore_cache=False,
+                             target_lang="zh-HK",
+                             output_language=None,
+                             context_lines=2,
+                             max_batch_chars=1800):
     """
     Translate an EPUB file in a streaming fashion using high-concurrency async pooled HTTP I/O,
-    with incremental SQLite/in-memory checkpointing and resume support.
+    with fixed system / dynamic user messages for Context Caching, adaptive char batching,
+    read-only context, and incremental SQLite/in-memory checkpointing.
     """
     workers = _clamp_workers(max_workers, default=3)
     output_path = epub_path.replace('.epub', '_translated.epub')
@@ -71,7 +81,23 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
         if total_nodes == 0:
             raise Exception("EPUB 中沒有找到可翻譯的文本")
 
-        glossary_dict = {term['src']: term['dst'] for term in glossary if term.get('src') and term.get('dst')}
+        norm_lang = normalize_output_language(output_language or target_lang or "zh-HK")
+        glossary_dict = {}
+        glossary_notes = {}
+        sibling_notes = {}
+        for term in (glossary or []):
+            if not isinstance(term, dict):
+                continue
+            src = str(term.get('src') or term.get('source') or term.get('source_term') or '').strip()
+            dst = str(term.get('dst') or term.get('translation') or term.get('target_term') or '').strip()
+            if src and dst:
+                glossary_dict[src] = dst
+                note = str(term.get('info') or term.get('category') or '').strip()
+                if note:
+                    glossary_notes[src] = note
+                sib = _clean_epub_sibling_note(term.get('sibling_note'))
+                if sib:
+                    sibling_notes[src] = sib
 
         db_mod = None
         if user_uid and project_id:
@@ -105,7 +131,8 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
         cached_count = 0
 
         for seq_idx, node in enumerate(text_nodes):
-            node_with_seq = {**node, '_seq_idx': seq_idx}
+            file_pos = len(file_groups[node['file']])
+            node_with_seq = {**node, '_seq_idx': seq_idx, '_file_pos': file_pos}
             file_groups[node['file']].append(node_with_seq)
             nkey = f"{node['file']}::{node['index']}"
 
@@ -189,12 +216,33 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
                 print(f"[EPUB Flusher] init skipped: {e}")
                 flusher = None
 
-        # Flatten pending batches across chapters
+        # Flatten pending batches across chapters using adaptive count + char ceiling
         step_size = max(1, int(batch_size or 10))
+        soft_char_cap = max(200, int(max_batch_chars or 1800))
+        ctx_limit = max(0, int(context_lines if context_lines is not None else 2))
         work_batches = []
         for filename, p_nodes in pending_nodes_by_file.items():
-            for batch_idx, start in enumerate(range(0, len(p_nodes), step_size)):
-                work_batches.append((filename, batch_idx, p_nodes[start:start + step_size]))
+            chap_nodes = file_groups[filename]
+            cur_batch = []
+            cur_chars = 0
+            b_idx = 0
+            for p_node in p_nodes:
+                p_len = len(str(p_node.get('text') or ''))
+                if cur_batch and (len(cur_batch) >= step_size or (cur_chars + p_len) > soft_char_cap):
+                    first_pos = cur_batch[0]['_file_pos']
+                    ctx_slice = chap_nodes[max(0, first_pos - ctx_limit):first_pos] if ctx_limit > 0 else []
+                    ctx_texts = [n['text'] for n in ctx_slice if str(n.get('text') or '').strip()]
+                    work_batches.append((filename, b_idx, cur_batch, ctx_texts))
+                    b_idx += 1
+                    cur_batch = []
+                    cur_chars = 0
+                cur_batch.append(p_node)
+                cur_chars += p_len
+            if cur_batch:
+                first_pos = cur_batch[0]['_file_pos']
+                ctx_slice = chap_nodes[max(0, first_pos - ctx_limit):first_pos] if ctx_limit > 0 else []
+                ctx_texts = [n['text'] for n in ctx_slice if str(n.get('text') or '').strip()]
+                work_batches.append((filename, b_idx, cur_batch, ctx_texts))
 
         processed_count = cached_count
         failed_batches_list = []
@@ -222,7 +270,7 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
 
             sem = asyncio.Semaphore(workers)
 
-            async def _run_one(filename, batch_idx, batch):
+            async def _run_one(filename, batch_idx, batch, ctx_texts):
                 nonlocal processed_count
                 if should_stop and should_stop():
                     return
@@ -231,7 +279,16 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
                         return
                     texts = [node['text'] for node in batch]
                     translated_texts, batch_err, retried_cnt = await _translate_batch_async_with_status(
-                        async_client, model, texts, glossary_dict, custom_prompt, should_stop=should_stop
+                        async_client,
+                        model,
+                        texts,
+                        glossary_dict,
+                        custom_prompt,
+                        should_stop=should_stop,
+                        output_language=norm_lang,
+                        context_texts=ctx_texts,
+                        glossary_notes=glossary_notes,
+                        sibling_notes=sibling_notes,
                     )
                     if should_stop and should_stop() and batch_err == '已手動停止':
                         return
@@ -311,7 +368,7 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
 
             try:
                 if work_batches:
-                    await asyncio.gather(*(_run_one(fn, bi, b) for fn, bi, b in work_batches))
+                    await asyncio.gather(*(_run_one(fn, bi, b, ctx) for fn, bi, b, ctx in work_batches))
             finally:
                 try:
                     await async_client.close()
@@ -423,12 +480,48 @@ def translate_file_nodes(nodes, client, model, glossary_dict, batch_size=10, cus
     return translated_nodes
 
 
-def _build_batch_prompt(texts, glossary_dict, custom_prompt=""):
+def _clean_epub_sibling_note(raw) -> str:
+    text = str(raw or "").strip()
+    while len(text) >= 2 and (
+        (text.startswith("(") and text.endswith(")"))
+        or (text.startswith("（") and text.endswith("）"))
+    ):
+        text = text[1:-1].strip()
+    return text
+
+
+def _build_batch_system_prompt(custom_prompt="", output_language="zh-HK") -> str:
+    """Build static per-job system prompt so repeated batches maximize API Context Cache hits."""
+    norm_lang = normalize_output_language(output_language or "zh-HK")
+    guidance = get_language_prompt_guidance(norm_lang, scope="translate")
+    parts = [
+        "You are a professional literary translator specializing in fiction. "
+        "Translate Korean paragraphs accurately into natural target prose while strictly preserving tone, formatting, paragraph count, and provided glossary terms.",
+        guidance,
+        "Output strictly a valid JSON array of translated strings in the exact same order and count as the input array: [\"翻譯1\", \"翻譯2\", ...]",
+    ]
+    style = str(custom_prompt or "").strip()
+    if style:
+        parts.append(f"[Style & Content Instructions]\n{style}")
+    return "\n\n".join(p for p in parts if p)
+
+
+def _build_batch_user_prompt(
+    texts,
+    glossary_dict,
+    context_texts=None,
+    glossary_notes=None,
+    sibling_notes=None,
+) -> str:
+    """Build dynamic per-batch user prompt containing matched glossary, read-only context, and source texts."""
     import re
-    glossary_str = ""
+    sections = []
+
     if glossary_dict:
         batch_text = "\n".join(str(t or "") for t in (texts or []))
         batch_lower = batch_text.lower()
+        notes_map = glossary_notes or {}
+        sib_map = sibling_notes or {}
         matched_items = []
         for k, v in glossary_dict.items():
             if not k or not v:
@@ -436,30 +529,49 @@ def _build_batch_prompt(texts, glossary_dict, custom_prompt=""):
             has_latin = bool(re.search(r"[A-Za-z]", str(k)))
             is_match = (str(k).lower() in batch_lower) if has_latin else (str(k) in batch_text)
             if is_match:
-                matched_items.append(f"{k} -> {v}")
+                sib = _clean_epub_sibling_note(sib_map.get(k))
+                dst_with_sib = f"{v}({sib})" if sib else str(v)
+                note = " ".join(str(notes_map.get(k, "") or "").split())[:60]
+                line = f"- {k} -> {dst_with_sib}（{note}）" if note else f"- {k} -> {dst_with_sib}"
+                matched_items.append(line)
         if matched_items:
-            glossary_str = "\n術語表：\n" + "\n".join(matched_items[:50])
+            sections.append("[Glossary]\n" + "\n".join(matched_items[:50]))
+
+    if context_texts:
+        ctx_lines = [str(c).strip() for c in context_texts if str(c or "").strip()]
+        if ctx_lines:
+            sections.append("[Context - for reference only, do not translate]\n" + "\n".join(ctx_lines))
 
     texts_json = json.dumps(texts, ensure_ascii=False)
-    base_prompt = f"""請將以下韓文文本翻譯成繁體中文。
+    sections.append(
+        "[Translate Paragraphs]\n"
+        f"{texts_json}\n\n"
+        "Return ONLY the JSON array of translations matching input order:\n"
+        '["翻譯1", "翻譯2", ...]'
+    )
+    return "\n\n".join(sections)
 
-{glossary_str}
 
-翻譯要求：
-1. 保持原文的語氣和風格
-2. 優先使用術語表中的翻譯
-3. 保留段落結構
-4. 自然流暢的中文表達"""
+def _build_batch_messages(
+    texts,
+    glossary_dict,
+    custom_prompt="",
+    output_language="zh-HK",
+    context_texts=None,
+    glossary_notes=None,
+    sibling_notes=None,
+):
+    return [
+        {"role": "system", "content": _build_batch_system_prompt(custom_prompt=custom_prompt, output_language=output_language)},
+        {"role": "user", "content": _build_batch_user_prompt(texts, glossary_dict, context_texts=context_texts, glossary_notes=glossary_notes, sibling_notes=sibling_notes)},
+    ]
 
-    full_prompt = f"{custom_prompt}\n\n{base_prompt}" if custom_prompt else base_prompt
-    full_prompt += f"""
 
-待翻譯文本（JSON 格式）：
-{texts_json}
-
-請嚴格返回 JSON 格式的翻譯結果（與輸入順序一致）：
-["翻譯1", "翻譯2", ...]"""
-    return full_prompt
+def _build_batch_prompt(texts, glossary_dict, custom_prompt=""):
+    """Backward-compatible single-string batch prompt helper."""
+    usr = _build_batch_user_prompt(texts, glossary_dict)
+    style = str(custom_prompt or "").strip()
+    return f"{style}\n\n{usr}" if style else usr
 
 
 def _parse_batch_response(content, texts):
@@ -478,10 +590,29 @@ def _parse_batch_response(content, texts):
     return translated
 
 
-async def _translate_batch_async_with_status(async_client, model, texts, glossary_dict, custom_prompt="", should_stop=None):
+async def _translate_batch_async_with_status(
+    async_client,
+    model,
+    texts,
+    glossary_dict,
+    custom_prompt="",
+    should_stop=None,
+    output_language="zh-HK",
+    context_texts=None,
+    glossary_notes=None,
+    sibling_notes=None,
+):
     if not texts:
         return [], None, 0
-    full_prompt = _build_batch_prompt(texts, glossary_dict, custom_prompt)
+    messages = _build_batch_messages(
+        texts,
+        glossary_dict,
+        custom_prompt=custom_prompt,
+        output_language=output_language,
+        context_texts=context_texts,
+        glossary_notes=glossary_notes,
+        sibling_notes=sibling_notes,
+    )
     max_attempts = 4
     last_err = None
     retried_count = 0
@@ -491,7 +622,7 @@ async def _translate_batch_async_with_status(async_client, model, texts, glossar
         try:
             response = await async_client.chat.completions.create(
                 model=model,
-                messages=[{"role": "user", "content": full_prompt}],
+                messages=messages,
                 temperature=0.3,
                 max_tokens=8192
             )
@@ -518,13 +649,32 @@ async def _translate_batch_async(async_client, model, texts, glossary_dict, cust
     return translated
 
 
-def _translate_batch_with_status(client, model, texts, glossary_dict, custom_prompt="", should_stop=None):
+def _translate_batch_with_status(
+    client,
+    model,
+    texts,
+    glossary_dict,
+    custom_prompt="",
+    should_stop=None,
+    output_language="zh-HK",
+    context_texts=None,
+    glossary_notes=None,
+    sibling_notes=None,
+):
     """
     Translate a batch of text with exponential backoff + jitter and return (texts, error_or_None, retried_count).
     """
     if not texts:
         return [], None, 0
-    full_prompt = _build_batch_prompt(texts, glossary_dict, custom_prompt)
+    messages = _build_batch_messages(
+        texts,
+        glossary_dict,
+        custom_prompt=custom_prompt,
+        output_language=output_language,
+        context_texts=context_texts,
+        glossary_notes=glossary_notes,
+        sibling_notes=sibling_notes,
+    )
     max_attempts = 4
     last_err = None
     retried_count = 0
@@ -534,7 +684,7 @@ def _translate_batch_with_status(client, model, texts, glossary_dict, custom_pro
         try:
             response = client.chat.completions.create(
                 model=model,
-                messages=[{"role": "user", "content": full_prompt}],
+                messages=messages,
                 temperature=0.3,
                 max_tokens=8192
             )
