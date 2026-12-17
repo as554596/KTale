@@ -1,0 +1,409 @@
+"""Tests for lossless EPUB merger and /api/epub/merge API endpoint."""
+from __future__ import annotations
+
+import io
+import os
+import sys
+import urllib.parse
+import uuid
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+
+import pytest
+from cryptography.fernet import Fernet
+
+TEST_FERNET_KEY = Fernet.generate_key().decode("utf-8")
+os.environ.setdefault("DATA_ENCRYPTION_KEY", TEST_FERNET_KEY)
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+import _paths  # noqa: E402, F401
+import app_new  # noqa: E402
+import auth  # noqa: E402
+import db  # noqa: E402
+from epub.epub_merger import merge_epubs  # noqa: E402
+
+FAKE_USERS = {
+    "token-epub-a": {
+        "uid": "uid-epub-a",
+        "email": "epuba@example.com",
+        "name": "EPUB User A",
+        "firebase": {"sign_in_provider": "password"},
+    },
+    "token-epub-b": {
+        "uid": "uid-epub-b",
+        "email": "epub@example.com",
+        "name": "EPUB User B",
+        "firebase": {"sign_in_provider": "password"},
+    },
+}
+
+
+def _make_synthetic_epub(
+    dest: Path,
+    *,
+    title: str,
+    author: str,
+    language: str = "zh-TW",
+    css_text: str,
+    cover_bytes: bytes,
+    chapter_text: str,
+    chapter_title: str,
+    anchor_id: str = "sec1",
+    extra_spine_props: str = "",
+    cover_mode: str = "epub3",
+    ncx_nested: bool = True,
+) -> Path:
+    """Create a complete EPUB with standardized identical IDs/filenames (`css`, `cover`, `ch1`)."""
+    cover_prop = ' properties="cover-image"' if cover_mode == "epub3" else ""
+    cover_meta = '<meta name="cover" content="cover"/>' if cover_mode == "epub2" else ""
+    ch1_props = f' properties="{extra_spine_props}"' if extra_spine_props else ""
+
+    container_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0">'
+        '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+        '</container>'
+    )
+    opf_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" unique-identifier="uid" version="3.0">
+  <metadata>
+    <dc:identifier id="uid">urn:uuid:{uuid.uuid4()}</dc:identifier>
+    <dc:title>{title}</dc:title>
+    <dc:creator>{author}</dc:creator>
+    <dc:language>{language}</dc:language>
+    {cover_meta}
+  </metadata>
+  <manifest>
+    <item id="css" href="Styles/style.css" media-type="text/css"/>
+    <item id="font1" href="Fonts/font.ttf" media-type="font/ttf"/>
+    <item id="cover" href="Images/cover.jpg" media-type="image/jpeg"{cover_prop}/>
+    <item id="cover_page" href="Text/cover.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"{ch1_props}/>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="cover_page" linear="no"/>
+    <itemref idref="ch1" linear="yes"/>
+  </spine>
+  <guide>
+    <reference type="cover" title="Cover" href="Text/cover.xhtml"/>
+  </guide>
+</package>"""
+
+    cover_xhtml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+        '<link rel="stylesheet" href="../Styles/style.css" type="text/css"/>'
+        f'<title>{title} Cover</title></head>'
+        '<body><img src="../Images/cover.jpg" alt="cover"/></body></html>'
+    )
+    ch1_xhtml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+        '<link rel="stylesheet" href="../Styles/style.css" type="text/css"/>'
+        f'<title>{chapter_title}</title></head>'
+        f'<body><h1 id="{anchor_id}">{chapter_title}</h1><p>{chapter_text}</p></body></html>'
+    )
+    nav_xhtml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">'
+        '<head><meta charset="utf-8"/><title>TOC</title></head>'
+        '<body><nav epub:type="toc" id="toc"><ol>'
+        f'<li><a href="Text/ch1.xhtml">{chapter_title}</a>'
+        f'<ol><li><a href="Text/ch1.xhtml#{anchor_id}">{chapter_title} 節</a></li></ol></li>'
+        '</ol></nav></body></html>'
+    )
+    nested_point = (
+        f'<navPoint id="np-2" playOrder="2"><navLabel><text>{chapter_title} 節</text></navLabel>'
+        f'<content src="Text/ch1.xhtml#{anchor_id}"/></navPoint>'
+        if ncx_nested
+        else ""
+    )
+    toc_ncx = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">'
+        '<head><meta name="dtb:uid" content="urn:uuid:orig"/></head>'
+        f'<docTitle><text>{title}</text></docTitle>'
+        '<navMap>'
+        f'<navPoint id="np-1" playOrder="1"><navLabel><text>{chapter_title}</text></navLabel>'
+        f'<content src="Text/ch1.xhtml"/>{nested_point}</navPoint>'
+        '</navMap></ncx>'
+    )
+
+    with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(zipfile.ZipInfo("mimetype"), b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        zf.writestr("META-INF/container.xml", container_xml)
+        zf.writestr("OEBPS/content.opf", opf_xml)
+        zf.writestr("OEBPS/Styles/style.css", css_text)
+        zf.writestr("OEBPS/Fonts/font.ttf", b"FAKEFONT_" + title.encode("utf-8"))
+        zf.writestr("OEBPS/Images/cover.jpg", cover_bytes)
+        zf.writestr("OEBPS/Text/cover.xhtml", cover_xhtml)
+        zf.writestr("OEBPS/Text/ch1.xhtml", ch1_xhtml)
+        zf.writestr("OEBPS/nav.xhtml", nav_xhtml)
+        zf.writestr("OEBPS/toc.ncx", toc_ncx)
+    return dest
+
+
+@pytest.fixture()
+def client(tmp_path, monkeypatch):
+    test_db = str(tmp_path / "test_epub_merge.db")
+    monkeypatch.setenv("DB_PATH", test_db)
+    monkeypatch.setenv("DATA_ENCRYPTION_KEY", TEST_FERNET_KEY)
+    db.init_db(test_db)
+
+    monkeypatch.setattr(auth, "is_auth_enabled", lambda: True)
+
+    def fake_verify(token: str):
+        if token not in FAKE_USERS:
+            raise ValueError("Invalid token")
+        return FAKE_USERS[token]
+
+    monkeypatch.setattr(auth.firebase_auth, "verify_id_token", fake_verify)
+    app_new.tasks.clear()
+    app_new.app.config["TESTING"] = True
+    with app_new.app.test_client() as test_client:
+        yield test_client
+    app_new.tasks.clear()
+
+
+def test_lossless_merge_namespace_isolation_covers_and_toc(tmp_path: Path):
+    ep1 = _make_synthetic_epub(
+        tmp_path / "vol1.epub",
+        title="第一卷",
+        author="作者甲",
+        language="zh-TW",
+        css_text="@font-face { font-family: 'F1'; src: url('../Fonts/font.ttf'); } body { color: #111; }",
+        cover_bytes=b"\xff\xd8\xffCOVER_ONE",
+        chapter_text="第一卷正文",
+        chapter_title="第一章 啟程",
+        anchor_id="s1",
+        extra_spine_props="svg",
+        cover_mode="epub2",
+    )
+    ep2 = _make_synthetic_epub(
+        tmp_path / "vol2.epub",
+        title="第二卷",
+        author="作者乙",
+        language="ko",
+        css_text="@font-face { font-family: 'F2'; src: url('../Fonts/font.ttf'); } body { color: #222; }",
+        cover_bytes=b"\xff\xd8\xffCOVER_TWO",
+        chapter_text="第二卷正文",
+        chapter_title="第二章 歸來",
+        anchor_id="s2",
+        cover_mode="epub3",
+    )
+
+    out_path = tmp_path / "merged.epub"
+    stats = merge_epubs([ep1, ep2], out_path, title="合集全本")
+    assert stats["books_merged"] == 2
+    assert stats["spine_count"] == 4
+    assert out_path.exists()
+
+    with zipfile.ZipFile(out_path, "r") as zf:
+        infos = zf.infolist()
+        names = [i.filename for i in infos]
+
+        # 1. mimetype must be entry 0 and ZIP_STORED
+        assert infos[0].filename == "mimetype"
+        assert infos[0].compress_type == zipfile.ZIP_STORED
+        assert zf.read("mimetype") == b"application/epub+zip"
+
+        # 2. Both CSS, Fonts, Covers, and XHTML exist in isolated OEBPS/book_00N/ subdirs
+        assert zf.read("OEBPS/book_001/Styles/style.css").decode("utf-8").startswith("@font-face { font-family: 'F1'")
+        assert zf.read("OEBPS/book_002/Styles/style.css").decode("utf-8").startswith("@font-face { font-family: 'F2'")
+        assert zf.read("OEBPS/book_001/Images/cover.jpg") == b"\xff\xd8\xffCOVER_ONE"
+        assert zf.read("OEBPS/book_002/Images/cover.jpg") == b"\xff\xd8\xffCOVER_TWO"
+        assert zf.read("OEBPS/book_001/Fonts/font.ttf") == b"FAKEFONT_" + "第一卷".encode("utf-8")
+        assert zf.read("OEBPS/book_002/Fonts/font.ttf") == b"FAKEFONT_" + "第二卷".encode("utf-8")
+        # XHTML still points to ../Styles/style.css inside its own isolated subdir
+        assert 'href="../Styles/style.css"' in zf.read("OEBPS/book_001/Text/ch1.xhtml").decode("utf-8")
+        assert 'href="../Styles/style.css"' in zf.read("OEBPS/book_002/Text/ch1.xhtml").decode("utf-8")
+
+        # No orphaned source content.opf or extra META-INF files
+        assert "OEBPS/book_001/content.opf" not in names
+        assert "OEBPS/book_002/content.opf" not in names
+        assert [n for n in names if n.startswith("META-INF/")] == ["META-INF/container.xml"]
+
+        # 3. Validate master OPF
+        opf_root = ET.fromstring(zf.read("OEBPS/content.opf").decode("utf-8"))
+        dc_id = opf_root.find(".//{http://purl.org/dc/elements/1.1/}identifier")
+        assert dc_id is not None and (dc_id.text or "").startswith("urn:uuid:")
+        uuid_str = (dc_id.text or "").split("urn:uuid:", 1)[1]
+        uuid.UUID(uuid_str)  # raises if invalid UUID
+
+        lang_el = opf_root.find(".//{http://purl.org/dc/elements/1.1/}language")
+        assert lang_el is not None and lang_el.text == "zh-TW"
+
+        manifest_items = list(opf_root.findall(".//{*}manifest/{*}item"))
+        manifest_by_id = {it.get("id"): it for it in manifest_items}
+        cover_image_items = [it for it in manifest_items if "cover-image" in (it.get("properties") or "").split()]
+        assert len(cover_image_items) == 1
+        assert cover_image_items[0].get("id") == "b001_cover"
+        assert cover_image_items[0].get("href") == "book_001/Images/cover.jpg"
+
+        meta_cover = opf_root.find(".//{*}meta[@name='cover']")
+        assert meta_cover is not None and meta_cover.get("content") == "b001_cover"
+
+        # Preserved non-cover manifest properties & spine linear attrs
+        assert manifest_by_id["b001_ch1"].get("properties") == "svg"
+        spine_refs = list(opf_root.findall(".//{*}spine/{*}itemref"))
+        assert [(r.get("idref"), r.get("linear")) for r in spine_refs] == [
+            ("b001_cover_page", "no"),
+            ("b001_ch1", "yes"),
+            ("b002_cover_page", "no"),
+            ("b002_ch1", "yes"),
+        ]
+
+        # Every file in ZIP (except mimetype, container.xml, content.opf) matches manifest
+        manifest_full_paths = {
+            f"OEBPS/{urllib.parse.unquote(it.get('href', ''))}" for it in manifest_items
+        }
+        zip_payload_paths = set(names) - {"mimetype", "META-INF/container.xml", "OEBPS/content.opf"}
+        assert manifest_full_paths == zip_payload_paths
+
+        # 4. Validate NCX & NAV nested entries + #fragment preservation + matching dtb:uid
+        ncx_root = ET.fromstring(zf.read("OEBPS/toc.ncx").decode("utf-8"))
+        dtb_uid = ncx_root.find(".//{*}meta[@name='dtb:uid']")
+        assert dtb_uid is not None and dtb_uid.get("content") == dc_id.text
+
+        ncx_srcs = [c.get("src") for c in ncx_root.findall(".//{*}content")]
+        assert "book_001/Text/cover.xhtml" in ncx_srcs
+        assert "book_001/Text/ch1.xhtml#s1" in ncx_srcs
+        assert "book_002/Text/cover.xhtml" in ncx_srcs
+        assert "book_002/Text/ch1.xhtml#s2" in ncx_srcs
+
+        nav_text = zf.read("OEBPS/nav.xhtml").decode("utf-8")
+        assert 'href="book_001/Text/ch1.xhtml#s1"' in nav_text
+        assert 'href="book_002/Text/ch1.xhtml#s2"' in nav_text
+        assert "第一卷" in nav_text and "第二卷" in nav_text
+        assert "第一章 啟程 節" in nav_text and "第二章 歸來 節" in nav_text
+
+
+def test_api_epub_merge_uploads_order_cover_and_clean_filename(client, tmp_path):
+    ep1 = _make_synthetic_epub(
+        tmp_path / "ep1.epub",
+        title="Volume One",
+        author="Author One",
+        css_text="body { margin: 1em; }",
+        cover_bytes=b"\xff\xd8\xffORIG1",
+        chapter_text="Content 1",
+        chapter_title="Ch 1",
+    )
+    ep2 = _make_synthetic_epub(
+        tmp_path / "ep2.epub",
+        title="Volume Two",
+        author="Author Two",
+        css_text="body { margin: 2em; }",
+        cover_bytes=b"\xff\xd8\xffORIG2",
+        chapter_text="Content 2",
+        chapter_title="Ch 2",
+    )
+
+    data = {
+        "title": "1797302074431_我的合集書",
+        "author": "指定作者",
+        "items": '[{"type":"file","file_index":1},{"type":"file","file_index":0}]',
+        "files": [
+            (io.BytesIO(ep1.read_bytes()), "1797302074431_Vol1.epub"),
+            (io.BytesIO(ep2.read_bytes()), "1797302074999_Vol2.epub"),
+        ],
+        "cover": (io.BytesIO(b"\x89PNG\r\n\x1a\nCUSTOM_COVER"), "custom_cover.png"),
+    }
+
+    with client.post("/api/epub/merge", data=data, content_type="multipart/form-data") as resp:
+        assert resp.status_code == 200
+        disp = urllib.parse.unquote(resp.headers.get("Content-Disposition", ""))
+        assert "1797302074431_" not in disp
+        assert "我的合集書.epub" in disp
+        merged_bytes = resp.get_data()
+
+    with zipfile.ZipFile(io.BytesIO(merged_bytes), "r") as zf:
+        opf = ET.fromstring(zf.read("OEBPS/content.opf").decode("utf-8"))
+        manifest_items = list(opf.findall(".//{*}manifest/{*}item"))
+        cover_items = [it for it in manifest_items if "cover-image" in (it.get("properties") or "").split()]
+        assert len(cover_items) == 1
+        assert cover_items[0].get("id") == "master_cover"
+        assert cover_items[0].get("href") == "cover.png"
+        assert zf.read("OEBPS/cover.png") == b"\x89PNG\r\n\x1a\nCUSTOM_COVER"
+
+        meta_cover = opf.find(".//{*}meta[@name='cover']")
+        assert meta_cover is not None and meta_cover.get("content") == "master_cover"
+        creator = opf.find(".//{http://purl.org/dc/elements/1.1/}creator")
+        assert creator is not None and creator.text == "指定作者"
+
+        # Respect explicit reversed order: ep2 was placed first as book_001
+        assert "Content 2" in zf.read("OEBPS/book_001/Text/ch1.xhtml").decode("utf-8")
+        assert "Content 1" in zf.read("OEBPS/book_002/Text/ch1.xhtml").decode("utf-8")
+
+
+def test_api_epub_merge_saved_projects_and_ownership(client, tmp_path, monkeypatch):
+    out_dir = tmp_path / "outputs"
+    out_dir.mkdir()
+    monkeypatch.setattr(app_new, "OUTPUT_FOLDER", str(out_dir))
+    import routes.projects_bp as projects_bp
+    monkeypatch.setattr(projects_bp, "_is_safe_download_path", lambda p: True)
+
+    p1_out = _make_synthetic_epub(
+        out_dir / "1797302074431_Novel1_translated.epub",
+        title="小說 1",
+        author="譯者",
+        css_text="p { line-height: 1.5; }",
+        cover_bytes=b"\xff\xd8\xffP1",
+        chapter_text="第一冊內容",
+        chapter_title="第1卷 第1章",
+    )
+    p2_out = _make_synthetic_epub(
+        out_dir / "1797302074555_Novel2_translated.epub",
+        title="小說 2",
+        author="譯者",
+        css_text="p { line-height: 1.8; }",
+        cover_bytes=b"\xff\xd8\xffP2",
+        chapter_text="第二冊內容",
+        chapter_title="第2卷 第1章",
+    )
+
+    db.upsert_user("uid-epub-a", "epuba@example.com", "EPUB User A", "password")
+    db.upsert_user("uid-epub-b", "epub@example.com", "EPUB User B", "password")
+    db.create_project(
+        project_id="proj_m1",
+        user_uid="uid-epub-a",
+        filename="小說 1.epub",
+        file_type="epub",
+        status="completed",
+        meta={"result_file": str(p1_out)},
+    )
+    db.create_project(
+        project_id="proj_m2",
+        user_uid="uid-epub-a",
+        filename="小說 2.epub",
+        file_type="epub",
+        status="completed",
+        meta={"result_file": str(p2_out)},
+    )
+
+    # Other user must be forbidden
+    forbidden = client.post(
+        "/api/epub/merge",
+        headers={"Authorization": "Bearer token-epub-b"},
+        json={"project_ids": ["proj_m1", "proj_m2"]},
+    )
+    assert forbidden.status_code == 403
+
+    with client.post(
+        "/api/epub/merge",
+        headers={"Authorization": "Bearer token-epub-a"},
+        json={"project_ids": ["proj_m1", "proj_m2"], "title": "小說全集"},
+    ) as resp:
+        assert resp.status_code == 200
+        disp = urllib.parse.unquote(resp.headers.get("Content-Disposition", ""))
+        assert "小說全集.epub" in disp
+        merged = resp.get_data()
+
+    with zipfile.ZipFile(io.BytesIO(merged), "r") as zf:
+        assert "第一冊內容" in zf.read("OEBPS/book_001/Text/ch1.xhtml").decode("utf-8")
+        assert "第二冊內容" in zf.read("OEBPS/book_002/Text/ch1.xhtml").decode("utf-8")

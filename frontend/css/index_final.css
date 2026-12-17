@@ -1891,6 +1891,165 @@ h1, h2, h3, .serif {
     }
 }
 
+/* Lossless EPUB Merge Panel */
+.epub-merge-sources {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.epub-merge-dropzone {
+    border: 1.5px dashed var(--border-hairline);
+    border-radius: 8px;
+    background: var(--bg-canvas);
+    padding: 16px;
+    text-align: center;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.epub-merge-dropzone:hover,
+.epub-merge-dropzone.dragover {
+    border-color: var(--accent-primary);
+    background: var(--bg-panel);
+}
+
+.epub-merge-drop-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-ink);
+}
+
+.epub-merge-drop-hint {
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+.epub-merge-project-picker {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.epub-merge-project-picker .form-select {
+    flex: 1;
+    min-width: 200px;
+    margin: 0;
+}
+
+.epub-merge-queue-meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 14px 0 8px;
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+.epub-merge-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 300px;
+    overflow-y: auto;
+}
+
+.epub-merge-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+    border-radius: 6px;
+}
+
+.epub-merge-item.dragging {
+    opacity: 0.55;
+    border-color: var(--accent-primary);
+}
+
+.epub-merge-item-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+}
+
+.epub-merge-drag-handle {
+    cursor: grab;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    padding: 2px 5px;
+    border: 1px solid var(--border-hairline);
+    border-radius: 4px;
+    background: var(--bg-surface);
+    user-select: none;
+}
+
+.epub-merge-index {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-muted);
+    min-width: 22px;
+}
+
+.epub-merge-name {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.epub-merge-tag {
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--bg-panel);
+    color: var(--text-muted);
+    border: 1px solid var(--border-hairline);
+    flex-shrink: 0;
+}
+
+.epub-merge-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.epub-merge-footer {
+    margin-top: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.epub-merge-cover-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.epub-merge-cover-name {
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
 /* Desktop */
 @media (min-width: 900px) {
     .sidebar {

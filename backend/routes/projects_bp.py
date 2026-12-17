@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """Health, upload, download, and saved project CRUD/resume routes."""
+import json
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import uuid
 import zipfile
@@ -659,3 +661,169 @@ def api_delete_series(series_id):
         tasks.pop(pid, None)
 
     return jsonify({'status': 'success', 'deleted_ids': target_ids})
+
+
+@projects_bp.route('/api/epub/merge', methods=['POST'])
+def api_merge_epub():
+    """Losslessly merge 2+ uploaded and/or saved project EPUBs in user-chosen order."""
+    from epub.epub_merger import build_merged_download_filename, merge_epubs
+    from utils.upload_handler import validate_epub_archive
+
+    user_uid = g.current_user['uid'] if g.current_user else None
+    tmp_dir = Path(tempfile.mkdtemp(prefix='ktale_epub_merge_'))
+
+    def _cleanup():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    try:
+        if request.is_json:
+            body = request.get_json(silent=True) or {}
+            title = (body.get('title') or '').strip()
+            author = (body.get('author') or '').strip()
+            language = (body.get('language') or '').strip()
+            raw_filename = (body.get('filename') or '').strip()
+            raw_project_ids = body.get('project_ids') or []
+            items_spec = body.get('items') or []
+            uploaded_files = []
+            cover_file = None
+        else:
+            title = (request.form.get('title') or '').strip()
+            author = (request.form.get('author') or '').strip()
+            language = (request.form.get('language') or '').strip()
+            raw_filename = (request.form.get('filename') or '').strip()
+            uploaded_files = [
+                f for f in (request.files.getlist('files') or request.files.getlist('file'))
+                if f and getattr(f, 'filename', '')
+            ]
+            cover_file = request.files.get('cover')
+            items_spec = []
+            raw_items = request.form.get('items')
+            if raw_items:
+                try:
+                    items_spec = json.loads(raw_items)
+                except ValueError:
+                    _cleanup()
+                    return jsonify({'status': 'error', 'error': 'items 排序格式無效'}), 400
+            raw_project_ids = []
+            for val in request.form.getlist('project_ids'):
+                s = str(val or '').strip()
+                if not s:
+                    continue
+                if s.startswith('['):
+                    try:
+                        parsed = json.loads(s)
+                        if isinstance(parsed, list):
+                            raw_project_ids.extend(parsed)
+                            continue
+                    except ValueError:
+                        pass
+                raw_project_ids.extend([p.strip() for p in s.split(',') if p.strip()])
+
+        if not items_spec:
+            items_spec = (
+                [{'type': 'file', 'file_index': idx} for idx in range(len(uploaded_files))]
+                + [{'type': 'project', 'id': str(pid).strip()} for pid in raw_project_ids if str(pid).strip()]
+            )
+
+        if not isinstance(items_spec, list) or len(items_spec) < 2:
+            _cleanup()
+            return jsonify({'status': 'error', 'error': '請至少選擇 2 本 EPUB 檔案進行合併'}), 400
+
+        resolved_sources = []
+        first_label = ''
+        saved_uploads = {}
+
+        for spec in items_spec:
+            if not isinstance(spec, dict):
+                continue
+            kind = str(spec.get('type') or '').strip().lower()
+            if kind == 'project':
+                pid = str(spec.get('id') or '').strip()
+                if not pid:
+                    continue
+                fpath, dl_name, err = _locate_downloadable_result(pid, user_uid)
+                if err is not None:
+                    _cleanup()
+                    return err
+                if fpath.suffix.lower() != '.epub':
+                    _cleanup()
+                    return jsonify({'status': 'error', 'error': f'僅支援合併 EPUB 檔案（{dl_name} 為 {fpath.suffix}）'}), 400
+                label = re.sub(r'(\.zh)?\.epub$', '', dl_name, flags=re.IGNORECASE).strip() or fpath.stem
+                resolved_sources.append((fpath, label))
+                if not first_label:
+                    first_label = label
+            elif kind == 'file':
+                try:
+                    fidx = int(spec.get('file_index', -1))
+                except (TypeError, ValueError):
+                    _cleanup()
+                    return jsonify({'status': 'error', 'error': '上傳檔案索引無效'}), 400
+                if fidx < 0 or fidx >= len(uploaded_files):
+                    _cleanup()
+                    return jsonify({'status': 'error', 'error': '找不到對應的上傳 EPUB 檔案'}), 400
+                if fidx not in saved_uploads:
+                    up = uploaded_files[fidx]
+                    orig_name = Path(up.filename or f'book_{fidx}.epub').name
+                    if not orig_name.lower().endswith('.epub'):
+                        _cleanup()
+                        return jsonify({'status': 'error', 'error': f'不支援的檔案格式：{orig_name}，僅支援 .epub'}), 400
+                    dest_path = tmp_dir / f'src_{fidx:03d}.epub'
+                    up.save(str(dest_path))
+                    epub_err = validate_epub_archive(dest_path)
+                    if epub_err:
+                        _cleanup()
+                        return jsonify({'status': 'error', 'error': f'{orig_name}: {epub_err}'}), 400
+                    clean_stem = re.sub(r'^(?:\d{10,16}[_-]+)+', '', Path(orig_name).stem).strip() or f'Book {fidx + 1}'
+                    saved_uploads[fidx] = (dest_path, clean_stem)
+                resolved_sources.append(saved_uploads[fidx])
+                if not first_label:
+                    first_label = saved_uploads[fidx][1]
+
+        if len(resolved_sources) < 2:
+            _cleanup()
+            return jsonify({'status': 'error', 'error': '請至少提供 2 本有效的 EPUB 檔案進行合併'}), 400
+
+        cover_bytes = None
+        cover_filename = None
+        if cover_file and getattr(cover_file, 'filename', ''):
+            cname = Path(cover_file.filename).name
+            cext = Path(cname).suffix.lower()
+            if cext not in ('.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg'):
+                _cleanup()
+                return jsonify({'status': 'error', 'error': '封面圖片僅支援 JPG、PNG、WEBP、GIF 或 SVG'}), 400
+            cover_bytes = cover_file.read()
+            if len(cover_bytes) > 10 * 1024 * 1024:
+                _cleanup()
+                return jsonify({'status': 'error', 'error': '封面圖片不可超過 10MB'}), 400
+            cover_filename = cname
+
+        merged_out = tmp_dir / 'merged.epub'
+        meta = merge_epubs(
+            resolved_sources,
+            merged_out,
+            title=title or None,
+            author=author or None,
+            language=language or None,
+            cover_bytes=cover_bytes or None,
+            cover_filename=cover_filename,
+        )
+        default_stem = f"{first_label}_合集" if first_label else "merged_book"
+        dl_filename = build_merged_download_filename(
+            raw_filename or title or meta.get('title') or first_label,
+            default_stem=default_stem,
+        )
+
+        resp = send_file(
+            str(merged_out),
+            mimetype='application/epub+zip',
+            as_attachment=True,
+            download_name=dl_filename,
+        )
+        resp.call_on_close(_cleanup)
+        return resp
+    except ValueError as exc:
+        _cleanup()
+        return jsonify({'status': 'error', 'error': str(exc)}), 400
+    except Exception as exc:
+        _cleanup()
+        return jsonify({'status': 'error', 'error': f'EPUB 合併失敗: {exc}'}), 500

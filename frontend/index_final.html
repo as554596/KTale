@@ -156,6 +156,67 @@
                         <div style="font-size:13px;color:var(--text-muted);">載入中...</div>
                     </div>
                 </div>
+
+                <!-- Lossless EPUB Merge Card -->
+                <div class="card" id="epubMergeCard">
+                    <div class="card-header-row">
+                        <div>
+                            <div class="card-title" style="margin:0;">無損合併 EPUB</div>
+                            <div class="card-subtitle" style="margin:4px 0 0;">依序合併多本本地或已翻譯 EPUB，完整保留每卷樣式、字型、圖片、封面與嵌套目錄</div>
+                        </div>
+                        <button type="button" class="btn btn-secondary btn-sm hidden" id="btnClearEpubMergeQueue" onclick="clearEpubMergeQueue()">清空書單</button>
+                    </div>
+
+                    <div class="epub-merge-sources">
+                        <div class="epub-merge-dropzone" id="epubMergeDropzone"
+                             onclick="document.getElementById('epubMergeFileInput').click()"
+                             ondragover="event.preventDefault(); this.classList.add('dragover')"
+                             ondragleave="this.classList.remove('dragover')"
+                             ondrop="handleEpubMergeDrop(event)">
+                            <input type="file" id="epubMergeFileInput" accept=".epub,application/epub+zip" multiple style="display:none" onchange="handleEpubMergeFileSelect(event)">
+                            <span class="epub-merge-drop-title">點擊選擇或拖曳多本本地 .epub 檔案加入合併書單</span>
+                            <span class="epub-merge-drop-hint">亦可從下方已保存的 EPUB 專案直接加入</span>
+                        </div>
+
+                        <div class="epub-merge-project-picker" id="epubMergeProjectPickerRow">
+                            <select class="form-select" id="epubMergeProjectSelect">
+                                <option value="">選擇已完成的 EPUB 專案...</option>
+                            </select>
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="addSavedProjectToEpubMerger()">加入書單</button>
+                        </div>
+                    </div>
+
+                    <div class="hidden" id="epubMergeQueueWrap">
+                        <div class="epub-merge-queue-meta">
+                            <span id="epubMergeQueueCount">已選 0 本 EPUB</span>
+                            <span class="epub-merge-order-hint">可拖拽「::」或使用上下鈕調整閱讀順序</span>
+                        </div>
+                        <div class="epub-merge-list" id="epubMergeQueueList"></div>
+                    </div>
+
+                    <div class="grid grid-2" style="margin-top:14px;">
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label class="form-label" for="epubMergeTitleInput">合併後書名（選填，預設沿用首卷）</label>
+                            <input type="text" class="form-input" id="epubMergeTitleInput" placeholder="例如：小說全集 1~9">
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label class="form-label" for="epubMergeAuthorInput">作者（選填，預設沿用首卷）</label>
+                            <input type="text" class="form-input" id="epubMergeAuthorInput" placeholder="作者名稱">
+                        </div>
+                    </div>
+
+                    <div class="epub-merge-footer">
+                        <div class="epub-merge-cover-row">
+                            <input type="file" id="epubMergeCoverInput" accept="image/jpeg,image/png,image/webp,image/gif,image/svg+xml" style="display:none" onchange="handleEpubMergeCoverChange(event)">
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="document.getElementById('epubMergeCoverInput').click()">自訂合集封面（選填）</button>
+                            <span class="epub-merge-cover-name" id="epubMergeCoverName">未選擇自訂封面（將沿用首卷封面）</span>
+                            <button type="button" class="btn btn-secondary btn-sm hidden" id="btnClearEpubMergeCover" onclick="clearEpubMergeCover()">清除封面</button>
+                        </div>
+                        <button type="button" class="btn btn-primary" id="btnStartEpubMerge" onclick="runEpubMerge()" disabled>合併並下載 EPUB</button>
+                    </div>
+
+                    <div class="alert hidden" id="epubMergeStatus" style="margin-top:12px;margin-bottom:0;"></div>
+                </div>
             </div>
 
             <!-- Glossary Extract Page -->

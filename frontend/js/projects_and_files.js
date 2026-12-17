@@ -703,6 +703,7 @@ function onToggleProjectMergeCheck(projectId, checked) {
     else list.delete(projectId);
     state.selectedProjectIdsToGroup = Array.from(list);
     _updateMergeToolbar();
+    _refreshEpubMergeProjectSelect();
 }
 
 function toggleSelectAllStandaloneProjects() {
@@ -819,6 +820,7 @@ function renderSavedProjects() {
         if (sidebarEl) sidebarEl.innerHTML = guestSidebar;
         if (mainEl) mainEl.innerHTML = guestMain;
         _updateMergeToolbar();
+        _refreshEpubMergeProjectSelect();
         return;
     }
 
@@ -827,6 +829,7 @@ function renderSavedProjects() {
         if (sidebarEl) sidebarEl.innerHTML = emptyHtml;
         if (mainEl) mainEl.innerHTML = emptyHtml;
         _updateMergeToolbar();
+        _refreshEpubMergeProjectSelect();
         return;
     }
 
@@ -917,6 +920,7 @@ function renderSavedProjects() {
                                 ${!allDone ? `<button class="btn btn-secondary btn-sm" onclick="resumeSeriesTranslation('${sid}')">連續翻譯剩餘卷</button>` : ''}
                                 ${doneCount > 0 ? `<button class="btn btn-secondary btn-sm" onclick="openSeriesQuality('${sid}')">一次校對所有卷</button>` : ''}
                                 ${hasAnyResult ? `<button class="btn btn-secondary btn-sm" onclick="downloadSeriesZip('${sid}')">下載全部 ZIP</button>` : ''}
+                                ${hasAnyResult && vols.filter(v => v.file_type === 'epub' && ((v.meta && v.meta.result_file) || v.status === 'completed')).length >= 2 ? `<button class="btn btn-secondary btn-sm" onclick="loadSeriesIntoEpubMerger('${sid}')">合併為單本 EPUB</button>` : ''}
                                 <button class="btn btn-secondary btn-sm" onclick="ungroupSeries('${sid}')">拆分為單卷</button>
                                 <button class="btn btn-danger-outline btn-sm" onclick="deleteSavedSeries('${sid}')">刪除</button>
                             </div>
@@ -964,6 +968,7 @@ function renderSavedProjects() {
         }).join('');
     }
     _updateMergeToolbar();
+    _refreshEpubMergeProjectSelect();
 }
 
 function updateLoadedProjectFileBanner(filename) {
@@ -1562,5 +1567,320 @@ function formatFileSize(bytes) {
     if (bytes < 1024) return bytes + ' B';
     if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
     return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
+// ==================== 無損合併 EPUB ====================
+
+const _epubMergeState = {
+    items: [], // { uid, type: 'file'|'project', name, size, file?, projectId? }
+    coverFile: null,
+    dragUid: null,
+    isMerging: false,
+};
+
+function _refreshEpubMergeProjectSelect() {
+    const sel = document.getElementById('epubMergeProjectSelect');
+    if (!sel) return;
+    const prev = sel.value;
+    const completedEpubs = (state.projects || []).filter(p =>
+        p && p.file_type === 'epub' && (p.status === 'completed' || (p.meta && p.meta.result_file))
+    );
+    sel.innerHTML = '<option value="">選擇已完成的 EPUB 專案...</option>' + completedEpubs.map(p => {
+        const label = p.original_filename || p.filename || p.id;
+        return `<option value="${escapeHtml(p.id)}">${escapeHtml(label)}</option>`;
+    }).join('');
+    if (prev && completedEpubs.some(p => p.id === prev)) {
+        sel.value = prev;
+    }
+}
+
+function _setEpubMergeStatus(msg, variant = '') {
+    const el = document.getElementById('epubMergeStatus');
+    if (!el) return;
+    if (!msg) {
+        el.className = 'alert hidden';
+        el.textContent = '';
+        return;
+    }
+    const cls = variant === 'error'
+        ? 'alert alert-error'
+        : variant === 'success'
+            ? 'alert alert-success'
+            : 'alert alert-info';
+    el.className = cls;
+    el.textContent = msg;
+}
+
+function _renderEpubMergeQueue() {
+    const wrap = document.getElementById('epubMergeQueueWrap');
+    const list = document.getElementById('epubMergeQueueList');
+    const countEl = document.getElementById('epubMergeQueueCount');
+    const clearBtn = document.getElementById('btnClearEpubMergeQueue');
+    const mergeBtn = document.getElementById('btnStartEpubMerge');
+    const items = _epubMergeState.items;
+
+    if (countEl) countEl.textContent = `已選 ${items.length} 本 EPUB`;
+    if (wrap) wrap.classList.toggle('hidden', items.length === 0);
+    if (clearBtn) clearBtn.classList.toggle('hidden', items.length === 0);
+    if (mergeBtn) mergeBtn.disabled = _epubMergeState.isMerging || items.length < 2;
+
+    if (!list) return;
+    list.innerHTML = items.map((item, idx) => {
+        const uid = escapeHtml(item.uid);
+        const tag = item.type === 'project' ? '已保存專案' : '本地 EPUB';
+        const sizeLabel = item.size > 0 ? ` (${formatFileSize(item.size)})` : '';
+        return `
+            <div class="epub-merge-item"
+                 draggable="${!_epubMergeState.isMerging}"
+                 data-uid="${uid}"
+                 ondragstart="_onEpubMergeDragStart(event, '${uid}')"
+                 ondragover="_onEpubMergeDragOver(event)"
+                 ondrop="_onEpubMergeDrop(event, '${uid}')"
+                 ondragend="_onEpubMergeDragEnd()">
+                <div class="epub-merge-item-left">
+                    <span class="epub-merge-drag-handle" title="拖拽排序">::</span>
+                    <span class="epub-merge-index">#${idx + 1}</span>
+                    <span class="epub-merge-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}${escapeHtml(sizeLabel)}</span>
+                    <span class="epub-merge-tag">${tag}</span>
+                </div>
+                <div class="epub-merge-actions">
+                    <button type="button" class="btn btn-secondary btn-sm" onclick="moveEpubMergeItem('${uid}', -1)" ${idx === 0 || _epubMergeState.isMerging ? 'disabled' : ''} title="上移">↑</button>
+                    <button type="button" class="btn btn-secondary btn-sm" onclick="moveEpubMergeItem('${uid}', 1)" ${idx === items.length - 1 || _epubMergeState.isMerging ? 'disabled' : ''} title="下移">↓</button>
+                    <button type="button" class="btn btn-danger-outline btn-sm" onclick="removeEpubMergeItem('${uid}')" ${_epubMergeState.isMerging ? 'disabled' : ''} title="移除">×</button>
+                </div>
+            </div>
+        `;
+    }).join('');
+}
+
+function _addLocalEpubFilesToMerge(fileList) {
+    const incoming = Array.from(fileList || []).filter(f => f && f.name.toLowerCase().endsWith('.epub'));
+    if (!incoming.length) {
+        showToast('請選擇 .epub 格式的檔案');
+        return;
+    }
+    incoming.sort((a, b) => _naturalCompare(a.name, b.name));
+    for (const file of incoming) {
+        _epubMergeState.items.push({
+            uid: `f_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+            type: 'file',
+            name: file.name,
+            size: file.size || 0,
+            file,
+        });
+    }
+    _setEpubMergeStatus('');
+    _renderEpubMergeQueue();
+}
+
+function handleEpubMergeFileSelect(event) {
+    const files = event && event.target && event.target.files;
+    if (files && files.length) {
+        _addLocalEpubFilesToMerge(files);
+        event.target.value = '';
+    }
+}
+
+function handleEpubMergeDrop(event) {
+    event.preventDefault();
+    const zone = document.getElementById('epubMergeDropzone');
+    if (zone) zone.classList.remove('dragover');
+    if (event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length) {
+        _addLocalEpubFilesToMerge(event.dataTransfer.files);
+    }
+}
+
+function addSavedProjectToEpubMerger() {
+    const sel = document.getElementById('epubMergeProjectSelect');
+    const pid = sel ? sel.value : '';
+    if (!pid) {
+        showToast('請先選擇一個已完成的 EPUB 專案');
+        return;
+    }
+    if (_epubMergeState.items.some(it => it.type === 'project' && it.projectId === pid)) {
+        showToast('此專案已在待合併書單中');
+        return;
+    }
+    const proj = (state.projects || []).find(p => p.id === pid);
+    const label = (proj && (proj.original_filename || proj.filename)) || pid;
+    _epubMergeState.items.push({
+        uid: `p_${pid}_${Math.random().toString(36).slice(2, 6)}`,
+        type: 'project',
+        name: label,
+        size: 0,
+        projectId: pid,
+    });
+    _setEpubMergeStatus('');
+    _renderEpubMergeQueue();
+}
+
+function loadSeriesIntoEpubMerger(seriesId) {
+    const entry = _getSeriesEntry(seriesId);
+    if (!entry) return;
+    const epubVols = entry.volumes.filter(v =>
+        v.file_type === 'epub' && (v.status === 'completed' || (v.meta && v.meta.result_file))
+    );
+    if (epubVols.length < 2) {
+        showToast('合集中至少需要 2 本已完成的 EPUB');
+        return;
+    }
+    _epubMergeState.items = epubVols.map(v => ({
+        uid: `p_${v.id}_${Math.random().toString(36).slice(2, 6)}`,
+        type: 'project',
+        name: v.original_filename || v.filename || v.id,
+        size: 0,
+        projectId: v.id,
+    }));
+    const titleInput = document.getElementById('epubMergeTitleInput');
+    if (titleInput && !titleInput.value.trim()) {
+        titleInput.value = entry.title || '';
+    }
+    _setEpubMergeStatus('');
+    _renderEpubMergeQueue();
+    const card = document.getElementById('epubMergeCard');
+    if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function moveEpubMergeItem(uid, delta) {
+    const idx = _epubMergeState.items.findIndex(it => it.uid === uid);
+    const nextIdx = idx + delta;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= _epubMergeState.items.length) return;
+    const [moved] = _epubMergeState.items.splice(idx, 1);
+    _epubMergeState.items.splice(nextIdx, 0, moved);
+    _renderEpubMergeQueue();
+}
+
+function removeEpubMergeItem(uid) {
+    _epubMergeState.items = _epubMergeState.items.filter(it => it.uid !== uid);
+    _renderEpubMergeQueue();
+}
+
+function clearEpubMergeQueue() {
+    _epubMergeState.items = [];
+    _setEpubMergeStatus('');
+    _renderEpubMergeQueue();
+}
+
+function _onEpubMergeDragStart(event, uid) {
+    _epubMergeState.dragUid = uid;
+    if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', uid);
+    }
+    const row = event.currentTarget;
+    if (row) row.classList.add('dragging');
+}
+
+function _onEpubMergeDragOver(event) {
+    if (!_epubMergeState.dragUid || _epubMergeState.isMerging) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+}
+
+function _onEpubMergeDrop(event, targetUid) {
+    event.preventDefault();
+    const srcUid = _epubMergeState.dragUid;
+    _epubMergeState.dragUid = null;
+    if (!srcUid || srcUid === targetUid) return;
+    const srcIdx = _epubMergeState.items.findIndex(it => it.uid === srcUid);
+    const tgtIdx = _epubMergeState.items.findIndex(it => it.uid === targetUid);
+    if (srcIdx < 0 || tgtIdx < 0) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const insertAfter = event.clientY > rect.top + rect.height / 2;
+    const [moved] = _epubMergeState.items.splice(srcIdx, 1);
+    const adjusted = srcIdx < tgtIdx ? tgtIdx - 1 : tgtIdx;
+    _epubMergeState.items.splice(adjusted + (insertAfter ? 1 : 0), 0, moved);
+    _renderEpubMergeQueue();
+}
+
+function _onEpubMergeDragEnd() {
+    _epubMergeState.dragUid = null;
+    document.querySelectorAll('.epub-merge-item.dragging').forEach(el => el.classList.remove('dragging'));
+}
+
+function handleEpubMergeCoverChange(event) {
+    const file = event && event.target && event.target.files && event.target.files[0];
+    if (!file) return;
+    _epubMergeState.coverFile = file;
+    const nameEl = document.getElementById('epubMergeCoverName');
+    const clearBtn = document.getElementById('btnClearEpubMergeCover');
+    if (nameEl) nameEl.textContent = file.name;
+    if (clearBtn) clearBtn.classList.remove('hidden');
+}
+
+function clearEpubMergeCover() {
+    _epubMergeState.coverFile = null;
+    const input = document.getElementById('epubMergeCoverInput');
+    const nameEl = document.getElementById('epubMergeCoverName');
+    const clearBtn = document.getElementById('btnClearEpubMergeCover');
+    if (input) input.value = '';
+    if (nameEl) nameEl.textContent = '未選擇自訂封面（將沿用首卷封面）';
+    if (clearBtn) clearBtn.classList.add('hidden');
+}
+
+async function runEpubMerge() {
+    if (_epubMergeState.isMerging) return;
+    if (_epubMergeState.items.length < 2) {
+        _setEpubMergeStatus('請至少選擇 2 本 EPUB 檔案再進行合併。', 'error');
+        return;
+    }
+
+    _epubMergeState.isMerging = true;
+    _renderEpubMergeQueue();
+    const titleVal = (document.getElementById('epubMergeTitleInput')?.value || '').trim();
+    const authorVal = (document.getElementById('epubMergeAuthorInput')?.value || '').trim();
+    _setEpubMergeStatus(`正在無損合併 ${_epubMergeState.items.length} 本 EPUB，請稍候...`, 'info');
+
+    try {
+        const fd = new FormData();
+        const specs = [];
+        let fileIdx = 0;
+        for (const item of _epubMergeState.items) {
+            if (item.type === 'file' && item.file) {
+                fd.append('files', item.file, item.name);
+                specs.push({ type: 'file', file_index: fileIdx });
+                fileIdx += 1;
+            } else if (item.type === 'project' && item.projectId) {
+                specs.push({ type: 'project', id: item.projectId });
+            }
+        }
+        fd.append('items', JSON.stringify(specs));
+        if (titleVal) fd.append('title', titleVal);
+        if (authorVal) fd.append('author', authorVal);
+        if (_epubMergeState.coverFile) fd.append('cover', _epubMergeState.coverFile, _epubMergeState.coverFile.name);
+
+        const response = await apiFetch('/api/epub/merge', { method: 'POST', body: fd });
+        if (!response.ok) {
+            let errText = 'EPUB 合併失敗';
+            try {
+                const errJson = await response.json();
+                errText = errJson.error || errText;
+            } catch (e) {}
+            _setEpubMergeStatus(errText, 'error');
+            showToast(errText);
+            return;
+        }
+
+        const blob = await response.blob();
+        const disp = response.headers.get('Content-Disposition') || '';
+        const fallbackName = titleVal ? `${titleVal}.epub` : 'merged_book.epub';
+        const dlName = _parseContentDispositionFilename(disp, fallbackName);
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = dlName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        _setEpubMergeStatus(`合併完成，已開始下載：${dlName}`, 'success');
+    } catch (err) {
+        const msg = `合併失敗：${err.message || err}`;
+        _setEpubMergeStatus(msg, 'error');
+        showToast(msg);
+    } finally {
+        _epubMergeState.isMerging = false;
+        _renderEpubMergeQueue();
+    }
 }
 
