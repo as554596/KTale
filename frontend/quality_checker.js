@@ -45,7 +45,7 @@ const cardStatusMap = new Map();
 
 function qcNormalizeConcurrency(val) {
     const n = parseInt(val, 10);
-    return Number.isFinite(n) && n >= 1 ? Math.min(n, 5) : 2;
+    return Number.isFinite(n) && n >= 1 ? Math.min(n, 900) : 2;
 }
 
 function qcNormalizeOutputLanguage(lang) {
@@ -1503,7 +1503,7 @@ async function _runBatchRetryForIndices(uids, autoPersist = true) {
     let persistedAny = false;
     const failedDetails = [];
     const completedParaUids = new Set();
-    const concurrency = Math.min(3, qcNormalizeConcurrency(document.getElementById('qcConcurrency')?.value));
+    const concurrency = qcNormalizeConcurrency(document.getElementById('qcConcurrency')?.value);
     const subBatches = [];
     let currentSub = [];
     for (const item of paragraphs) {
@@ -1580,7 +1580,7 @@ async function _runBatchRetryForIndices(uids, autoPersist = true) {
         const runWorker = async (workerSlot) => {
             if (workerSlot > 0) {
                 try {
-                    await _sleepWithSignal(workerSlot * 150, null);
+                    await _sleepWithSignal(Math.min(workerSlot * 50, 500), null);
                 } catch (e) {}
             }
             let handledByWorker = 0;
@@ -2122,7 +2122,8 @@ function qcOnConcurrencyChange(commit = false) {
         if (commit) el.value = '2';
         return;
     }
-    const normalized = String(Math.min(parsed, 5));
+    const clamped = Math.min(parsed, 900);
+    const normalized = String(clamped);
     if (commit) el.value = normalized;
     try {
         sessionStorage.setItem('ktale_qc_concurrency', normalized);
@@ -2130,7 +2131,7 @@ function qcOnConcurrencyChange(commit = false) {
     try {
         const guestRaw = localStorage.getItem('ktale_guest_settings');
         const g = guestRaw ? JSON.parse(guestRaw) : {};
-        g.qc_concurrency = parsed;
+        g.qc_concurrency = clamped;
         localStorage.setItem('ktale_guest_settings', JSON.stringify(g));
     } catch (e) {}
 
@@ -2142,7 +2143,7 @@ function qcOnConcurrencyChange(commit = false) {
             await qcFetch(`${API_BASE}/settings`, {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ settings: { qc_concurrency: parsed } })
+                body: JSON.stringify({ settings: { qc_concurrency: clamped } })
             });
         } catch (e) {}
     }, 350);
