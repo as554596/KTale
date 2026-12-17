@@ -356,3 +356,99 @@ def test_high_concurrency_batch_db_flush_no_sqlite_lock(tmp_path):
     assert str(journal).lower() == "wal"
     assert int(sync) == 1  # NORMAL == 1
     assert int(timeout) == 10000
+
+
+def test_stage04_retry_failed_endpoint_patches_epub_and_clears_error_logs(tmp_path, monkeypatch):
+    import time
+    import zipfile
+    import app_state
+    import auth
+
+    test_db = str(tmp_path / "retry_epub.db")
+    monkeypatch.setenv("DB_PATH", test_db)
+    monkeypatch.setenv("ALLOW_SERVER_KEY_FOR_AUTH_USERS", "false")
+    db.init_db(test_db)
+    monkeypatch.setattr(auth, "is_auth_enabled", lambda: True)
+    monkeypatch.setattr(
+        auth.firebase_auth,
+        "verify_id_token",
+        lambda _tok: {"uid": "uid-retry", "email": "retry@example.com", "name": "Retry User", "firebase": {"sign_in_provider": "password"}},
+    )
+
+    # Create minimal valid EPUB
+    src_epub = tmp_path / "book.epub"
+    out_epub = tmp_path / "book_translated.epub"
+    xhtml = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+        '<p>第一段已完成。</p>'
+        '<p>실패한 문장입니다.</p>'
+        '</body></html>'
+    )
+    for ep in (src_epub, out_epub):
+        with zipfile.ZipFile(ep, "w") as zf:
+            zf.writestr("mimetype", "application/epub+zip")
+            zf.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+            zf.writestr("content.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>')
+            zf.writestr("ch1.xhtml", xhtml)
+
+    db.upsert_user("uid-retry", "retry@example.com", "Retry User", "password")
+
+    task_id = "epub_retry_task_1"
+    db.create_project(
+        project_id=task_id,
+        user_uid="uid-retry",
+        filename="book.epub",
+        file_type="epub",
+        status="completed",
+        meta={"file_path": str(src_epub), "result_file": str(out_epub)},
+    )
+    app_state.tasks[task_id] = {
+        "stage": "translate",
+        "user_uid": "uid-retry",
+        "project_id": task_id,
+        "status": "completed",
+        "file_path": str(src_epub),
+        "file_type": "epub",
+        "result_file": str(out_epub),
+        "stats": {
+            "total_paragraphs": 2,
+            "translated": 1,
+            "retried": 0,
+            "failed": 1,
+            "error_logs": [{"index": 1, "label": "ch1.xhtml #2", "reason": "HTTP 429"}],
+            "failed_nodes": [{"index": 1, "file": "ch1.xhtml", "type": "p", "original": "실패한 문장입니다.", "reason": "HTTP 429"}],
+        },
+        "params": {"file_path": str(src_epub), "file_type": "epub", "glossary": [], "max_workers": 2, "batch_size": 5},
+    }
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(["重譯成功之句。"], ensure_ascii=False)))]
+            )
+
+    monkeypatch.setattr("openai.OpenAI", lambda **_kw: SimpleNamespace(base_url="https://api.deepseek.com", chat=SimpleNamespace(completions=FakeCompletions())))
+
+    client = app_new.app.test_client()
+    resp = client.post(
+        f"/api/tasks/{task_id}/retry-failed",
+        headers={"Authorization": "Bearer tok", "X-User-API-Key": "sk-test-retry"},
+        json={},
+    )
+    assert resp.status_code == 200, resp.get_json()
+    assert resp.get_json()["retry_count"] == 1
+
+    for _ in range(40):
+        st = client.get(f"/api/progress/{task_id}", headers={"Authorization": "Bearer tok"}).get_json()
+        if st["status"] in ("completed", "error"):
+            break
+        time.sleep(0.05)
+
+    assert st["status"] == "completed"
+    assert st["stats"]["failed"] == 0
+    assert st["stats"]["error_logs"] == []
+    with zipfile.ZipFile(out_epub, "r") as zf:
+        patched = zf.read("ch1.xhtml").decode("utf-8")
+    assert "重譯成功之句。" in patched
+    assert "第一段已完成。" in patched

@@ -91,7 +91,7 @@ class TxtTranslator:
         """
         from concurrent.futures import ThreadPoolExecutor, as_completed
         import threading
-        from translator import translate_batch
+        from translator import _translate_batch_with_status
 
         paragraphs = self.extract_paragraphs(txt_path)
         total = len(paragraphs)
@@ -112,6 +112,7 @@ class TxtTranslator:
         batch_results = {}
         progress_lock = threading.Lock()
         done_count = 0
+        stats_state = {'translated': 0, 'retried': 0, 'failed': 0, 'error_logs': []}
 
         def _process_batch(batch_idx, batch):
             nonlocal done_count
@@ -122,7 +123,7 @@ class TxtTranslator:
                 ]
             texts = [p['text'] for p in batch]
             try:
-                translated_texts = translate_batch(
+                translated_texts, batch_err, retried_cnt = _translate_batch_with_status(
                     client, model, texts, glossary_dict, custom_prompt, should_stop=should_stop
                 )
                 out_items = [
@@ -131,6 +132,8 @@ class TxtTranslator:
                 ]
             except Exception as e:
                 print(f"Batch translation failed: {e}")
+                batch_err = str(e)
+                retried_cnt = 0
                 out_items = [
                     {'index': para['index'], 'text': para['text'], 'original': para['original']}
                     for para in batch
@@ -138,12 +141,33 @@ class TxtTranslator:
             with progress_lock:
                 done_count += len(out_items)
                 cur = done_count
+                stats_state['retried'] += retried_cnt
+                if batch_err:
+                    stats_state['failed'] += len(out_items)
+                    if len(stats_state['error_logs']) < 200:
+                        first_idx = batch[0]['index']
+                        last_idx = batch[-1]['index']
+                        stats_state['error_logs'].append({
+                            'index': first_idx,
+                            'label': f"段落 #{first_idx + 1}" if len(batch) == 1 else f"段落 #{first_idx + 1}–#{last_idx + 1} ({len(batch)} 段)",
+                            'reason': batch_err,
+                        })
+                else:
+                    stats_state['translated'] += len(out_items)
+                stats_snapshot = {
+                    'total_paragraphs': total,
+                    'translated': stats_state['translated'],
+                    'retried': stats_state['retried'],
+                    'failed': stats_state['failed'],
+                    'error_logs': list(stats_state['error_logs']),
+                }
             if callback:
                 callback({
                     'current': cur,
                     'total': total,
                     'percent': int((cur / total) * 100),
-                    'message': f'翻譯中... ({cur}/{total})'
+                    'message': f'翻譯中... ({cur}/{total})',
+                    'stats': stats_snapshot,
                 })
             return batch_idx, out_items
 

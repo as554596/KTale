@@ -87,6 +87,15 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
 
         batch_results = defaultdict(dict)
         processed_count = 0
+        failed_batches_list = []
+        stats_state = {
+            'total_paragraphs': total_nodes,
+            'translated': 0,
+            'retried': 0,
+            'failed': 0,
+            'error_logs': [],
+            'failed_nodes': [],
+        }
 
         async def _run_async_batches():
             nonlocal processed_count
@@ -113,9 +122,34 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
                         batch_results[filename][batch_idx] = list(batch)
                         return
                     texts = [node['text'] for node in batch]
-                    translated_texts = await _translate_batch_async(
+                    translated_texts, batch_err, retried_cnt = await _translate_batch_async_with_status(
                         async_client, model, texts, glossary_dict, custom_prompt, should_stop=should_stop
                     )
+                    stats_state['retried'] += retried_cnt
+                    if batch_err:
+                        stats_state['failed'] += len(batch)
+                        short_file = os.path.basename(filename)
+                        first_idx = batch[0]['index']
+                        last_idx = batch[-1]['index']
+                        label = f"{short_file} #{first_idx + 1}" if len(batch) == 1 else f"{short_file} #{first_idx + 1}–#{last_idx + 1} ({len(batch)} 段)"
+                        if len(stats_state['error_logs']) < 200:
+                            stats_state['error_logs'].append({
+                                'index': first_idx,
+                                'label': label,
+                                'reason': batch_err,
+                            })
+                        for node in batch:
+                            if len(stats_state['failed_nodes']) < 1000:
+                                stats_state['failed_nodes'].append({
+                                    'index': node['index'],
+                                    'file': node['file'],
+                                    'type': node['type'],
+                                    'original': node['text'],
+                                    'reason': batch_err,
+                                })
+                        failed_batches_list.append((filename, batch_idx, batch_err))
+                    else:
+                        stats_state['translated'] += len(batch)
                     batch_results[filename][batch_idx] = [
                         {
                             'index': node['index'],
@@ -132,7 +166,15 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
                             'current': processed_count,
                             'total': total_nodes,
                             'percent': 10 + int((processed_count / total_nodes) * 80),
-                            'message': f'翻譯中... ({processed_count}/{total_nodes})'
+                            'message': f'翻譯中... ({processed_count}/{total_nodes})',
+                            'stats': {
+                                'total_paragraphs': total_nodes,
+                                'translated': stats_state['translated'],
+                                'retried': stats_state['retried'],
+                                'failed': stats_state['failed'],
+                                'error_logs': list(stats_state['error_logs']),
+                                'failed_nodes': list(stats_state['failed_nodes']),
+                            },
                         })
                     if delay and delay > 0 and workers <= 5:
                         await asyncio.sleep(delay)
@@ -173,7 +215,15 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
                 'current': total_nodes,
                 'total': total_nodes,
                 'percent': 100,
-                'message': '翻譯完成！'
+                'message': '翻譯完成！' + (f'（{stats_state["failed"]} 段失敗）' if stats_state['failed'] else ''),
+                'stats': {
+                    'total_paragraphs': total_nodes,
+                    'translated': stats_state['translated'],
+                    'retried': stats_state['retried'],
+                    'failed': stats_state['failed'],
+                    'error_logs': list(stats_state['error_logs']),
+                    'failed_nodes': list(stats_state['failed_nodes']),
+                },
             })
 
         return output_path
@@ -269,14 +319,16 @@ def _parse_batch_response(content, texts):
     return translated
 
 
-async def _translate_batch_async(async_client, model, texts, glossary_dict, custom_prompt="", should_stop=None):
+async def _translate_batch_async_with_status(async_client, model, texts, glossary_dict, custom_prompt="", should_stop=None):
     if not texts:
-        return []
+        return [], None, 0
     full_prompt = _build_batch_prompt(texts, glossary_dict, custom_prompt)
     max_attempts = 4
+    last_err = None
+    retried_count = 0
     for attempt in range(max_attempts):
         if should_stop and should_stop():
-            return texts
+            return texts, '已手動停止', retried_count
         try:
             response = await async_client.chat.completions.create(
                 model=model,
@@ -284,28 +336,42 @@ async def _translate_batch_async(async_client, model, texts, glossary_dict, cust
                 temperature=0.3,
                 max_tokens=8192
             )
-            return _parse_batch_response(response.choices[0].message.content, texts)
+            content = response.choices[0].message.content
+            if not content or not str(content).strip():
+                raise ValueError('模型回傳空白內容')
+            return _parse_batch_response(content, texts), None, retried_count
         except Exception as e:
-            if attempt < max_attempts - 1 and _is_retryable_exc(e):
+            last_err = str(e)
+            if attempt < max_attempts - 1 and (_is_retryable_exc(e) or isinstance(e, ValueError)):
+                retried_count += 1
                 wait_s = min(30.0, (2 ** attempt) * 0.6 + random.uniform(0.05, 0.5))
                 await asyncio.sleep(wait_s)
                 continue
             print(f"Translation batch failed: {e}")
-            return texts
-    return texts
+            return texts, last_err, retried_count
+    return texts, (last_err or '翻譯失敗'), retried_count
 
 
-def translate_batch(client, model, texts, glossary_dict, custom_prompt="", should_stop=None):
+async def _translate_batch_async(async_client, model, texts, glossary_dict, custom_prompt="", should_stop=None):
+    translated, _, _ = await _translate_batch_async_with_status(
+        async_client, model, texts, glossary_dict, custom_prompt=custom_prompt, should_stop=should_stop
+    )
+    return translated
+
+
+def _translate_batch_with_status(client, model, texts, glossary_dict, custom_prompt="", should_stop=None):
     """
-    Translate a batch of text with exponential backoff + jitter on transient 429/5xx/timeout errors.
+    Translate a batch of text with exponential backoff + jitter and return (texts, error_or_None, retried_count).
     """
     if not texts:
-        return []
+        return [], None, 0
     full_prompt = _build_batch_prompt(texts, glossary_dict, custom_prompt)
     max_attempts = 4
+    last_err = None
+    retried_count = 0
     for attempt in range(max_attempts):
         if should_stop and should_stop():
-            return texts
+            return texts, '已手動停止', retried_count
         try:
             response = client.chat.completions.create(
                 model=model,
@@ -313,15 +379,30 @@ def translate_batch(client, model, texts, glossary_dict, custom_prompt="", shoul
                 temperature=0.3,
                 max_tokens=8192
             )
-            return _parse_batch_response(response.choices[0].message.content, texts)
+            content = response.choices[0].message.content
+            if not content or not str(content).strip():
+                raise ValueError('模型回傳空白內容')
+            return _parse_batch_response(content, texts), None, retried_count
         except Exception as e:
-            if attempt < max_attempts - 1 and _is_retryable_exc(e):
+            last_err = str(e)
+            if attempt < max_attempts - 1 and (_is_retryable_exc(e) or isinstance(e, ValueError)):
+                retried_count += 1
                 wait_s = min(30.0, (2 ** attempt) * 0.6 + random.uniform(0.05, 0.5))
                 time.sleep(wait_s)
                 continue
             print(f"Translation batch failed: {e}")
-            return texts
-    return texts
+            return texts, last_err, retried_count
+    return texts, (last_err or '翻譯失敗'), retried_count
+
+
+def translate_batch(client, model, texts, glossary_dict, custom_prompt="", should_stop=None):
+    """
+    Translate a batch of text with exponential backoff + jitter on transient 429/5xx/timeout errors.
+    """
+    translated, _, _ = _translate_batch_with_status(
+        client, model, texts, glossary_dict, custom_prompt=custom_prompt, should_stop=should_stop
+    )
+    return translated
 
 
 if __name__ == '__main__':

@@ -37,6 +37,7 @@ const state = {
     translateBatchActive: false,
     translateBatchStopRequested: false,
     completedBatchTasks: [],
+    stageFailures: { extract: null, review: null, translate: null },
     authStatus: {
         authenticated: false,
         auth_enabled: false,

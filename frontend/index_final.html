@@ -241,11 +241,16 @@
                                 <span class="progress-stat-value" id="extractFound">0</span>
                             </div>
                             <div class="progress-stat">
+                                <span class="progress-stat-label">失敗數</span>
+                                <span class="progress-stat-value" id="extractFailed" style="color:var(--accent-danger,#A63232);">0</span>
+                            </div>
+                            <div class="progress-stat">
                                 <span class="progress-stat-label">預計剩餘時間</span>
                                 <span class="progress-stat-value" id="extractETA">計算中...</span>
                             </div>
                         </div>
                     </div>
+                    <div class="hidden" id="extractFailurePanel" style="margin-top:14px;"></div>
                 </div>
 
                 <div class="card hidden" id="glossaryResult">
@@ -349,11 +354,16 @@
                                 <span class="progress-stat-value" id="reviewFixed">0</span>
                             </div>
                             <div class="progress-stat">
+                                <span class="progress-stat-label">失敗數</span>
+                                <span class="progress-stat-value" id="reviewFailed" style="color:var(--accent-danger,#A63232);">0</span>
+                            </div>
+                            <div class="progress-stat">
                                 <span class="progress-stat-label">預計剩餘時間</span>
                                 <span class="progress-stat-value" id="reviewETA">計算中...</span>
                             </div>
                         </div>
                     </div>
+                    <div class="hidden" id="reviewFailurePanel" style="margin-top:14px;"></div>
                 </div>
 
                 <div class="card" id="reviewResult">
@@ -542,11 +552,16 @@
                                 <span class="progress-stat-value" id="translateSpeed">0 段/秒</span>
                             </div>
                             <div class="progress-stat">
+                                <span class="progress-stat-label">失敗數</span>
+                                <span class="progress-stat-value" id="translateFailed" style="color:var(--accent-danger,#A63232);">0</span>
+                            </div>
+                            <div class="progress-stat">
                                 <span class="progress-stat-label">預計剩餘時間</span>
                                 <span class="progress-stat-value" id="translateETA">計算中...</span>
                             </div>
                         </div>
                     </div>
+                    <div class="hidden" id="translateFailurePanel" style="margin-top:14px;"></div>
 
                     <div class="hidden" id="translateResult">
                         <div class="alert alert-success" id="translateResultBanner">翻譯完成，已儲存結果並更新專案狀態。</div>

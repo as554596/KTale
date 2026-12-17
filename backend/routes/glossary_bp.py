@@ -144,32 +144,56 @@ def _start_extract_task(
             if user_uid and glossary:
                 _sync_glossary_to_projects(user_uid, project_id, project_ids, glossary)
 
+            failed_errors = checkpoint.get('failed_errors') or {}
+            error_logs = [
+                {'index': int(k), 'label': f'第 {int(k) + 1} 批文本', 'reason': str(v)}
+                for k, v in sorted(failed_errors.items(), key=lambda kv: int(kv[0]))
+            ][:200]
+            failed_count = len(failed_errors)
+
             if cancel_event.is_set():
                 prev_prog = tasks[task_id].get('progress') or {}
                 done = len(checkpoint.get('completed_indices', [])) or prev_prog.get('current', 0)
                 total = checkpoint.get('total_chunks') or prev_prog.get('total', done)
                 tasks[task_id]['status'] = 'stopped'
                 tasks[task_id]['result'] = glossary
+                tasks[task_id]['stats'] = {
+                    'total_batches': total,
+                    'completed_batches': done,
+                    'failed': failed_count,
+                    'error_logs': error_logs,
+                }
                 tasks[task_id]['progress'] = {
                     'current': done,
                     'total': total,
                     'percent': int((done / total) * 100) if total else 0,
                     'found': len(glossary),
+                    'failed': failed_count,
+                    'error_logs': error_logs,
                     'message': f'已手動停止（已完成 {done}/{total}，已保留目前進度）',
                 }
                 return
 
-            print(f"Extraction completed. Found {len(glossary)} terms")
+            print(f"Extraction completed. Found {len(glossary)} terms (failed batches: {failed_count})")
 
             tasks[task_id]['status'] = 'completed'
             tasks[task_id]['result'] = glossary
             total_chunks = checkpoint.get('total_chunks') or len(glossary)
+            done_chunks = len(checkpoint.get('completed_indices', [])) if checkpoint.get('total_chunks') else total_chunks
+            tasks[task_id]['stats'] = {
+                'total_batches': total_chunks,
+                'completed_batches': done_chunks,
+                'failed': failed_count,
+                'error_logs': error_logs,
+            }
             tasks[task_id]['progress'] = {
-                'current': total_chunks,
+                'current': done_chunks,
                 'total': total_chunks,
-                'percent': 100,
+                'percent': 100 if failed_count == 0 else (int((done_chunks / total_chunks) * 100) if total_chunks else 100),
                 'found': len(glossary),
-                'message': f'提取完成，共 {len(glossary)} 個術語',
+                'failed': failed_count,
+                'error_logs': error_logs,
+                'message': f'提取完成，共 {len(glossary)} 個術語' + (f'（{failed_count} 批失敗）' if failed_count else ''),
             }
 
         except Exception as e:
@@ -449,11 +473,28 @@ def _start_review_task(
             if user_uid and final_glossary:
                 _sync_glossary_to_projects(user_uid, project_id, project_ids, final_glossary)
 
+            failed_errors = checkpoint.get('failed_errors') or {}
+            error_logs = [
+                {
+                    'index': int(k),
+                    'label': (v.get('src') if isinstance(v, dict) else '') or f'術語 #{int(k) + 1}',
+                    'reason': (v.get('reason') if isinstance(v, dict) else str(v)) or '校對批次失敗',
+                }
+                for k, v in sorted(failed_errors.items(), key=lambda kv: int(kv[0]))
+            ][:200]
+            failed_count = len(failed_errors)
+
             if cancel_event.is_set():
                 prev_prog = tasks[task_id].get('progress') or {}
                 done = len(checkpoint.get('reviewed_indices', [])) or prev_prog.get('current', len(reviewed_glossary))
                 total = len(enriched_glossary)
                 tasks[task_id]['status'] = 'stopped'
+                tasks[task_id]['stats'] = {
+                    'total': total,
+                    'done': done,
+                    'failed': failed_count,
+                    'error_logs': error_logs,
+                }
                 tasks[task_id]['result'] = {
                     'glossary': final_glossary,
                     'original_count': len(enriched_glossary),
@@ -462,16 +503,27 @@ def _start_review_task(
                     'kept_count': kept_count,
                     'modified_count': modified_count,
                     'drop_suggested_count': drop_suggested_count,
+                    'failed_count': failed_count,
+                    'error_logs': error_logs,
                 }
                 tasks[task_id]['progress'] = {
                     'current': done,
                     'total': total,
                     'percent': int((done / total) * 100) if total else 0,
+                    'failed': failed_count,
+                    'error_logs': error_logs,
                     'message': f'已手動停止（已完成 {done}/{total}，已保留目前進度）',
                 }
                 return
 
+            done_terms = len(checkpoint.get('reviewed_indices', [])) or len(enriched_glossary)
             tasks[task_id]['status'] = 'completed'
+            tasks[task_id]['stats'] = {
+                'total': len(enriched_glossary),
+                'done': done_terms,
+                'failed': failed_count,
+                'error_logs': error_logs,
+            }
             tasks[task_id]['result'] = {
                 'glossary': final_glossary,
                 'original_count': len(enriched_glossary),
@@ -480,13 +532,17 @@ def _start_review_task(
                 'kept_count': kept_count,
                 'modified_count': modified_count,
                 'drop_suggested_count': drop_suggested_count,
+                'failed_count': failed_count,
+                'error_logs': error_logs,
             }
             tasks[task_id]['progress'] = {
-                'current': len(enriched_glossary),
+                'current': done_terms,
                 'total': len(enriched_glossary),
-                'percent': 100,
+                'percent': 100 if failed_count == 0 else (int((done_terms / len(enriched_glossary)) * 100) if enriched_glossary else 100),
                 'fixed': modified_count + drop_suggested_count,
-                'message': '校對完成！',
+                'failed': failed_count,
+                'error_logs': error_logs,
+                'message': '校對完成！' + (f'（{failed_count} 個術語失敗）' if failed_count else ''),
             }
 
         except Exception as e:

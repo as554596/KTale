@@ -184,7 +184,12 @@ async function _runTranslateFileQueue(fileIndices, isRestartFirst = false) {
     let aggTranslated = 0;
     let aggRetried = 0;
     let aggFailed = 0;
+    const aggErrorLogs = [];
+    const failedTasksList = [];
     let stoppedMidBatch = false;
+    if (typeof updateStageFailurePanel === 'function') {
+        updateStageFailurePanel('translate', { failedCount: 0 });
+    }
 
     for (let pos = 0; pos < fileIndices.length; pos++) {
         if (state.translateBatchStopRequested) {
@@ -263,7 +268,20 @@ async function _runTranslateFileQueue(fileIndices, isRestartFirst = false) {
                 }
                 aggTranslated += (outcome.stats && outcome.stats.translated) || 0;
                 aggRetried += (outcome.stats && outcome.stats.retried) || 0;
-                aggFailed += (outcome.stats && outcome.stats.failed) || 0;
+                const fileFailCnt = (outcome.stats && outcome.stats.failed) || 0;
+                aggFailed += fileFailCnt;
+                if (fileFailCnt > 0) {
+                    const logs = (outcome.stats && outcome.stats.error_logs) || [];
+                    logs.forEach(el => {
+                        if (aggErrorLogs.length < 200) {
+                            aggErrorLogs.push({
+                                ...el,
+                                label: totalFiles > 1 ? `${activeFile.name} · ${el.label || ''}` : (el.label || activeFile.name)
+                            });
+                        }
+                    });
+                    failedTasksList.push({ taskId: state.taskId, name: activeFile.name, failedCount: fileFailCnt });
+                }
             } else if (outcome.status === 'stopped') {
                 if (qItem) {
                     qItem.status = 'stopped';
@@ -284,6 +302,11 @@ async function _runTranslateFileQueue(fileIndices, isRestartFirst = false) {
                     qItem.status = 'error';
                     qItem.detail = outcome.error || '失敗';
                 }
+                aggFailed += 1;
+                if (aggErrorLogs.length < 200) {
+                    aggErrorLogs.push({ index: fileIdx, label: activeFile.name, reason: outcome.error || '翻譯失敗' });
+                }
+                failedTasksList.push({ taskId: state.taskId, name: activeFile.name, failedCount: 1 });
                 showToast(`${activeFile.name} 翻譯失敗: ${outcome.error || '未知錯誤'}`);
             }
         } catch (error) {
@@ -304,6 +327,11 @@ async function _runTranslateFileQueue(fileIndices, isRestartFirst = false) {
                 qItem.status = 'error';
                 qItem.detail = error.message || '失敗';
             }
+            aggFailed += 1;
+            if (aggErrorLogs.length < 200) {
+                aggErrorLogs.push({ index: fileIdx, label: activeFile.name, reason: error.message || '翻譯失敗' });
+            }
+            failedTasksList.push({ taskId: state.taskId, name: activeFile.name, failedCount: 1 });
             showToast(`${activeFile.name} 翻譯失敗: ${error.message}`);
         } finally {
             setStageRunningState('translate', false);
@@ -343,16 +371,36 @@ async function _runTranslateFileQueue(fileIndices, isRestartFirst = false) {
                             <div class="lbl">自動重試</div>
                         </div>
                         <div class="stats-summary-cell">
-                            <div class="num">${totalFailed}</div>
-                            <div class="lbl">待複查段落</div>
+                            <div class="num" style="${totalFailed > 0 ? 'color:var(--accent-danger,#A63232);' : ''}">${totalFailed}</div>
+                            <div class="lbl">失敗／待複查段落</div>
                         </div>
                     </div>
                 </div>
             `;
         }
-        showToast(state.completedBatchTasks.length > 1
-            ? `全部 ${state.completedBatchTasks.length} 卷翻譯完成！`
-            : '翻譯完成');
+        const finalFailCnt = aggFailed || (lastTask.stats && lastTask.stats.failed) || 0;
+        if (typeof updateStageFailurePanel === 'function') {
+            updateStageFailurePanel('translate', {
+                failedCount: finalFailCnt,
+                errorLogs: aggErrorLogs.length > 0 ? aggErrorLogs : ((lastTask.stats && lastTask.stats.error_logs) || []),
+                failedTasks: failedTasksList.length > 0 ? failedTasksList : (finalFailCnt > 0 ? [{ taskId: lastTask.taskId, name: lastTask.title, failedCount: finalFailCnt }] : []),
+                taskId: lastTask.taskId,
+                askPrompt: finalFailCnt > 0
+            });
+        }
+        showToast(finalFailCnt > 0
+            ? `翻譯完成，有 ${finalFailCnt} 項失敗，請查看錯誤日誌並重試`
+            : (state.completedBatchTasks.length > 1
+                ? `全部 ${state.completedBatchTasks.length} 卷翻譯完成！`
+                : '翻譯完成'));
+    } else if (aggFailed > 0 && typeof updateStageFailurePanel === 'function') {
+        updateStageFailurePanel('translate', {
+            failedCount: aggFailed,
+            errorLogs: aggErrorLogs,
+            failedTasks: failedTasksList,
+            askPrompt: true
+        });
+        showToast(`翻譯結束，共有 ${aggFailed} 項失敗，請查看錯誤日誌並重試`);
     }
 }
 
@@ -369,9 +417,12 @@ function pollTranslationProgressAsync(targetTaskId = state.taskId, volPrefix = '
 
                 if (data.status === 'processing' || data.status === 'running' || data.status === 'stopping') {
                     const progressData = data.progress || {};
+                    const st = data.stats || {};
                     const percent = progressData.percent || 0;
                     const processed = progressData.processed || progressData.current || 0;
                     const total = progressData.total || 0;
+                    const failCnt = st.failed ?? progressData.failed ?? 0;
+                    const errLogs = st.error_logs || progressData.error_logs || [];
                     const rawMsg = data.status === 'stopping' ? '正在停止...' : (progressData.message || '翻譯中...');
                     const message = `${volPrefix}${rawMsg}`;
 
@@ -392,8 +443,17 @@ function pollTranslationProgressAsync(targetTaskId = state.taskId, volPrefix = '
                         total,
                         speed,
                         eta,
+                        failed: failCnt,
                         message
                     });
+                    if (failCnt > 0 && typeof updateStageFailurePanel === 'function') {
+                        updateStageFailurePanel('translate', {
+                            failedCount: failCnt,
+                            errorLogs: errLogs,
+                            taskId: targetTaskId,
+                            askPrompt: false
+                        });
+                    }
                 } else if (data.status === 'stopped') {
                     clearInterval(interval);
                     const p = data.progress || {};
@@ -402,25 +462,27 @@ function pollTranslationProgressAsync(targetTaskId = state.taskId, volPrefix = '
                     if (data.result_file) {
                         state.translatedFilePath = data.result_file;
                     }
-                    resolve({ status: 'stopped', done, total, result_file: data.result_file });
+                    resolve({ status: 'stopped', done, total, result_file: data.result_file, stats: data.stats || {} });
                 } else if (data.status === 'completed') {
                     clearInterval(interval);
                     const progTotal = (data.progress && data.progress.total) || 0;
+                    const st = data.stats || {};
                     updateProgressDisplay('translate', {
                         percent: 100,
                         processed: progTotal,
                         total: progTotal,
                         speed: 0,
+                        failed: st.failed || 0,
                         message: `${volPrefix}翻譯完成`
                     });
                     resolve({
                         status: 'completed',
                         result_file: data.result_file,
-                        stats: data.stats || {}
+                        stats: st
                     });
                 } else if (data.status === 'error') {
                     clearInterval(interval);
-                    resolve({ status: 'error', error: data.error || '未知錯誤' });
+                    resolve({ status: 'error', error: data.error || '未知錯誤', stats: data.stats || {} });
                 }
             } catch (error) {
                 clearInterval(interval);
@@ -431,6 +493,9 @@ function pollTranslationProgressAsync(targetTaskId = state.taskId, volPrefix = '
 }
 
 async function pollTranslationProgress() {
+    if (typeof updateStageFailurePanel === 'function') {
+        updateStageFailurePanel('translate', { failedCount: 0 });
+    }
     const outcome = await pollTranslationProgressAsync(state.taskId, '');
     document.getElementById('translateProgress').classList.add('hidden');
     setStageRunningState('translate', false);
@@ -443,6 +508,16 @@ async function pollTranslationProgress() {
             total: outcome.total
         });
         showStageStoppedNotice('translate', outcome.done, outcome.total);
+        const st = outcome.stats || {};
+        if ((st.failed || 0) > 0 && typeof updateStageFailurePanel === 'function') {
+            updateStageFailurePanel('translate', {
+                failedCount: st.failed,
+                errorLogs: st.error_logs || [],
+                failedTasks: [{ taskId: state.taskId, name: '', failedCount: st.failed }],
+                taskId: state.taskId,
+                askPrompt: true
+            });
+        }
         await loadSavedProjects();
         return outcome;
     }
@@ -465,6 +540,7 @@ async function pollTranslationProgress() {
         document.getElementById('translateResult').classList.remove('hidden');
         _updateTranslateResultButtons();
         const statsContainer = document.getElementById('translateStatsContainer');
+        const failCnt = (outcome.stats && outcome.stats.failed) || 0;
         if (statsContainer && outcome.stats) {
             statsContainer.innerHTML = `
                 <div class="stats-summary-card">
@@ -479,18 +555,37 @@ async function pollTranslationProgress() {
                             <div class="lbl">自動重試</div>
                         </div>
                         <div class="stats-summary-cell">
-                            <div class="num">${outcome.stats.failed || 0}</div>
-                            <div class="lbl">待複查段落</div>
+                            <div class="num" style="${failCnt > 0 ? 'color:var(--accent-danger,#A63232);' : ''}">${failCnt}</div>
+                            <div class="lbl">失敗／待複查段落</div>
                         </div>
                     </div>
                 </div>
             `;
         }
+        if (typeof updateStageFailurePanel === 'function') {
+            updateStageFailurePanel('translate', {
+                failedCount: failCnt,
+                errorLogs: (outcome.stats && outcome.stats.error_logs) || [],
+                failedTasks: failCnt > 0 ? [{ taskId: state.taskId, name: '', failedCount: failCnt }] : [],
+                taskId: state.taskId,
+                askPrompt: failCnt > 0
+            });
+        }
         await loadSavedProjects();
-        showToast('翻譯完成');
+        showToast(failCnt > 0 ? `翻譯完成，但有 ${failCnt} 段失敗，請查看錯誤日誌並重試` : '翻譯完成');
         return outcome;
     }
-    showToast('翻譯失敗: ' + (outcome.error || '未知錯誤'));
+    const errMsg = outcome.error || '未知錯誤';
+    if (typeof updateStageFailurePanel === 'function') {
+        updateStageFailurePanel('translate', {
+            failedCount: 1,
+            errorLogs: [{ index: 0, label: '翻譯任務', reason: errMsg }],
+            failedTasks: [{ taskId: state.taskId, name: '', failedCount: 1 }],
+            taskId: state.taskId,
+            askPrompt: true
+        });
+    }
+    showToast('翻譯失敗: ' + errMsg);
     await loadSavedProjects();
     return outcome;
 }

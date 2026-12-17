@@ -465,6 +465,15 @@ class GlossaryReviewEngine:
         pending_batches = [b for b in pending_batches if b]
 
         state_lock = threading.Lock()
+        failed_errors: Dict[int, Dict[str, str]] = {}
+        if isinstance(checkpoint_out, dict):
+            for k, v in (checkpoint_out.get('failed_errors') or {}).items():
+                try:
+                    idx_k = int(k)
+                    if idx_k not in completed_set and isinstance(v, dict):
+                        failed_errors[idx_k] = v
+                except (TypeError, ValueError):
+                    pass
 
         def _commit_batch(pending_pairs, batch_results):
             by_source: Dict[str, Dict] = {}
@@ -493,29 +502,46 @@ class GlossaryReviewEngine:
                     reviewed_term = self._merge_ai_result(original_term, ai_result, output_language=lang)
                     reviewed_by_idx[idx] = reviewed_term
 
-                    if self._has_modification(original_term, reviewed_term):
-                        modifications.append({
-                            'src': original_term.get('src', ''),
-                            'original_dst': original_term.get('dst', ''),
-                            'reviewed_dst': reviewed_term.get('dst', ''),
-                            'original_info': original_term.get('info', ''),
-                            'reviewed_info': reviewed_term.get('info', ''),
-                            'action': reviewed_term.get('review_action', 'modify'),
-                            'reason': reviewed_term.get('review_reason', '') or ai_result.get('reason') or ai_result.get('justification', ''),
-                            'should_delete': reviewed_term.get('review_action') == 'drop',
-                            'round': 1
-                        })
-
-                    completed_set.add(idx)
+                    if ai_result.get('review_failed'):
+                        failed_errors[idx] = {
+                            'src': src_key,
+                            'reason': str(ai_result.get('error') or '校對批次失敗'),
+                        }
+                    else:
+                        failed_errors.pop(idx, None)
+                        completed_set.add(idx)
+                        if self._has_modification(original_term, reviewed_term):
+                            modifications.append({
+                                'src': original_term.get('src', ''),
+                                'original_dst': original_term.get('dst', ''),
+                                'reviewed_dst': reviewed_term.get('dst', ''),
+                                'original_info': original_term.get('info', ''),
+                                'reviewed_info': reviewed_term.get('info', ''),
+                                'action': reviewed_term.get('review_action', 'modify'),
+                                'reason': reviewed_term.get('review_reason', '') or ai_result.get('reason') or ai_result.get('justification', ''),
+                                'should_delete': reviewed_term.get('review_action') == 'drop',
+                                'round': 1
+                            })
 
                 ordered_so_far = [reviewed_by_idx[i] for i in range(total) if i in reviewed_by_idx]
+                err_logs = [
+                    {
+                        'index': i,
+                        'label': failed_errors[i].get('src') or f'術語 #{i + 1}',
+                        'reason': failed_errors[i].get('reason') or '校對批次失敗',
+                    }
+                    for i in sorted(failed_errors.keys())[:200]
+                ]
                 if checkpoint_out is not None:
                     checkpoint_out['reviewed_indices'] = sorted(completed_set)
                     checkpoint_out['reviewed_terms'] = ordered_so_far
                     checkpoint_out['modifications'] = list(modifications)
                     checkpoint_out['total'] = total
+                    checkpoint_out['failed_indices'] = sorted(failed_errors.keys())
+                    checkpoint_out['failed_errors'] = {str(k): v for k, v in sorted(failed_errors.items())}
                 done_now = len(completed_set)
                 fixed_now = len(modifications)
+                fail_now = len(failed_errors)
 
             if callback:
                 callback({
@@ -523,6 +549,8 @@ class GlossaryReviewEngine:
                     'total': total,
                     'percent': int((done_now / total) * 100) if total else 100,
                     'fixed': fixed_now,
+                    'failed': fail_now,
+                    'error_logs': err_logs,
                     'message': f'第一輪校對 {done_now}/{total}'
                 })
 
@@ -808,13 +836,16 @@ class GlossaryReviewEngine:
                 break
 
         sample_srcs = [t.get('src', '') for t in batch[:3]]
-        print(f"  ❌ 術語校對批次失敗 (round={round_num}, size={len(batch)}, sample={sample_srcs}): {last_err}")
+        err_msg = str(last_err or '校對批次失敗')
+        print(f"  ❌ 術語校對批次失敗 (round={round_num}, size={len(batch)}, sample={sample_srcs}): {err_msg}")
         return [{
             'source': t.get('src', ''),
             'original_translation': t.get('dst', ''),
             'translation': t.get('dst', ''),
             'action': 'keep',
             'reason': '',
+            'review_failed': True,
+            'error': err_msg,
         } for t in batch]
 
     def _build_review_prompt(self, batch: List[Dict], novel_background: str,

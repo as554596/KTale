@@ -271,13 +271,18 @@ def _start_translation_job(
                 return
 
             if user_uid:
+                stats_for_db = dict(tasks[task_id].get('stats') or {})
+                if isinstance(stats_for_db.get('failed_nodes'), list) and len(stats_for_db['failed_nodes']) > 500:
+                    stats_for_db['failed_nodes'] = stats_for_db['failed_nodes'][:500]
+                if isinstance(stats_for_db.get('error_logs'), list) and len(stats_for_db['error_logs']) > 200:
+                    stats_for_db['error_logs'] = stats_for_db['error_logs'][:200]
                 db.update_project(
                     project_id,
                     user_uid=user_uid,
                     status='completed',
                     meta={
                         'result_file': output_path,
-                        'stats': tasks[task_id].get('stats', {}),
+                        'stats': stats_for_db,
                     },
                 )
             tasks[task_id]['result_file'] = output_path
@@ -681,3 +686,251 @@ def resume_task(task_id):
     """Resume a stopped task from its saved checkpoint across any stage."""
     data = request.get_json(silent=True) or {}
     return _resume_in_memory_or_project_task(task_id, data)
+
+
+@translate_bp.route('/api/tasks/<task_id>/retry-failed', methods=['POST'])
+@rate_limit
+def retry_failed_task(task_id):
+    """Retry ONLY failed batches/paragraphs for extract, review, or translate tasks."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import json
+    from app_state import _build_openai_client
+
+    data = request.get_json(silent=True) or {}
+    caller_uid = g.current_user['uid'] if g.current_user else None
+
+    task = tasks.get(task_id)
+    if task is not None:
+        owner = task.get('user_uid')
+        if owner is not None:
+            if not caller_uid:
+                return jsonify({'ok': False, 'status': 'error', 'error': 'Unauthorized'}), 401
+            if owner != caller_uid:
+                return jsonify({'ok': False, 'status': 'error', 'error': '無權重試該任務'}), 403
+
+        stage = task.get('stage') or 'translate'
+        if stage in ('extract', 'review'):
+            return _resume_in_memory_or_project_task(task_id, data)
+
+        params = task.get('params') or {}
+        file_type = params.get('file_type') or task.get('file_type') or 'txt'
+        use_smart = params.get('use_smart_translator', True)
+        if file_type != 'epub' and use_smart:
+            return _resume_in_memory_or_project_task(task_id, data)
+
+        file_path = params.get('file_path') or task.get('file_path')
+        output_path = task.get('result_file')
+        project_id = task.get('project_id')
+        glossary = params.get('glossary') or []
+        prev_stats = dict(task.get('stats') or {})
+        custom_prompt = _resolve_prompt(data, user_uid=caller_uid, category='translation') or params.get('custom_prompt', '')
+        max_workers = clamp_concurrency(data.get('max_workers', params.get('max_workers', 10)), default=10)
+        batch_size = max(1, int(data.get('batch_size', params.get('batch_size', 15)) or 15))
+        eff_lang = normalize_output_language(
+            data.get('output_language') or params.get('output_language') or params.get('target_lang') or 'zh-HK'
+        )
+        source_lang = params.get('source_lang', 'ko')
+    else:
+        ownership = db.check_project_ownership(task_id, caller_uid or '')
+        if ownership == 'not_found':
+            return jsonify({'ok': False, 'status': 'error', 'error': '任務不存在'}), 404
+        if ownership == 'forbidden':
+            return jsonify({'ok': False, 'status': 'error', 'error': '無權重試該任務'}), 403
+        project = db.get_project(task_id, user_uid=caller_uid)
+        meta = (project or {}).get('meta') or {}
+        file_type = (project or {}).get('file_type') or 'txt'
+        use_smart = meta.get('use_smart_translator', True)
+        if file_type != 'epub' and use_smart:
+            return _resume_in_memory_or_project_task(task_id, data)
+        file_path = meta.get('file_path')
+        output_path = meta.get('result_file')
+        project_id = task_id
+        glossary = db.to_translator_glossary(db.get_glossary(caller_uid, task_id))
+        prev_stats = dict(meta.get('stats') or {})
+        custom_prompt = _resolve_prompt(data, user_uid=caller_uid, category='translation') or meta.get('custom_prompt', '')
+        max_workers = clamp_concurrency(data.get('max_workers', meta.get('max_workers', 10)), default=10)
+        batch_size = max(1, int(data.get('batch_size', meta.get('batch_size', 15)) or 15))
+        eff_lang = normalize_output_language(
+            data.get('output_language') or meta.get('output_language') or (project or {}).get('target_lang', 'zh-HK')
+        )
+        source_lang = (project or {}).get('source_lang', 'ko')
+
+    api_key, base_url, model = _resolve_llm_config(data, user_uid=caller_uid, role='translate')
+    if not api_key:
+        err = 'API key required in guest mode' if not caller_uid else '需要 API Key'
+        return jsonify({'ok': False, 'status': 'error', 'error': err}), 400
+
+    # EPUB selective retry: gather failed nodes from stats or quality report
+    retry_items = []
+    seen_node_keys = set()
+    for fn in (prev_stats.get('failed_nodes') or []):
+        if not isinstance(fn, dict) or not fn.get('original'):
+            continue
+        key = (fn.get('file') or '', int(fn.get('index', 0)))
+        if key not in seen_node_keys:
+            seen_node_keys.add(key)
+            retry_items.append({
+                'index': int(fn.get('index', 0)),
+                'node_index': int(fn.get('node_index', fn.get('index', 0))),
+                'file': fn.get('file') or '',
+                'type': fn.get('type') or 'p',
+                'original': fn.get('original', ''),
+            })
+
+    if not retry_items and output_path:
+        report_path = _resolve_existing_report_path(output_path, file_path or '')
+        if report_path and os.path.exists(report_path):
+            try:
+                with open(report_path, 'r', encoding='utf-8') as rf:
+                    rep = json.load(rf)
+                for p in (rep.get('all_paragraphs') or rep.get('low_quality_paragraphs') or []):
+                    types = p.get('issue_types') or []
+                    if any(t in ('untranslated', 'hangul_leak', 'empty', 'anomaly') for t in types):
+                        orig = p.get('original') or p.get('source_text') or ''
+                        if orig:
+                            nidx = int(p.get('node_index', p.get('index', 0)))
+                            key = (p.get('chapter_href') or '', nidx)
+                            if key not in seen_node_keys:
+                                seen_node_keys.add(key)
+                                retry_items.append({
+                                    'index': int(p.get('index', 0)),
+                                    'node_index': nidx,
+                                    'file': p.get('chapter_href') or '',
+                                    'type': 'p',
+                                    'original': orig,
+                                })
+            except Exception:
+                pass
+
+    if not retry_items or not output_path or not os.path.exists(output_path):
+        return jsonify({'ok': False, 'status': 'error', 'error': '沒有可重試的失敗項目（或找不到輸出 EPUB）'}), 400
+
+    cancel_event = threading.Event()
+    tasks[task_id] = {
+        **(task or {}),
+        'stage': 'translate',
+        'user_uid': caller_uid,
+        'status': 'running',
+        'cancel_event': cancel_event,
+        'project_id': project_id if caller_uid else None,
+        'file_path': file_path,
+        'file_type': file_type,
+        'result_file': output_path,
+        'error': None,
+        'progress': {
+            'current': 0,
+            'processed': 0,
+            'total': len(retry_items),
+            'percent': 0,
+            'message': f'重試失敗項目 (0/{len(retry_items)})...',
+        },
+        'stats': prev_stats,
+    }
+
+    def _run_epub_retry_failed():
+        try:
+            from translator import _translate_batch_with_status
+            from smart_translator import apply_epub_quality_edits
+
+            client = _build_openai_client(api_key, base_url, max_concurrency=max_workers)
+            glossary_dict = {t['src']: t['dst'] for t in glossary if t.get('dst')}
+            batches = [
+                retry_items[i:i + batch_size]
+                for i in range(0, len(retry_items), batch_size)
+            ]
+            edits = []
+            still_failed_nodes = []
+            still_failed_logs = []
+            retried_extra = 0
+            done_cnt = 0
+            state_lock = threading.Lock()
+
+            def _do_batch(batch):
+                if cancel_event.is_set():
+                    return batch, [it['original'] for it in batch], '已手動停止', 0
+                texts = [it['original'] for it in batch]
+                trans_texts, err_msg, r_cnt = _translate_batch_with_status(
+                    client, model, texts, glossary_dict, custom_prompt, should_stop=cancel_event.is_set
+                )
+                return batch, trans_texts, err_msg, r_cnt
+
+            pool_size = min(max_workers, max(1, len(batches)))
+            with ThreadPoolExecutor(max_workers=pool_size) as ex:
+                futures = [ex.submit(_do_batch, b) for b in batches]
+                for fut in as_completed(futures):
+                    batch, trans_texts, err_msg, r_cnt = fut.result()
+                    with state_lock:
+                        done_cnt += len(batch)
+                        retried_extra += r_cnt
+                        if err_msg:
+                            first_i = batch[0]['index']
+                            last_i = batch[-1]['index']
+                            lbl = f"節點 #{first_i + 1}" if len(batch) == 1 else f"節點 #{first_i + 1}–#{last_i + 1} ({len(batch)} 段)"
+                            if len(still_failed_logs) < 200:
+                                still_failed_logs.append({'index': first_i, 'label': lbl, 'reason': err_msg})
+                            for it in batch:
+                                if len(still_failed_nodes) < 500:
+                                    still_failed_nodes.append({**it, 'reason': err_msg})
+                        else:
+                            for it, t_text in zip(batch, trans_texts):
+                                edits.append({
+                                    'index': it['index'],
+                                    'node_index': it.get('node_index', it['index']),
+                                    'chapter_href': it.get('file') or '',
+                                    'translated_text': t_text,
+                                    'text': t_text,
+                                })
+                        tasks[task_id]['progress'] = {
+                            'current': done_cnt,
+                            'processed': done_cnt,
+                            'total': len(retry_items),
+                            'percent': int((done_cnt / len(retry_items)) * 100) if retry_items else 100,
+                            'message': f'重試失敗項目 ({done_cnt}/{len(retry_items)})...',
+                        }
+
+            if edits:
+                apply_epub_quality_edits(output_path, edits)
+            if file_path and os.path.exists(file_path):
+                _maybe_generate_epub_report(
+                    file_path, output_path, glossary=glossary, stats=prev_stats,
+                    source_lang=source_lang, target_lang=eff_lang,
+                )
+
+            new_stats = {
+                'total_paragraphs': prev_stats.get('total_paragraphs') or len(retry_items),
+                'translated': (prev_stats.get('translated') or 0) + len(edits),
+                'retried': (prev_stats.get('retried') or 0) + len(edits) + retried_extra,
+                'failed': len(still_failed_nodes),
+                'error_logs': still_failed_logs,
+                'failed_nodes': still_failed_nodes,
+            }
+            tasks[task_id]['stats'] = new_stats
+            tasks[task_id]['status'] = 'stopped' if cancel_event.is_set() else 'completed'
+            tasks[task_id]['progress'] = {
+                'current': len(retry_items),
+                'processed': len(retry_items),
+                'total': len(retry_items),
+                'percent': 100,
+                'message': f'失敗項目重試完成（成功 {len(edits)}，仍失敗 {len(still_failed_nodes)}）',
+            }
+            if caller_uid and project_id:
+                db.update_project(
+                    project_id,
+                    user_uid=caller_uid,
+                    status=tasks[task_id]['status'],
+                    meta={'result_file': output_path, 'stats': new_stats},
+                )
+        except Exception as exc:
+            tasks[task_id]['status'] = 'error'
+            tasks[task_id]['error'] = str(exc)
+
+    t = threading.Thread(target=_run_epub_retry_failed, daemon=True)
+    t.start()
+    return jsonify({
+        'ok': True,
+        'status': 'running',
+        'task_id': task_id,
+        'project_id': project_id,
+        'retry_count': len(retry_items),
+        'progress': tasks[task_id].get('progress', {}),
+    })

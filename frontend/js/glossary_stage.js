@@ -35,6 +35,9 @@ async function extractGlossary() {
     progress.classList.remove('hidden');
     result.classList.add('hidden');
     clearStageResumeState('extract');
+    if (typeof updateStageFailurePanel === 'function') {
+        updateStageFailurePanel('extract', { failedCount: 0 });
+    }
     const controller = new AbortController();
     state.activeTasks.extract = { taskId: null, controller };
     setStageRunningState('extract', true);
@@ -118,17 +121,27 @@ async function pollExtractProgress(taskId) {
 
                 if (data.status === 'processing' || data.status === 'running' || data.status === 'stopping') {
                     const p = data.progress || {};
+                    const st = data.stats || {};
+                    const failCnt = p.failed ?? st.failed ?? 0;
+                    const errLogs = p.error_logs || st.error_logs || [];
                     updateProgressDisplay('extract', {
                         percent: p.percent || 0,
                         processed: p.current || 0,
                         total: p.total || 0,
                         found: p.found,
+                        failed: failCnt,
                         elapsed: Date.now() - startTime,
                         message: data.status === 'stopping' ? '正在停止...' : (p.message || '提取中...')
                     });
+                    if (failCnt > 0 && typeof updateStageFailurePanel === 'function') {
+                        updateStageFailurePanel('extract', { failedCount: failCnt, errorLogs: errLogs, taskId, askPrompt: false });
+                    }
                 } else if (data.status === 'stopped') {
                     clearInterval(interval);
                     const p = data.progress || {};
+                    const st = data.stats || {};
+                    const failCnt = p.failed ?? st.failed ?? 0;
+                    const errLogs = p.error_logs || st.error_logs || [];
                     const partialTerms = Array.isArray(data.result) ? data.result : [];
                     if (partialTerms.length > 0) {
                         state.glossary = partialTerms;
@@ -146,10 +159,17 @@ async function pollExtractProgress(taskId) {
                     btn.disabled = false;
                     progress.classList.add('hidden');
                     showStageStoppedNotice('extract', p.current || 0, p.total || 0);
+                    if (typeof updateStageFailurePanel === 'function') {
+                        updateStageFailurePanel('extract', { failedCount: failCnt, errorLogs: errLogs, taskId, askPrompt: failCnt > 0 });
+                    }
                     resolve();
                 } else if (data.status === 'completed') {
                     clearInterval(interval);
                     clearStageResumeState('extract');
+                    const p = data.progress || {};
+                    const st = data.stats || {};
+                    const failCnt = p.failed ?? st.failed ?? 0;
+                    const errLogs = p.error_logs || st.error_logs || [];
                     state.glossary = data.result || [];
                     state.glossaryReviewSummary = null;
                     if (state.glossaryUI) state.glossaryUI.selectedCategory = '';
@@ -161,7 +181,8 @@ async function pollExtractProgress(taskId) {
                         processed: state.glossary.length,
                         total: state.glossary.length,
                         found: state.glossary.length,
-                        message: '提取完成'
+                        failed: failCnt,
+                        message: failCnt > 0 ? `提取完成（${failCnt} 批失敗）` : '提取完成'
                     });
 
                     if (state.glossary.length === 0) {
@@ -174,9 +195,14 @@ async function pollExtractProgress(taskId) {
                     } else {
                         renderGlossaryList();
                         result.classList.remove('hidden');
-                        showToast(`提取到 ${state.glossary.length} 個術語`);
+                        showToast(failCnt > 0
+                            ? `提取到 ${state.glossary.length} 個術語，但有 ${failCnt} 批失敗，請檢查錯誤日誌並重試`
+                            : `提取到 ${state.glossary.length} 個術語`);
                     }
 
+                    if (typeof updateStageFailurePanel === 'function') {
+                        updateStageFailurePanel('extract', { failedCount: failCnt, errorLogs: errLogs, taskId, askPrompt: failCnt > 0 });
+                    }
                     setGlossaryDirty(false);
                     syncGlossaryReviewState({ showResult: state.glossary.length > 0 });
                     setStageRunningState('extract', false);
@@ -185,8 +211,17 @@ async function pollExtractProgress(taskId) {
                     resolve();
                 } else if (data.status === 'error') {
                     clearInterval(interval);
-                    showToast('提取失敗: ' + (data.error || '未知錯誤'));
-                    updateProgressDisplay('extract', { percent: 0, message: data.error || '未知錯誤' });
+                    const errMsg = data.error || '未知錯誤';
+                    showToast('提取失敗: ' + errMsg);
+                    updateProgressDisplay('extract', { percent: 0, failed: 1, message: errMsg });
+                    if (typeof updateStageFailurePanel === 'function') {
+                        updateStageFailurePanel('extract', {
+                            failedCount: 1,
+                            errorLogs: [{ index: 0, label: '提取任務', reason: errMsg }],
+                            taskId,
+                            askPrompt: true
+                        });
+                    }
                     setStageRunningState('extract', false);
                     btn.disabled = false;
                     setTimeout(() => progress.classList.add('hidden'), 2000);
@@ -439,6 +474,9 @@ async function reviewGlossary() {
     progress.classList.remove('hidden');
     result.classList.add('hidden');
     clearStageResumeState('review');
+    if (typeof updateStageFailurePanel === 'function') {
+        updateStageFailurePanel('review', { failedCount: 0 });
+    }
     const controller = new AbortController();
     state.activeTasks.review = { taskId: null, controller };
     setStageRunningState('review', true);
@@ -521,17 +559,28 @@ async function pollReviewProgress(taskId, totalTerms) {
 
                 if (data.status === 'processing' || data.status === 'running' || data.status === 'stopping') {
                     const p = data.progress || {};
+                    const st = data.stats || {};
+                    const failCnt = p.failed ?? st.failed ?? 0;
+                    const errLogs = p.error_logs || st.error_logs || [];
                     updateProgressDisplay('review', {
                         percent: p.percent || 0,
                         processed: p.current || 0,
                         total: p.total || totalTerms,
+                        fixed: p.fixed,
+                        failed: failCnt,
                         elapsed: Date.now() - startTime,
                         message: data.status === 'stopping' ? '正在停止...' : (p.message || '校對中...')
                     });
+                    if (failCnt > 0 && typeof updateStageFailurePanel === 'function') {
+                        updateStageFailurePanel('review', { failedCount: failCnt, errorLogs: errLogs, taskId, askPrompt: false });
+                    }
                 } else if (data.status === 'stopped') {
                     clearInterval(interval);
                     const p = data.progress || {};
+                    const st = data.stats || {};
                     const partialResult = data.result || {};
+                    const failCnt = partialResult.failed_count ?? p.failed ?? st.failed ?? 0;
+                    const errLogs = partialResult.error_logs || p.error_logs || st.error_logs || [];
                     if (Array.isArray(partialResult.glossary) && partialResult.glossary.length > 0) {
                         state.glossary = partialResult.glossary;
                         state.glossaryReviewSummary = {
@@ -551,11 +600,18 @@ async function pollReviewProgress(taskId, totalTerms) {
                     btn.disabled = false;
                     progress.classList.add('hidden');
                     showStageStoppedNotice('review', p.current || 0, p.total || totalTerms);
+                    if (typeof updateStageFailurePanel === 'function') {
+                        updateStageFailurePanel('review', { failedCount: failCnt, errorLogs: errLogs, taskId, askPrompt: failCnt > 0 });
+                    }
                     resolve();
                 } else if (data.status === 'completed') {
                     clearInterval(interval);
                     clearStageResumeState('review');
+                    const p = data.progress || {};
+                    const st = data.stats || {};
                     const reviewResult = data.result || {};
+                    const failCnt = reviewResult.failed_count ?? p.failed ?? st.failed ?? 0;
+                    const errLogs = reviewResult.error_logs || p.error_logs || st.error_logs || [];
                     state.glossary = reviewResult.glossary || [];
                     state.glossaryReviewSummary = {
                         kept_count: reviewResult.kept_count ?? state.glossary.filter(t => (t.review_action || 'keep') === 'keep').length,
@@ -569,12 +625,18 @@ async function pollReviewProgress(taskId, totalTerms) {
                         processed: totalTerms,
                         total: totalTerms,
                         fixed: (state.glossaryReviewSummary.modified_count || 0) + (state.glossaryReviewSummary.drop_suggested_count || 0),
-                        message: '校對完成'
+                        failed: failCnt,
+                        message: failCnt > 0 ? `校對完成（${failCnt} 個失敗）` : '校對完成'
                     });
 
                     setGlossaryDirty(false);
                     syncGlossaryReviewState({ showResult: true });
-                    showToast(`校對完成：保留 ${state.glossaryReviewSummary.kept_count}、已優化 ${state.glossaryReviewSummary.modified_count}、建議移除 ${state.glossaryReviewSummary.drop_suggested_count}`);
+                    if (typeof updateStageFailurePanel === 'function') {
+                        updateStageFailurePanel('review', { failedCount: failCnt, errorLogs: errLogs, taskId, askPrompt: failCnt > 0 });
+                    }
+                    showToast(failCnt > 0
+                        ? `校對完成，但有 ${failCnt} 個術語失敗，請查看錯誤日誌並重試`
+                        : `校對完成：保留 ${state.glossaryReviewSummary.kept_count}、已優化 ${state.glossaryReviewSummary.modified_count}、建議移除 ${state.glossaryReviewSummary.drop_suggested_count}`);
 
                     setStageRunningState('review', false);
                     btn.disabled = false;
@@ -582,8 +644,17 @@ async function pollReviewProgress(taskId, totalTerms) {
                     resolve();
                 } else if (data.status === 'error') {
                     clearInterval(interval);
-                    showToast('校對失敗: ' + (data.error || '未知錯誤'));
-                    updateProgressDisplay('review', { percent: 0, message: data.error || '未知錯誤' });
+                    const errMsg = data.error || '未知錯誤';
+                    showToast('校對失敗: ' + errMsg);
+                    updateProgressDisplay('review', { percent: 0, failed: 1, message: errMsg });
+                    if (typeof updateStageFailurePanel === 'function') {
+                        updateStageFailurePanel('review', {
+                            failedCount: 1,
+                            errorLogs: [{ index: 0, label: '校對任務', reason: errMsg }],
+                            taskId,
+                            askPrompt: true
+                        });
+                    }
                     result.classList.remove('hidden');
                     setStageRunningState('review', false);
                     btn.disabled = false;

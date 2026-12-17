@@ -267,6 +267,7 @@ class SmartTranslator:
             "translated": 0,
             "retried": 0,
             "failed": 0,
+            "error_logs": [],
             "total_tokens": 0,
             "glossary_filtered_count": 0,  # New: number of glossary filter passes
             "resumed_from_cache": 0
@@ -461,7 +462,10 @@ class SmartTranslator:
                     done_now = min(total_paras, completed_para_count)
                 with self._stats_lock:
                     self.stats["translated"] = done_now
-                    stats_snapshot = self.stats.copy()
+                    stats_snapshot = {
+                        **self.stats,
+                        "error_logs": list(self.stats.get("error_logs") or []),
+                    }
                 if callback:
                     callback({
                         "current": done_now,
@@ -541,7 +545,10 @@ class SmartTranslator:
                 done_now = len(results)
                 with self._stats_lock:
                     self.stats["translated"] = done_now
-                    stats_snapshot = self.stats.copy()
+                    stats_snapshot = {
+                        **self.stats,
+                        "error_logs": list(self.stats.get("error_logs") or []),
+                    }
                 callback({
                     "current": done_now,
                     "processed": done_now,
@@ -613,8 +620,20 @@ class SmartTranslator:
 
         # If issues remain, flag them but stop retrying
         if issues:
+            issue_set = set(issues)
+            by_idx = {item.get("index"): item for item in translated if isinstance(item, dict)}
             with self._stats_lock:
                 self.stats["failed"] += len(issues)
+                logs = self.stats.setdefault("error_logs", [])
+                for idx in sorted(issue_set):
+                    if len(logs) >= 200:
+                        break
+                    it = by_idx.get(idx) or {}
+                    logs.append({
+                        "index": idx,
+                        "label": f"段落 #{idx + 1}",
+                        "reason": str(it.get("error") or "品質檢查未通過／殘留原文"),
+                    })
             print(f"  ❌ {len(issues)} 段質量仍不理想")
 
         return translated

@@ -812,5 +812,8 @@ function updateProgressDisplay(type, data) {
     if (type === 'translate' && data.speed !== undefined && document.getElementById('translateSpeed')) {
         document.getElementById('translateSpeed').textContent = `${data.speed.toFixed(1)} 段/秒`;
     }
+    if (data.failed !== undefined && document.getElementById(`${type}Failed`)) {
+        document.getElementById(`${type}Failed`).textContent = data.failed;
+    }
 }
 

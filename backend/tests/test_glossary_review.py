@@ -847,3 +847,110 @@ def test_review_batch_retries_truncated_json_tiers_and_round2_entities(monkeypat
     assert by_src['태풍그룹']['dst'] == '太風集團'
     assert by_src['사과']['dst'] == '蘋果'
 
+
+def test_extract_and_review_failure_logs_and_selective_retry(monkeypatch):
+    from types import SimpleNamespace
+    from glossary_extractor_llm import GlossaryExtractor
+    from glossary_review_engine import GlossaryReviewEngine
+
+    # 1. Stage 02 extract tracks failed chunk errors & skips completed chunks on retry
+    extract_calls = []
+
+    class ExtractCompletions:
+        def __init__(self, fail_second=True):
+            self.fail_second = fail_second
+
+        def create(self, **kwargs):
+            prompt = kwargs['messages'][0]['content']
+            extract_calls.append(prompt)
+            if self.fail_second and 'FAIL_CHUNK' in prompt:
+                raise RuntimeError('HTTP 429 rate limit exceeded')
+            term = '강태호' if '강태호' in prompt else '백련문'
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps([
+                    {'src': term, 'dst': '姜泰浩' if term == '강태호' else '白蓮門', 'info': '人名', 'contexts': [term]}
+                ], ensure_ascii=False)))]
+            )
+
+    ext = GlossaryExtractor(api_key='sk-test', base_url='https://api.deepseek.com', model='deepseek-chat')
+    ext.client = SimpleNamespace(chat=SimpleNamespace(completions=ExtractCompletions(fail_second=True)))
+    ckpt_ext = {}
+    prog_events = []
+    ext.extract_from_text_chunks(
+        ['강태호 등장', 'FAIL_CHUNK 백련문 등장'],
+        callback=prog_events.append,
+        checkpoint_out=ckpt_ext,
+        concurrency=1,
+    )
+    assert ckpt_ext['completed_indices'] == [0]
+    assert ckpt_ext['failed_indices'] == [1]
+    assert '429' in ckpt_ext['failed_errors']['1']
+    assert any(ev.get('failed') == 1 and ev.get('error_logs') for ev in prog_events)
+
+    # Retry only chunk 1
+    extract_calls.clear()
+    ext.client = SimpleNamespace(chat=SimpleNamespace(completions=ExtractCompletions(fail_second=False)))
+    res_retry = ext.extract_from_text_chunks(
+        ['강태호 등장', 'FAIL_CHUNK 백련문 등장'],
+        skip_indices=ckpt_ext['completed_indices'],
+        initial_candidates=ckpt_ext['raw_candidates'],
+        checkpoint_out=ckpt_ext,
+        concurrency=1,
+    )
+    assert len(extract_calls) == 1
+    assert 'FAIL_CHUNK' in extract_calls[0]
+    assert ckpt_ext['failed_indices'] == []
+    assert {t['src'] for t in res_retry} == {'강태호', '백련문'}
+
+    # 2. Stage 03 review keeps failed terms out of reviewed_indices and logs reasons
+    monkeypatch.setattr('glossary_review_engine.time.sleep', lambda _s: None)
+    review_calls = []
+
+    class ReviewCompletions:
+        def __init__(self, fail_second=True):
+            self.fail_second = fail_second
+
+        def create(self, **kwargs):
+            user_msg = kwargs['messages'][1]['content']
+            review_calls.append(user_msg)
+            if self.fail_second and '실패용어' in user_msg:
+                raise RuntimeError('HTTP 502 bad gateway')
+            src = '성공용어' if '성공용어' in user_msg else '실패용어'
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps([
+                    {'source': src, 'translation': f'{src}譯', 'action': 'modify', 'reason': 'ok'}
+                ], ensure_ascii=False)))]
+            )
+
+    eng = GlossaryReviewEngine(
+        client=SimpleNamespace(base_url='https://api.deepseek.com', chat=SimpleNamespace(completions=ReviewCompletions(fail_second=True))),
+        model='deepseek-chat',
+    )
+    ckpt_rev = {}
+    rev_events = []
+    terms = [{'src': '성공용어', 'dst': '成功用語'}, {'src': '실패용어', 'dst': '失敗用語'}]
+    eng.first_round_review(terms, 'bg', callback=rev_events.append, checkpoint_out=ckpt_rev, batch_size=1, concurrency=1)
+    assert ckpt_rev['reviewed_indices'] == [0]
+    assert ckpt_rev['failed_indices'] == [1]
+    assert '502' in ckpt_rev['failed_errors']['1']['reason']
+    assert rev_events[-1]['failed'] == 1
+    assert rev_events[-1]['error_logs'][0]['label'] == '실패용어'
+
+    # Retry only failed index 1
+    review_calls.clear()
+    eng.client = SimpleNamespace(base_url='https://api.deepseek.com', chat=SimpleNamespace(completions=ReviewCompletions(fail_second=False)))
+    final_rev, _ = eng.first_round_review(
+        terms,
+        'bg',
+        skip_indices=ckpt_rev['reviewed_indices'],
+        initial_reviewed=ckpt_rev['reviewed_terms'],
+        initial_modifications=ckpt_rev['modifications'],
+        checkpoint_out=ckpt_rev,
+        batch_size=1,
+        concurrency=1,
+    )
+    assert len(review_calls) == 1
+    assert '실패용어' in review_calls[0]
+    assert ckpt_rev['failed_indices'] == []
+    assert any(t['src'] == '실패용어' and t['dst'] == '실패용어譯' for t in final_rev)
+

@@ -93,6 +93,15 @@ class GlossaryExtractor:
 
         all_candidates = list(initial_candidates or [])
         completed_set = set(skip_indices or [])
+        failed_errors: Dict[int, str] = {}
+        if isinstance(checkpoint_out, dict):
+            for k, v in (checkpoint_out.get('failed_errors') or {}).items():
+                try:
+                    idx_k = int(k)
+                    if idx_k not in completed_set:
+                        failed_errors[idx_k] = str(v)
+                except (TypeError, ValueError):
+                    pass
         total_chunks = len(text_chunks)
         self.stopped = False
         self.completed_chunk_indices = sorted(completed_set)
@@ -102,21 +111,38 @@ class GlossaryExtractor:
         except (TypeError, ValueError):
             workers = 1
 
+        def _sync_checkpoint_failures():
+            if checkpoint_out is not None:
+                checkpoint_out['failed_indices'] = sorted(failed_errors.keys())
+                checkpoint_out['failed_errors'] = {str(k): v for k, v in sorted(failed_errors.items())}
+
+        def _snapshot_error_logs():
+            return [
+                {'index': idx, 'label': f'第 {idx + 1} 批文本', 'reason': str(failed_errors[idx])}
+                for idx in sorted(failed_errors.keys())[:200]
+            ]
+
         if checkpoint_out is not None:
             checkpoint_out['completed_indices'] = list(self.completed_chunk_indices)
             checkpoint_out['raw_candidates'] = list(all_candidates)
             checkpoint_out['total_chunks'] = total_chunks
+            _sync_checkpoint_failures()
 
         state_lock = threading.Lock()
 
         def _emit_progress(done_count, found_count, pct_override=None):
             if callback:
                 pct = pct_override if pct_override is not None else (int((done_count / total_chunks) * 100) if total_chunks else 0)
+                with state_lock:
+                    fail_cnt = len(failed_errors)
+                    err_logs = _snapshot_error_logs() if fail_cnt else []
                 callback({
                     'current': done_count,
                     'total': total_chunks,
                     'percent': pct,
                     'found': found_count,
+                    'failed': fail_cnt,
+                    'error_logs': err_logs,
                     'message': f'提取術語中... ({done_count}/{total_chunks})'
                 })
 
@@ -140,14 +166,19 @@ class GlossaryExtractor:
                     )
                     all_candidates.extend(candidates)
                     completed_set.add(i)
+                    failed_errors.pop(i, None)
                     self.completed_chunk_indices = sorted(completed_set)
                     self.raw_candidates = list(all_candidates)
                     if checkpoint_out is not None:
                         checkpoint_out['completed_indices'] = list(self.completed_chunk_indices)
                         checkpoint_out['raw_candidates'] = list(all_candidates)
                         checkpoint_out['total_chunks'] = total_chunks
+                        _sync_checkpoint_failures()
                 except Exception as e:
                     print(f"Chunk {i} extraction failed: {e}")
+                    failed_errors[i] = str(e)
+                    _sync_checkpoint_failures()
+                    _emit_progress(len(completed_set), len(all_candidates))
                     continue
 
                 _emit_progress(
@@ -174,7 +205,9 @@ class GlossaryExtractor:
                     break
                 wave = pending_indices[wave_start:wave_start + workers]
                 with state_lock:
-                    _emit_progress(len(completed_set), len(all_candidates))
+                    done_init = len(completed_set)
+                    found_init = len(all_candidates)
+                _emit_progress(done_init, found_init)
                 with ThreadPoolExecutor(max_workers=min(workers, len(wave))) as pool:
                     futures = {pool.submit(_run_one, idx): idx for idx in wave}
                     for fut in as_completed(futures):
@@ -186,12 +219,14 @@ class GlossaryExtractor:
                             with state_lock:
                                 all_candidates.extend(candidates)
                                 completed_set.add(idx)
+                                failed_errors.pop(idx, None)
                                 self.completed_chunk_indices = sorted(completed_set)
                                 self.raw_candidates = list(all_candidates)
                                 if checkpoint_out is not None:
                                     checkpoint_out['completed_indices'] = list(self.completed_chunk_indices)
                                     checkpoint_out['raw_candidates'] = list(all_candidates)
                                     checkpoint_out['total_chunks'] = total_chunks
+                                    _sync_checkpoint_failures()
                                 done_now = len(completed_set)
                                 found_now = len(all_candidates)
                             _emit_progress(
@@ -201,7 +236,13 @@ class GlossaryExtractor:
                             )
                         except Exception as e:
                             print(f"Chunk {idx} extraction failed: {e}")
-                if should_stop and should_stop():
+                            with state_lock:
+                                failed_errors[idx] = str(e)
+                                _sync_checkpoint_failures()
+                                done_now = len(completed_set)
+                                found_now = len(all_candidates)
+                            _emit_progress(done_now, found_now)
+                if should_stop and stop_fn_check(should_stop) if False else (should_stop and should_stop()):
                     self.stopped = True
                     break
 

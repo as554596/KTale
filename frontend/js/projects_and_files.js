@@ -350,6 +350,257 @@ async function stopStageTask(stage) {
     }
 }
 
+function updateStageFailurePanel(stage, info = {}) {
+    const panel = document.getElementById(`${stage}FailurePanel`);
+    const failedCount = Number(info.failedCount || 0);
+    const errorLogs = Array.isArray(info.errorLogs) ? info.errorLogs : [];
+    const failedTasks = Array.isArray(info.failedTasks) ? info.failedTasks : [];
+    const taskId = info.taskId || '';
+    const askPrompt = Boolean(info.askPrompt);
+
+    if (!state.stageFailures) state.stageFailures = { extract: null, review: null, translate: null };
+    if (failedCount <= 0 && errorLogs.length === 0 && failedTasks.length === 0) {
+        state.stageFailures[stage] = null;
+        if (panel) {
+            panel.classList.add('hidden');
+            panel.innerHTML = '';
+        }
+        return;
+    }
+
+    const effectiveCount = Math.max(failedCount, errorLogs.length, failedTasks.length);
+    state.stageFailures[stage] = { failedCount: effectiveCount, errorLogs, taskId, failedTasks };
+    if (!panel) return;
+
+    const stageLabels = { extract: '術語提取', review: '術語校對', translate: '正文翻譯' };
+    const unitLabels = { extract: '批文本', review: '個術語', translate: '個段落/節點' };
+    const sLabel = stageLabels[stage] || stage;
+    const uLabel = unitLabels[stage] || '項';
+
+    const logsHtml = errorLogs.length > 0
+        ? errorLogs.map(it => {
+            const lbl = escapeHtml(it.label || `#${(it.index ?? 0) + 1}`);
+            const rsn = escapeHtml(it.reason || '未知錯誤');
+            return `<div style="padding:4px 0;border-bottom:1px dashed var(--border-hairline);font-size:12px;line-height:1.45;"><strong>${lbl}</strong>：<span style="color:var(--accent-danger,#A63232);">${rsn}</span></div>`;
+        }).join('')
+        : '<div style="font-size:12px;color:var(--text-muted);">未附帶詳細錯誤訊息（請檢查模型端點或網路狀態）。</div>';
+
+    const retryBtnHtml = (taskId || failedTasks.length > 0)
+        ? `<button type="button" class="btn btn-primary btn-sm" id="btnRetryFailed_${stage}" onclick="retryStageFailures('${stage}')">重試失敗項目 (${effectiveCount})</button>`
+        : '';
+
+    const askHtml = askPrompt
+        ? `<div style="font-size:12px;color:var(--text-ink);margin-bottom:8px;">已保留所有成功項目，是否立即僅針對這 <strong>${effectiveCount}</strong> ${uLabel}失敗項進行重試？</div>`
+        : '';
+
+    panel.classList.remove('hidden');
+    panel.innerHTML = `
+        <div style="padding:12px 14px;background:var(--bg-surface,#FFFDF9);border:1px solid var(--accent-danger,#A63232);border-left:4px solid var(--accent-danger,#A63232);border-radius:6px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
+                <strong style="font-size:13px;color:var(--accent-danger,#A63232);">${sLabel}偵測到 ${effectiveCount} ${uLabel}失敗</strong>
+                ${retryBtnHtml}
+            </div>
+            ${askHtml}
+            <details open>
+                <summary style="cursor:pointer;font-size:12px;color:var(--text-muted);margin-bottom:6px;">查看失敗原因日誌（${errorLogs.length} 條）</summary>
+                <div class="mono" style="max-height:200px;overflow-y:auto;padding:8px 10px;background:var(--bg-canvas,#F7F4EF);border:1px solid var(--border-hairline,#DDD6CA);border-radius:4px;">
+                    ${logsHtml}
+                </div>
+            </details>
+        </div>
+    `;
+}
+
+async function retryStageFailures(stage) {
+    const info = state.stageFailures && state.stageFailures[stage];
+    if (!info) return;
+
+    if (!hasAnyKeyForRole(stage)) {
+        showToast('請先設定對應階段 API 金鑰');
+        openAccessModal(stage);
+        return;
+    }
+
+    const settings = loadSettings();
+    const inlineKey = getStageSessionKey(stage);
+    const outputLanguage = typeof normalizeOutputLanguage === 'function'
+        ? normalizeOutputLanguage(settings.output_language)
+        : (settings.output_language || 'zh-HK');
+
+    if (stage === 'extract') {
+        const taskId = info.taskId || (state.stoppedTasks.extract && state.stoppedTasks.extract.taskId);
+        if (!taskId) {
+            showToast('找不到可重試的提取任務');
+            return;
+        }
+        const btn = document.getElementById('btnExtract');
+        const progress = document.getElementById('extractProgress');
+        updateStageFailurePanel('extract', { failedCount: 0 });
+        if (btn) btn.disabled = true;
+        if (progress) progress.classList.remove('hidden');
+        state.activeTasks.extract = { taskId, controller: null };
+        setStageRunningState('extract', true);
+        try {
+            const resp = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/retry-failed`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                byokRole: 'extract',
+                body: JSON.stringify({
+                    api_config_id: inlineKey ? '' : (document.getElementById('extractApiConfigSelect')?.value || undefined),
+                    prompt_id: document.getElementById('extractPromptSelect')?.value || undefined,
+                    base_url: document.getElementById('extractApiUrl')?.value.trim() || settings.extract_api_url,
+                    model: document.getElementById('extractApiModel')?.value.trim() || settings.extract_api_model,
+                    custom_prompt: document.getElementById('extractPrompt')?.value || '',
+                    concurrency: Math.max(1, parseInt(document.getElementById('extractMaxWorkers')?.value, 10) || 5),
+                    batch_size: Math.max(500, parseInt(document.getElementById('extractBatchSize')?.value, 10) || 3000),
+                    output_language: outputLanguage
+                })
+            });
+            const data = await resp.json();
+            if (!resp.ok || data.status === 'error') throw new Error(data.error || '重試啟動失敗');
+            showToast('開始僅重試失敗的提取批次...');
+            await pollExtractProgress(taskId);
+        } catch (e) {
+            setStageRunningState('extract', false);
+            if (btn) btn.disabled = false;
+            showToast('重試失敗: ' + e.message);
+        }
+        return;
+    }
+
+    if (stage === 'review') {
+        const taskId = info.taskId || (state.stoppedTasks.review && state.stoppedTasks.review.taskId);
+        if (!taskId) {
+            showToast('找不到可重試的校對任務');
+            return;
+        }
+        const btn = document.getElementById('btnReview');
+        const progress = document.getElementById('reviewProgress');
+        updateStageFailurePanel('review', { failedCount: 0 });
+        if (btn) btn.disabled = true;
+        if (progress) progress.classList.remove('hidden');
+        state.activeTasks.review = { taskId, controller: null };
+        setStageRunningState('review', true);
+        try {
+            const resp = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/retry-failed`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                byokRole: 'review',
+                body: JSON.stringify({
+                    api_config_id: inlineKey ? '' : (document.getElementById('reviewApiConfigSelect')?.value || undefined),
+                    prompt_id: document.getElementById('reviewPromptSelect')?.value || undefined,
+                    base_url: document.getElementById('reviewApiUrl')?.value.trim() || settings.review_api_url,
+                    model: document.getElementById('reviewApiModel')?.value.trim() || settings.review_api_model,
+                    custom_prompt: document.getElementById('reviewPrompt')?.value || '',
+                    novel_background: document.getElementById('novelBackground')?.value || '',
+                    concurrency: Math.max(1, parseInt(document.getElementById('reviewMaxWorkers')?.value, 10) || 5),
+                    batch_size: Math.max(1, parseInt(document.getElementById('reviewBatchSize')?.value, 10) || 10),
+                    output_language: outputLanguage
+                })
+            });
+            const data = await resp.json();
+            if (!resp.ok || data.status === 'error') throw new Error(data.error || '重試啟動失敗');
+            showToast('開始僅重試失敗的校對術語...');
+            await pollReviewProgress(taskId, state.glossary.length);
+        } catch (e) {
+            setStageRunningState('review', false);
+            if (btn) btn.disabled = false;
+            showToast('重試失敗: ' + e.message);
+        }
+        return;
+    }
+
+    if (stage === 'translate') {
+        const targets = (info.failedTasks && info.failedTasks.length > 0)
+            ? info.failedTasks
+            : (info.taskId ? [{ taskId: info.taskId, name: '' }] : []);
+        if (targets.length === 0) {
+            showToast('找不到可重試的翻譯任務');
+            return;
+        }
+        const btn = document.getElementById('btnTranslate');
+        const progress = document.getElementById('translateProgress');
+        updateStageFailurePanel('translate', { failedCount: 0 });
+        if (btn) btn.disabled = true;
+        if (progress) progress.classList.remove('hidden');
+
+        const commonPayload = {
+            api_config_id: inlineKey ? '' : (document.getElementById('translateApiConfigSelect')?.value || undefined),
+            prompt_id: document.getElementById('translatePromptSelect')?.value || undefined,
+            base_url: document.getElementById('translateApiUrl')?.value.trim() || settings.translate_api_url,
+            model: document.getElementById('translateApiModel')?.value.trim() || settings.translate_api_model,
+            custom_prompt: document.getElementById('translatePrompt')?.value || '',
+            max_workers: Math.max(1, parseInt(document.getElementById('maxWorkers')?.value, 10) || 10),
+            batch_size: Math.max(1, parseInt(document.getElementById('batchSize')?.value, 10) || 15),
+            output_language: outputLanguage
+        };
+
+        const remainingErrors = [];
+        const remainingFailedTasks = [];
+        let remainingTotalFail = 0;
+
+        for (let i = 0; i < targets.length; i++) {
+            const tgt = targets[i];
+            const prefix = targets.length > 1 && tgt.name ? `[重試 · ${tgt.name}] ` : '[重試失敗項目] ';
+            state.taskId = tgt.taskId;
+            state.activeTasks.translate = { taskId: tgt.taskId, controller: null };
+            setStageRunningState('translate', true);
+            try {
+                const resp = await apiFetch(`/api/tasks/${encodeURIComponent(tgt.taskId)}/retry-failed`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    byokRole: 'translate',
+                    body: JSON.stringify(commonPayload)
+                });
+                const data = await resp.json();
+                if (!resp.ok || data.status === 'error') {
+                    throw new Error(data.error || '重試啟動失敗');
+                }
+                const outcome = await pollTranslationProgressAsync(tgt.taskId, prefix);
+                const st = outcome.stats || {};
+                const remFail = st.failed || 0;
+                if (outcome.status === 'error') {
+                    remainingTotalFail += Math.max(1, tgt.failedCount || 1);
+                    remainingErrors.push({ index: 0, label: tgt.name || tgt.taskId, reason: outcome.error || '重試失敗' });
+                    remainingFailedTasks.push(tgt);
+                } else if (remFail > 0) {
+                    remainingTotalFail += remFail;
+                    (st.error_logs || []).forEach(el => {
+                        remainingErrors.push({
+                            ...el,
+                            label: tgt.name ? `${tgt.name} · ${el.label || ''}` : el.label
+                        });
+                    });
+                    remainingFailedTasks.push({ taskId: tgt.taskId, name: tgt.name, failedCount: remFail });
+                }
+            } catch (e) {
+                remainingTotalFail += Math.max(1, tgt.failedCount || 1);
+                remainingErrors.push({ index: 0, label: tgt.name || tgt.taskId, reason: e.message });
+                remainingFailedTasks.push(tgt);
+            } finally {
+                setStageRunningState('translate', false);
+            }
+        }
+
+        if (progress) progress.classList.add('hidden');
+        if (btn) btn.disabled = false;
+        await loadSavedProjects();
+
+        if (remainingTotalFail > 0) {
+            updateStageFailurePanel('translate', {
+                failedCount: remainingTotalFail,
+                errorLogs: remainingErrors,
+                failedTasks: remainingFailedTasks,
+                askPrompt: true
+            });
+            showToast(`重試完成，仍有 ${remainingTotalFail} 項失敗，可檢視日誌並再次重試`);
+        } else {
+            updateStageFailurePanel('translate', { failedCount: 0 });
+            showToast('所有失敗項目已重試成功！');
+        }
+    }
+}
+
 function _naturalCompare(a, b) {
     return String(a || '').localeCompare(String(b || ''), undefined, { numeric: true, sensitivity: 'base' });
 }
