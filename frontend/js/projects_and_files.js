@@ -1344,7 +1344,7 @@ function refreshInheritGlossaryOptions() {
             const p = e.project;
             const cnt = Number(p.glossary_count || 0);
             if (cnt > 0 && p.id !== state.currentProjectId) {
-                const cleanName = _stripTimestampPrefix(p.original_filename || p.filename || '未命名');
+                const cleanName = _cleanDisplayProjectTitle(p.original_filename || p.filename || '未命名');
                 options.push({
                     value: `project:${p.id}`,
                     label: `單卷「${cleanName}」（${cnt} 詞）`,
@@ -1361,7 +1361,7 @@ function refreshInheritGlossaryOptions() {
     ).join('');
 
     const curFileName = (state.files && state.files[0] && state.files[0].name) || '';
-    const curBase = _stripVolumeSuffixForBase(_stripTimestampPrefix(curFileName)).toLowerCase();
+    const curBase = _stripVolumeSuffixForBase(_cleanDisplayProjectTitle(curFileName)).toLowerCase();
     const matchedOpt = curBase
         ? options.find(o => {
             const ob = (o.baseTitle || '').toLowerCase();
