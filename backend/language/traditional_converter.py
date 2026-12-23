@@ -404,6 +404,145 @@ except ImportError:
         return unified_to_traditional(text, target_lang=target_lang)
 
 
+import re as _re
+
+_DEFAULT_TRAD_PROTECTED_RE = _re.compile(
+    r'\[\[/?T\d+\]\]|\{\{[^}\n]+\}\}|https?://[^\s<>"\')」』]+'
+)
+
+# Default Traditional Chinese post-translation cleanup rules:
+# - Derived from 替換規則_8845.red (quote/symbol fixes, Kangxi/variant fixes, parentheses cleanup)
+# - Augmented with common AI Simplified/Traditional mixed symbol & punctuation fixes
+_DEFAULT_TRAD_LITERAL_REPLACEMENTS = (
+    # Mixed quote + variation selectors (from 替換規則_8845.red & AI glitches)
+    ('」”\ufe01', '」'),
+    ('「“\ufe01', '「'),
+    ('」”', '」'),
+    ('”」', '」'),
+    ('」"', '」'),
+    ('"」', '」'),
+    ('「“', '「'),
+    ('“「', '「'),
+    ('「"', '「'),
+    ('"「', '「'),
+    ('』’\ufe01', '』'),
+    ('『‘\ufe01', '『'),
+    ('』’', '』'),
+    ('’』', '』'),
+    ('『‘', '『'),
+    ('‘『', '『'),
+    ('﹁', '「'),
+    ('﹂', '」'),
+    ('﹃', '『'),
+    ('﹄', '』'),
+    ('〝', '「'),
+    ('〞', '」'),
+    ('<《', '《'),
+    ('《<', '《'),
+    ('>》', '》'),
+    ('》>', '》'),
+    ('〈〈', '《'),
+    ('〉〉', '》'),
+    ('【【', '【'),
+    ('】】', '】'),
+    # Variant & phrase normalizations (from 替換規則_8845.red + Kangxi/AI mix-ups)
+    ('羣聊', '群聊'),
+    ('讚助人', '贊助人'),
+    ('讚助', '贊助'),
+    ('髮來', '發來'),
+    ('操乾', '操幹'),
+    ('幹嘔', '乾嘔'),
+    ('乾什麼', '幹什麼'),
+    ('籤合同', '簽合同'),
+    ('麵皮', '臉皮'),
+    ('喫', '吃'),
+    ('纔', '才'),
+    ('揹', '背'),
+    ('黴', '霉'),
+    ('脣', '唇'),
+    ('衆', '眾'),
+    ('羣', '群'),
+    ('爲', '為'),
+    ('説', '說'),
+    ('閲', '閱'),
+    ('麪', '麵'),
+    ('（', ''),
+    ('）', ''),
+)
+
+_DEFAULT_TRAD_REGEX_REPLACEMENTS = (
+    # Stray variation selectors / zero-width space attached to CJK quotes
+    (_re.compile(r'([「」『』“”‘’])[\ufe00-\ufe0f\u200b]+'), r'\1'),
+    # Paired Simplified / ASCII quotes -> Traditional corner quotes (run BEFORE mixed-pair fallback, never crossing existing CJK brackets)
+    (_re.compile(r'“([^“”「」\n]*?)”'), r'「\1」'),
+    (_re.compile(r'‘([^‘’「」『』“”"\n]*?)’'), r'『\1』'),
+    (_re.compile(r'(?<![A-Za-z0-9=])"([^"「」“”\n]*?)"(?![A-Za-z0-9>])'), r'「\1」'),
+    (_re.compile(r"(?<![A-Za-z0-9])'([^'「」『』“”\n]*?)'(?![A-Za-z0-9])"), r'『\1』'),
+    # Mismatched open/close quote pairs (allow balanced inner 『...』 inside outer quotes, never cross unclosed/other quotes)
+    (_re.compile(r'「((?:[^「」『』“”‘’"\n]|『[^『』\n]*』)*?)”'), r'「\1」'),
+    (_re.compile(r'“((?:[^「」『』“”‘’"\n]|『[^『』\n]*』)*?)」'), r'「\1」'),
+    (_re.compile(r'「((?:[^「」『』“”‘’"\n]|『[^『』\n]*』)*?)"'), r'「\1」'),
+    (_re.compile(r'(?<![A-Za-z0-9=])"((?:[^「」『』“”‘’"\n]|『[^『』\n]*』)*?)」'), r'「\1」'),
+    (_re.compile(r'‘((?:[^「」『』“”‘’"\n]|『[^『』\n]*』)*?)」'), r'「\1」'),
+    (_re.compile(r'「((?:[^「」『』“”‘’"\n]|『[^『』\n]*』)*?)’'), r'「\1」'),
+    (_re.compile(r'“([^「」『』“”‘’"\n]*?)』'), r'『\1』'),
+    (_re.compile(r'『([^「」『』“”‘’"\n]*?)”'), r'『\1』'),
+    (_re.compile(r'『([^「」『』“”‘’"\n]*?)"'), r'『\1』'),
+    (_re.compile(r'(?<![A-Za-z0-9=])"([^「」『』“”‘’"\n]*?)』'), r'『\1』'),
+    (_re.compile(r'『([^『』‘’\'\n]*?)’'), r'『\1』'),
+    (_re.compile(r'‘([^『』‘’\'\n]*?)』'), r'『\1』'),
+    (_re.compile(r"(?<![A-Za-z0-9])'([^「」『』“”‘’'\n]*?)」"), r'「\1」'),
+    (_re.compile(r"(?<![A-Za-z0-9])'([^「」『』“”‘’'\n]*?)』"), r'『\1』'),
+    (_re.compile(r"「([^「」『』“”‘’'\n]*?)'(?![A-Za-z0-9])"), r'「\1」'),
+    (_re.compile(r"『([^「」『』“”‘’'\n]*?)'(?![A-Za-z0-9])"), r'『\1』'),
+    # Ellipsis & dash errors
+    (_re.compile(r'\.{3,}'), '……'),
+    (_re.compile(r'。{3,}'), '……'),
+    (_re.compile(r'(?<!…)…(?!…)'), '……'),
+    (_re.compile(r'(?<![A-Za-z0-9-])-{2,}(?![A-Za-z0-9-])'), '——'),
+    (_re.compile(r'──+'), '——'),
+    # Half-width ASCII punctuation immediately after CJK characters / CJK punctuation
+    (_re.compile(r'([\u4e00-\u9fff」』》〉）】？！。，、；：]),'), r'\1，'),
+    (_re.compile(r'([\u4e00-\u9fff」』》〉）】？！。，、；：])\?(?![A-Za-z0-9=])'), r'\1？'),
+    (_re.compile(r'([\u4e00-\u9fff」』》〉）】？！。，、；：])!(?!=)'), r'\1！'),
+    (_re.compile(r'([\u4e00-\u9fff」』》〉）】？！。，、；：]);'), r'\1；'),
+    (_re.compile(r'([\u4e00-\u9fff」』》〉）】？！。，、；：]):(?![/\\0-9])'), r'\1：'),
+    (_re.compile(r'([\u4e00-\u9fff」』》〉）】？！。，、；：])\.(?!\.)(?![A-Za-z0-9])'), r'\1。'),
+    # Duplicate / colliding punctuation glitches
+    (_re.compile(r'，。|。，'), '。'),
+    (_re.compile(r'。。+'), '。'),
+    (_re.compile(r'，，+'), '，'),
+    (_re.compile(r'、。'), '。'),
+    (_re.compile(r'：。'), '：'),
+)
+
+
+def apply_default_traditional_rules(text, target_lang='zh-HK'):
+    """Apply default Traditional Chinese symbol/variant normalization rules to translated text."""
+    if not text or not isinstance(text, str):
+        return text
+    if normalize_output_language(target_lang) == 'simplified':
+        return text
+
+    protected = []
+
+    def _mask(match):
+        token = f'\ue000{len(protected)}\ue001'
+        protected.append(match.group(0))
+        return token
+
+    out = _DEFAULT_TRAD_PROTECTED_RE.sub(_mask, text)
+    for src, dst in _DEFAULT_TRAD_LITERAL_REPLACEMENTS:
+        if src in out:
+            out = out.replace(src, dst)
+    for pat, repl in _DEFAULT_TRAD_REGEX_REPLACEMENTS:
+        out = pat.sub(repl, out)
+    if protected:
+        for idx, orig in enumerate(protected):
+            out = out.replace(f'\ue000{idx}\ue001', orig)
+    return out
+
+
 if __name__ == "__main__":
     # Test
     print("=" * 60)

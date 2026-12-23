@@ -4,12 +4,15 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import tempfile
 import threading
 import time
+import uuid
 import zipfile
 
-from flask import Blueprint, g, jsonify, request
+from flask import Blueprint, after_this_request, g, jsonify, request, send_file
 
 import db
 from app_state import (
@@ -817,6 +820,7 @@ def _translate_single_paragraph_item(
         'confidence': ev['confidence'],
         'issue_types': ev['issue_types'],
         'issues': ev['issues'],
+        'glossary_person': bool(ev.get('glossary_person')),
     }, ''
 
 
@@ -869,7 +873,7 @@ def retry_paragraph():
             translator=translator,
             original_text=original_text,
             context_paras=context_paras,
-            glossary_dict=glossary_dict,
+            glossary_dict=glossary or glossary_dict,
             output_language=output_language,
             para_index=0,
         )
@@ -881,6 +885,7 @@ def retry_paragraph():
                 'confidence': translated_item['confidence'],
                 'issue_types': translated_item['issue_types'],
                 'issues': translated_item['issues'],
+                'glossary_person': bool(translated_item.get('glossary_person')),
             })
         from quality.quality_checker import classify_failure_type
         f_type, f_label = classify_failure_type('', err_msg or '翻譯失敗')
@@ -973,6 +978,7 @@ def _persist_quality_edits_locked(report_task_id: str, updated_paragraphs: list,
             para['confidence'] = ev['confidence']
             para['issue_types'] = ev['issue_types']
             para['issues'] = ev['issues']
+            para['glossary_person'] = bool(ev.get('glossary_person'))
             edited_items.append(para)
             if project:
                 db.upsert_chunk(
@@ -1119,7 +1125,7 @@ def _execute_quality_batch_retry(
                         translator=translator,
                         original_text=para_item['text'],
                         context_paras=single_ctx,
-                        glossary_dict=glossary_dict,
+                        glossary_dict=glossary or glossary_dict,
                         output_language=norm_lang,
                         para_index=para_item['index'],
                         retry_hint=hint,
@@ -1171,7 +1177,7 @@ def _execute_quality_batch_retry(
                         else evaluate_translation_quality(
                             p_item['text'],
                             cand['text'],
-                            glossary=glossary_dict,
+                            glossary=glossary or glossary_dict,
                             target_lang=norm_lang,
                         )
                     )
@@ -1203,7 +1209,7 @@ def _execute_quality_batch_retry(
                         ev = evaluate_translation_quality(
                             p_item['text'],
                             cand['text'],
-                            glossary=glossary_dict,
+                            glossary=glossary or glossary_dict,
                             target_lang=norm_lang,
                         )
                     entry = {
@@ -1215,6 +1221,7 @@ def _execute_quality_batch_retry(
                         'confidence': ev['confidence'],
                         'issue_types': ev['issue_types'],
                         'issues': ev['issues'],
+                        'glossary_person': bool(ev.get('glossary_person')),
                     }
                     with state_lock:
                         results_by_idx[idx] = entry
@@ -1315,6 +1322,7 @@ def _execute_quality_batch_retry(
                     'confidence': r.get('confidence', 1.0),
                     'issue_types': r.get('issue_types', []),
                     'issues': r.get('issues', []),
+                    'glossary_person': bool(r.get('glossary_person')),
                 }
                 for r in ordered_results
             ],
@@ -1583,3 +1591,272 @@ def apply_ai_review_suggestions(task_id):
         'applied_count': len(edits) if action == 'accept' else len(indices),
         'updated_paragraphs': applied_items,
     })
+
+
+# ==================== 批量替換 (Batch Replacement) ====================
+
+_REPLACEMENT_JOBS = {}
+_REPLACEMENT_JOBS_LOCK = threading.Lock()
+_REPLACEMENT_JOB_TTL_SEC = 1800
+
+
+def _purge_expired_replacement_jobs(now_ts: float = None):
+    now = now_ts if now_ts is not None else time.time()
+    expired_dirs = []
+    with _REPLACEMENT_JOBS_LOCK:
+        for jid in list(_REPLACEMENT_JOBS.keys()):
+            job = _REPLACEMENT_JOBS[jid]
+            if now - job.get('created_at', 0) > _REPLACEMENT_JOB_TTL_SEC:
+                _REPLACEMENT_JOBS.pop(jid, None)
+                if job.get('dir_path'):
+                    expired_dirs.append(job['dir_path'])
+    for d in expired_dirs:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _clean_replacement_filename(raw_name: str, fallback: str = 'book.epub') -> str:
+    base = Path(str(raw_name or fallback)).name
+    cleaned = re.sub(r'^(?:\d{10,16}[_-]+)+', '', base).strip()
+    return cleaned or fallback
+
+
+@quality_bp.route('/api/replacement/parse-rules', methods=['POST'])
+def parse_replacement_rules_route():
+    """Parse pasted rules text or uploaded .txt / .json / .red rule files."""
+    from quality.batch_replacement import parse_rule_file_bytes, parse_rule_text
+
+    if 'file' in request.files and request.files['file'] and request.files['file'].filename:
+        up = request.files['file']
+        raw = up.read()
+        try:
+            rules, warnings = parse_rule_file_bytes(up.filename, raw)
+        except ValueError as exc:
+            return jsonify({'status': 'error', 'error': str(exc)}), 400
+        return jsonify({
+            'status': 'success',
+            'rules': [r.to_dict() for r in rules],
+            'warnings': warnings,
+        })
+
+    data = request.get_json(silent=True) or {}
+    rules_text = data.get('rules_text')
+    if rules_text is None:
+        rules_text = request.form.get('rules_text', '')
+    rules, warnings = parse_rule_text(str(rules_text or ''))
+    return jsonify({
+        'status': 'success',
+        'rules': [r.to_dict() for r in rules],
+        'warnings': warnings,
+    })
+
+
+@quality_bp.route('/api/replacement/projects', methods=['POST'])
+def batch_replace_projects():
+    """Preview (dry_run) or apply multi-rule batch replacements on existing translated projects."""
+    from quality.batch_replacement import coerce_rules, replace_file, summarize_results
+
+    data = request.get_json(silent=True) or {}
+    raw_ids = data.get('task_ids')
+    if not isinstance(raw_ids, list) or not raw_ids:
+        single_id = data.get('task_id')
+        raw_ids = [single_id] if single_id else []
+    task_ids = [str(tid).strip() for tid in raw_ids if str(tid or '').strip()]
+    if not task_ids:
+        return jsonify({'status': 'error', 'error': '缺少目標專案 ID'}), 400
+
+    rules = coerce_rules(data.get('rules') or [])
+    if not rules:
+        return jsonify({'status': 'error', 'error': '請至少新增一條有效替換規則'}), 400
+
+    dry_run = bool(data.get('dry_run', True))
+    user_uid = g.current_user['uid'] if g.current_user else None
+
+    resolved_targets = []
+    for tid in task_ids:
+        ctx, err_resp = _authorize_and_locate_report(tid, user_uid=user_uid, flask_response=True)
+        if err_resp is not None:
+            return err_resp
+        target_path = ctx.get('result_file')
+        if not target_path or not os.path.exists(target_path):
+            return jsonify({'status': 'error', 'error': f'找不到專案 {tid} 的已翻譯輸出檔案'}), 404
+        proj = ctx.get('project') or {}
+        meta = proj.get('meta') or {}
+        task = ctx.get('task') or {}
+        raw_display = (
+            proj.get('original_filename')
+            or proj.get('title')
+            or meta.get('original_filename')
+            or task.get('original_filename')
+            or Path(target_path).name
+        )
+        display_name = _clean_replacement_filename(raw_display, Path(target_path).name)
+        resolved_targets.append((tid, ctx, target_path, display_name))
+
+    results = []
+    rescanned_ids = []
+    for tid, ctx, target_path, display_name in resolved_targets:
+        res = replace_file(
+            target_path,
+            rules,
+            dry_run=dry_run,
+            capture_occurrences=True,
+            display_name=display_name,
+        )
+        results.append(res)
+        if not dry_run and res.changed:
+            # For TXT or missing original EPUB, update existing report paragraphs so rescan reflects the new text.
+            rpath = ctx.get('report_path')
+            can_reparse_epub = (
+                (ctx.get('file_type') or '').lower() == 'epub'
+                and ctx.get('file_path')
+                and os.path.exists(ctx['file_path'])
+                and zipfile.is_zipfile(ctx['file_path'])
+                and zipfile.is_zipfile(target_path)
+            )
+            if rpath and os.path.exists(rpath) and not can_reparse_epub:
+                from quality.batch_replacement import apply_rules as _apply_text_rules
+                with _get_report_persist_lock(tid):
+                    with open(rpath, 'r', encoding='utf-8') as rf:
+                        prev_rep = json.load(rf)
+                    for p in (prev_rep.get('all_paragraphs') or prev_rep.get('items') or []):
+                        old_t = str(p.get('text') if p.get('text') is not None else (p.get('translated_text') or ''))
+                        if old_t:
+                            applied_t = _apply_text_rules(old_t, rules, capture_occurrences=False)
+                            if applied_t.replacement_count > 0:
+                                p['text'] = applied_t.text
+                                if 'translated_text' in p:
+                                    p['translated_text'] = applied_t.text
+                                p['edited'] = True
+                    _atomic_write_json(rpath, prev_rep)
+
+            _, rescan_err = _rescan_task_report(ctx, tid)
+            if not rescan_err:
+                rescanned_ids.append(tid)
+
+    summary = summarize_results(results, rules)
+    return jsonify({
+        'status': 'success',
+        'dry_run': dry_run,
+        'rescanned_task_ids': rescanned_ids,
+        **summary,
+    })
+
+
+@quality_bp.route('/api/replacement/files', methods=['POST'])
+def batch_replace_uploaded_files():
+    """Preview or apply batch replacements to uploaded EPUB/TXT files inside an isolated temp dir."""
+    from quality.batch_replacement import coerce_rules, replace_file, summarize_results
+
+    _purge_expired_replacement_jobs()
+    uploaded = request.files.getlist('files') or request.files.getlist('files[]')
+    if not uploaded:
+        single = request.files.get('file')
+        if single and single.filename:
+            uploaded = [single]
+    uploaded = [f for f in uploaded if f and f.filename]
+    if not uploaded:
+        return jsonify({'status': 'error', 'error': '請先選擇至少一個 EPUB 或 TXT 檔案'}), 400
+
+    rules_raw = request.form.get('rules') or '[]'
+    try:
+        parsed_rules_json = json.loads(rules_raw)
+    except Exception:
+        return jsonify({'status': 'error', 'error': '替換規則格式錯誤'}), 400
+    rules = coerce_rules(parsed_rules_json if isinstance(parsed_rules_json, list) else [])
+    if not rules:
+        return jsonify({'status': 'error', 'error': '請至少新增一條有效替換規則'}), 400
+
+    dry_run = str(request.form.get('dry_run', 'true')).strip().lower() in ('1', 'true', 'yes')
+    user_uid = g.current_user['uid'] if g.current_user else None
+
+    tmp_dir = tempfile.mkdtemp(prefix='ktale_repl_')
+    keep_tmp = False
+    try:
+        saved_items = []
+        used_names = set()
+        for idx, up in enumerate(uploaded):
+            clean_name = _clean_replacement_filename(up.filename, f'book_{idx + 1}.epub')
+            ext = Path(clean_name).suffix.lower()
+            if ext not in ('.epub', '.txt'):
+                return jsonify({'status': 'error', 'error': f'僅支援 .epub 與 .txt 檔案：{clean_name}'}), 400
+            unique_name = clean_name
+            if unique_name in used_names:
+                stem = Path(clean_name).stem
+                unique_name = f'{stem}_{idx + 1}{ext}'
+            used_names.add(unique_name)
+            dest = os.path.join(tmp_dir, unique_name)
+            up.save(dest)
+            saved_items.append((dest, unique_name))
+
+        results = [
+            replace_file(dest, rules, dry_run=dry_run, capture_occurrences=True, display_name=uname)
+            for dest, uname in saved_items
+        ]
+        summary = summarize_results(results, rules)
+        payload = {
+            'status': 'success',
+            'dry_run': dry_run,
+            **summary,
+        }
+
+        if not dry_run:
+            if len(saved_items) == 1:
+                download_path, download_name = saved_items[0]
+            else:
+                download_name = 'replaced_books.zip'
+                download_path = os.path.join(tmp_dir, download_name)
+                with zipfile.ZipFile(download_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+                    for dest, uname in saved_items:
+                        zf.write(dest, arcname=uname)
+
+            job_id = uuid.uuid4().hex
+            with _REPLACEMENT_JOBS_LOCK:
+                _REPLACEMENT_JOBS[job_id] = {
+                    'dir_path': tmp_dir,
+                    'download_path': download_path,
+                    'download_name': download_name,
+                    'user_uid': user_uid,
+                    'created_at': time.time(),
+                }
+            keep_tmp = True
+            payload['job_id'] = job_id
+            payload['download_name'] = download_name
+            payload['download_url'] = f'/api/replacement/download/{job_id}'
+
+        return jsonify(payload)
+    finally:
+        if not keep_tmp:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@quality_bp.route('/api/replacement/download/<job_id>', methods=['GET'])
+def download_replacement_job(job_id):
+    """Download the processed output of a file replacement job and clean up its temp workspace."""
+    _purge_expired_replacement_jobs()
+    user_uid = g.current_user['uid'] if g.current_user else None
+
+    with _REPLACEMENT_JOBS_LOCK:
+        job = _REPLACEMENT_JOBS.get(job_id)
+        if not job:
+            return jsonify({'status': 'error', 'error': '下載工作已過期或不存在，請重新套用'}), 404
+        owner = job.get('user_uid')
+        if owner is not None:
+            if not user_uid:
+                return jsonify({'status': 'error', 'error': 'Unauthorized'}), 401
+            if owner != user_uid:
+                return jsonify({'status': 'error', 'error': '無權訪問該下載檔案'}), 403
+        _REPLACEMENT_JOBS.pop(job_id, None)
+
+    download_path = job['download_path']
+    download_name = job['download_name']
+    dir_path = job['dir_path']
+    if not os.path.exists(download_path):
+        shutil.rmtree(dir_path, ignore_errors=True)
+        return jsonify({'status': 'error', 'error': '輸出檔案不存在'}), 404
+
+    @after_this_request
+    def _cleanup_job_dir(response):
+        shutil.rmtree(dir_path, ignore_errors=True)
+        return response
+
+    return send_file(download_path, as_attachment=True, download_name=download_name)

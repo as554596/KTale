@@ -29,9 +29,17 @@ from epub_quality_report import (  # noqa: F401 - re-exported for backward compa
 )
 
 try:
-    from traditional_converter import get_language_prompt_guidance, normalize_output_language
+    from traditional_converter import (
+        apply_default_traditional_rules,
+        get_language_prompt_guidance,
+        normalize_output_language,
+    )
 except ImportError:
-    from language.traditional_converter import get_language_prompt_guidance, normalize_output_language
+    from language.traditional_converter import (
+        apply_default_traditional_rules,
+        get_language_prompt_guidance,
+        normalize_output_language,
+    )
 
 
 STAGE3_SYSTEM_PROMPT = (
@@ -1072,7 +1080,14 @@ class SmartTranslator:
                 pass
 
         # Preserve chunk order for matched items ONLY; never positionally shift unmatched lines
-        return [parsed_by_idx[p["index"]] for p in chunk if p["index"] in parsed_by_idx]
+        out_items = [parsed_by_idx[p["index"]] for p in chunk if p["index"] in parsed_by_idx]
+        if normalize_output_language(self.output_language or self.target_lang) != "simplified":
+            for item in out_items:
+                item["text"] = apply_default_traditional_rules(
+                    item.get("text", ""),
+                    target_lang=self.output_language or self.target_lang,
+                )
+        return out_items
 
     def _check_quality(self, original_chunk: List[Dict],
                        translated_chunk: List[Dict]) -> List[int]:

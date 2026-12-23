@@ -52,13 +52,19 @@ class GlossaryExtractor:
     def __init__(self, api_key, base_url="https://api.deepseek.com", model="deepseek-chat",
                  custom_prompt="", output_language="zh-HK"):
         normalized_url = _normalize_base_url(base_url)
-        kwargs = {"api_key": api_key, "base_url": normalized_url}
-        if _is_openrouter_url(normalized_url):
-            kwargs["default_headers"] = {
-                "HTTP-Referer": os.environ.get("OPENROUTER_REFERER", "http://localhost:5000"),
-                "X-Title": "KTale",
-            }
-        self.client = openai.OpenAI(**kwargs)
+        client = None
+        try:
+            from app_state import _build_openai_client
+            client = _build_openai_client(api_key, normalized_url, max_concurrency=10)
+        except Exception:
+            kwargs = {"api_key": api_key, "base_url": normalized_url}
+            if _is_openrouter_url(normalized_url):
+                kwargs["default_headers"] = {
+                    "HTTP-Referer": os.environ.get("OPENROUTER_REFERER", "http://localhost:5000"),
+                    "X-Title": "KTale",
+                }
+            client = openai.OpenAI(**kwargs)
+        self.client = client
         self.model = model
         self.custom_prompt = (custom_prompt or "").strip()
         self.output_language = normalize_output_language(output_language)
@@ -315,9 +321,9 @@ class GlossaryExtractor:
 
         return glossary
 
-    def build_extract_prompt(self, text_chunk, source_lang="韓文", target_lang="繁體中文",
-                             custom_prompt=None, output_language=None, known_terms=None):
-        """Build 2-layer extraction prompt: Style/Content rules first, mandatory JSON protocol last."""
+    def build_extract_system_prompt(self, source_lang="韓文", target_lang="繁體中文",
+                                    custom_prompt=None, output_language=None):
+        """Build static per-job system prompt so repeated batches hit API Context Cache."""
         norm_lang = normalize_output_language(
             output_language if output_language is not None else getattr(self, "output_language", target_lang)
         )
@@ -345,6 +351,35 @@ class GlossaryExtractor:
 - 形容詞（大、小、美麗等）
 - 代詞（我、你、他等）"""
 
+        return f"""請從使用者提供的{source_lang}文本中提取需要翻譯的術語，並提供{effective_target_label}翻譯。
+
+{guidance_section}
+
+{style_section}
+
+【強制輸出協議（不可覆蓋）】
+請嚴格返回 JSON 陣列格式的術語列表，每個術語包含：
+- src: 原文術語
+- dst: {effective_target_label}翻譯（人名保持音譯；若同一非人名術語依不同語境確實存在 >1 個合理譯法，請以半形斜線 / 分隔列出，例如「公司內部/男子」或「魔法師/術士」，讓翻譯階段依前後文自行擇一）
+- info: 分類（**對於人名，必須標註性別：男性人名/女性人名/性別不明**；其他為：地名/專有名詞等）
+
+格式範例：
+[
+  {{"src": "노아", "dst": "諾亞", "info": "男性人名"}},
+  {{"src": "소피아", "dst": "索菲亞", "info": "女性人名"}},
+  {{"src": "갤러리", "dst": "畫廊", "info": "地名/場所"}},
+  {{"src": "사내", "dst": "公司內部/男子", "info": "其他"}},
+  {{"src": "드래곤 길드", "dst": "龍之公會", "info": "組織"}}
+]
+
+重要：
+- 人名必須判斷性別（根據文本中的代詞、描述、互動推斷）
+- 如果完全無法判斷性別，標註為「性別不明」
+- 若多義詞有超過一個譯法，務必用 `/` 分隔寫在 `dst` 內；單義詞與人名保持單一譯名
+- 只返回合法的 JSON 陣列，不要 Markdown 表格或其他說明文字"""
+
+    def build_extract_user_prompt(self, text_chunk, known_terms=None):
+        """Build dynamic per-batch user prompt containing optional known terms + chunk text."""
         known_section = ""
         if known_terms:
             def _known_sort_key(t):
@@ -376,55 +411,37 @@ class GlossaryExtractor:
                 char_budget += len(pair) + 1
             if pairs:
                 known_section = (
-                    "\n【已知並鎖定的既定術語（請勿重複提取，也勿改名；遇相關簡稱、單名、愛稱或職稱連稱，須嚴格沿用對應全名的相同中文字眼）】\n"
+                    "【已知並鎖定的既定術語（請勿重複提取，也勿改名；遇相關簡稱、單名、愛稱或職稱連稱，須嚴格沿用對應全名的相同中文字眼）】\n"
                     + "、".join(pairs)
-                    + "\n請僅提取尚未收錄於上方列表的新出現專有名詞、新角色或上述人物的新簡稱／新稱謂。\n"
+                    + "\n請僅提取尚未收錄於上方列表的新出現專有名詞、新角色或上述人物的新簡稱／新稱謂。\n\n"
                 )
 
-        return f"""請從以下{source_lang}文本中提取需要翻譯的術語，並提供{effective_target_label}翻譯。
+        return f"{known_section}文本：\n{text_chunk}"
 
-{guidance_section}
-
-{style_section}{known_section}
-
-文本：
-{text_chunk}
-
-【強制輸出協議（不可覆蓋）】
-請嚴格返回 JSON 陣列格式的術語列表，每個術語包含：
-- src: 原文術語
-- dst: {effective_target_label}翻譯（人名保持音譯；若同一非人名術語依不同語境確實存在 >1 個合理譯法，請以半形斜線 / 分隔列出，例如「公司內部/男子」或「魔法師/術士」，讓翻譯階段依前後文自行擇一）
-- info: 分類（**對於人名，必須標註性別：男性人名/女性人名/性別不明**；其他為：地名/專有名詞等）
-
-格式範例：
-[
-  {{"src": "노아", "dst": "諾亞", "info": "男性人名"}},
-  {{"src": "소피아", "dst": "索菲亞", "info": "女性人名"}},
-  {{"src": "갤러리", "dst": "畫廊", "info": "地名/場所"}},
-  {{"src": "사내", "dst": "公司內部/男子", "info": "其他"}},
-  {{"src": "드래곤 길드", "dst": "龍之公會", "info": "組織"}}
-]
-
-重要：
-- 人名必須判斷性別（根據文本中的代詞、描述、互動推斷）
-- 如果完全無法判斷性別，標註為「性別不明」
-- 若多義詞有超過一個譯法，務必用 `/` 分隔寫在 `dst` 內；單義詞與人名保持單一譯名
-- 只返回合法的 JSON 陣列，不要 Markdown 表格或其他說明文字
-"""
+    def build_extract_prompt(self, text_chunk, source_lang="韓文", target_lang="繁體中文",
+                             custom_prompt=None, output_language=None, known_terms=None):
+        """Backward-compatible single-string extraction prompt helper."""
+        sys_part = self.build_extract_system_prompt(
+            source_lang=source_lang,
+            target_lang=target_lang,
+            custom_prompt=custom_prompt,
+            output_language=output_language,
+        )
+        usr_part = self.build_extract_user_prompt(text_chunk, known_terms=known_terms)
+        return f"{sys_part}\n\n{usr_part}"
 
     def _extract_chunk(self, text_chunk, source_lang, target_lang, custom_prompt=None, output_language=None, known_terms=None):
         """
         Use an LLM to extract and translate terms from a single text chunk,
-        including automatic translation and gender inference.
+        sending static rules in system prompt for Context Cache and dynamic chunk in user prompt.
         """
-        prompt = self.build_extract_prompt(
-            text_chunk,
-            source_lang,
-            target_lang,
+        sys_prompt = self.build_extract_system_prompt(
+            source_lang=source_lang,
+            target_lang=target_lang,
             custom_prompt=custom_prompt,
             output_language=output_language,
-            known_terms=known_terms,
         )
+        usr_prompt = self.build_extract_user_prompt(text_chunk, known_terms=known_terms)
 
         max_retries = 3
         last_err = None
@@ -432,7 +449,10 @@ class GlossaryExtractor:
             try:
                 response = self.client.chat.completions.create(
                     model=self.model,
-                    messages=[{"role": "user", "content": prompt}],
+                    messages=[
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": usr_prompt},
+                    ],
                     temperature=0.3,
                     max_tokens=4096
                 )

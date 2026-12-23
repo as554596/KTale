@@ -166,16 +166,39 @@ def _strip_for_measure(text: str) -> str:
     )
 
 
-def _normalize_glossary_entries(glossary) -> List[Tuple[str, List[str]]]:
-    """Normalize glossary dict/list into [(src, [dst_variants])] sorted longest-src-first."""
-    entries: List[Tuple[str, List[str]]] = []
+_PERSON_CATEGORY_RE = re.compile(r"(人名|男性|女性|性別|角色|人物|인물|person)", re.I)
+
+
+def _is_person_category(category: str) -> bool:
+    return bool(_PERSON_CATEGORY_RE.search(str(category or "").strip()))
+
+
+def _is_single_char_person_entry(g_src: str, variants: Sequence[str], is_person: bool) -> bool:
+    if not is_person:
+        return False
+    src_compact = re.sub(r"\s+", "", str(g_src or ""))
+    if len(src_compact) <= 1:
+        return True
+    variant_compacts = [
+        re.sub(r"\s+", "", str(v or ""))
+        for v in (variants or [])
+        if str(v or "").strip()
+    ]
+    if variant_compacts and all(len(v) <= 1 for v in variant_compacts):
+        return True
+    return False
+
+
+def _normalize_glossary_entries_with_meta(glossary) -> List[Tuple[str, List[str], bool]]:
+    """Normalize glossary dict/list into [(src, [dst_variants], is_person)] sorted longest-src-first."""
+    entries: List[Tuple[str, List[str], bool]] = []
     if isinstance(glossary, dict):
         for src, dst in glossary.items():
             s = str(src or "").strip()
             d = str(dst or "").strip()
             if s and d:
                 variants = [v.strip() for v in re.split(r"[|/／]", d) if v.strip()]
-                entries.append((s, variants or [d]))
+                entries.append((s, variants or [d], False))
     elif isinstance(glossary, list):
         for term in glossary:
             if not isinstance(term, dict):
@@ -191,9 +214,15 @@ def _normalize_glossary_entries(glossary) -> List[Tuple[str, List[str]]]:
             for a in aliases:
                 if a and a not in variants:
                     variants.append(a)
-            entries.append((s, variants or [d]))
+            cat = str(term.get("category") or term.get("info") or term.get("notes") or "")
+            entries.append((s, variants or [d], _is_person_category(cat)))
     entries.sort(key=lambda kv: len(kv[0]), reverse=True)
     return entries
+
+
+def _normalize_glossary_entries(glossary) -> List[Tuple[str, List[str]]]:
+    """Normalize glossary dict/list into [(src, [dst_variants])] sorted longest-src-first."""
+    return [(src, variants) for src, variants, _ in _normalize_glossary_entries_with_meta(glossary)]
 
 
 def evaluate_translation_quality(
@@ -315,13 +344,16 @@ def evaluate_translation_quality(
         score -= 35
 
     # 6. Longest-match-first glossary check (deduct -15 each, capped at -25)
+    has_person_glossary = False
     if not is_empty and not is_untranslated and glossary:
-        entries = _normalize_glossary_entries(glossary)
+        entries = _normalize_glossary_entries_with_meta(glossary)
         if entries:
             consumed_spans: List[Tuple[int, int]] = []
             norm_tgt = re.sub(r"\s+", "", tgt).lower()
             mismatched = []
-            for g_src, variants in entries:
+            for g_src, variants, is_person in entries:
+                if _is_single_char_person_entry(g_src, variants, is_person):
+                    continue
                 has_latin = bool(re.search(r"[A-Za-z]", g_src))
                 has_hangul = bool(_HANGUL_CHAR_RE.search(g_src))
                 flags = re.I if has_latin else 0
@@ -345,11 +377,13 @@ def evaluate_translation_quality(
                 if not found_outside:
                     continue
                 if not any(re.sub(r"\s+", "", v).lower() in norm_tgt for v in variants):
-                    mismatched.append((g_src, variants[0]))
+                    mismatched.append((g_src, variants[0], is_person))
             if mismatched:
                 score -= min(25, 15 * len(mismatched))
-                for g_src, g_dst in mismatched:
+                for g_src, g_dst, is_person in mismatched:
                     _add("glossary", f"術語不一致：{g_src} 應譯為 {g_dst}")
+                    if is_person:
+                        has_person_glossary = True
 
     score_int = max(0, min(100, int(round(score))))
     confidence = round(score_int / 100.0, 2)
@@ -359,6 +393,7 @@ def evaluate_translation_quality(
         "issue_types": issue_types,
         "issues": issues,
         "is_valid": len(issue_types) == 0 and score_int >= 80,
+        "glossary_person": has_person_glossary,
     }
 
 
@@ -382,6 +417,7 @@ def compute_report_summary_and_chapters(items: List[Dict]) -> Tuple[Dict, List[D
     hangul_leak_count = 0
     anomaly_count = 0
     glossary_count = 0
+    glossary_person_count = 0
     dismissed_count = 0
     chapter_set = set()
 
@@ -410,6 +446,7 @@ def compute_report_summary_and_chapters(items: List[Dict]) -> Tuple[Dict, List[D
                 "confidence": conf,
                 "issue_types": issue_types,
                 "issues": issues,
+                **({"glossary_person": True} if item.get("glossary_person") else {}),
                 **({"chapter_href": ch} if ch is not None else {}),
                 **({"node_index": item["node_index"]} if "node_index" in item else {}),
             })
@@ -421,6 +458,8 @@ def compute_report_summary_and_chapters(items: List[Dict]) -> Tuple[Dict, List[D
             anomaly_count += 1
         if "glossary" in issue_types:
             glossary_count += 1
+            if item.get("glossary_person"):
+                glossary_person_count += 1
 
     problems.sort(key=lambda x: x["confidence"])
     total = len(items or [])
@@ -433,6 +472,7 @@ def compute_report_summary_and_chapters(items: List[Dict]) -> Tuple[Dict, List[D
         "hangul_leak_count": hangul_leak_count,
         "anomaly_count": anomaly_count,
         "glossary_count": glossary_count,
+        "glossary_person_count": glossary_person_count,
         "dismissed_count": dismissed_count,
         "low_quality_count": problem_count,
         "high_quality_count": total - problem_count,
@@ -468,8 +508,10 @@ def build_quality_report_v2(
                 src_text, dst_text, glossary=glossary, source_lang=source_lang, target_lang=target_lang
             )
             confidence = ev["confidence"]
-            issue_types = list(para.get("issue_types") or []) if "批次對齊失敗" in " ".join(para.get("issues") or []) else ev["issue_types"]
-            issues = list(para.get("issues") or []) if "批次對齊失敗" in " ".join(para.get("issues") or []) else ev["issues"]
+            has_align_fail = "批次對齊失敗" in " ".join(para.get("issues") or [])
+            issue_types = list(para.get("issue_types") or []) if has_align_fail else ev["issue_types"]
+            issues = list(para.get("issues") or []) if has_align_fail else ev["issues"]
+            glossary_person = bool(para.get("glossary_person")) if has_align_fail else bool(ev.get("glossary_person"))
             if "批次對齊失敗" in " ".join(issues):
                 confidence = 0.0
         else:
@@ -477,6 +519,7 @@ def build_quality_report_v2(
             confidence = round(raw_conf / 100.0, 2) if raw_conf and raw_conf > 1.0 else float(raw_conf if raw_conf is not None else 1.0)
             issue_types = list(para.get("issue_types") or [])
             issues = list(para.get("issues") or [])
+            glossary_person = bool(para.get("glossary_person"))
 
         item = {
             "index": idx,
@@ -490,6 +533,8 @@ def build_quality_report_v2(
             "edited": bool(para.get("edited", False)),
             "dismissed": bool(para.get("dismissed", False)),
         }
+        if glossary_person:
+            item["glossary_person"] = True
         if para.get("chapter_href") is not None:
             item["chapter_href"] = para["chapter_href"]
         if para.get("node_index") is not None:

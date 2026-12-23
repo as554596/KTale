@@ -78,8 +78,13 @@ def api_configs_collection():
     if not (base_url.startswith('http://') or base_url.startswith('https://')):
         return jsonify({'status': 'error', 'error': 'API URL 必須以 http:// 或 https:// 開頭'}), 400
 
-    encrypted = crypto.encrypt_secret(raw_key)
-    last4 = raw_key[-4:] if len(raw_key) >= 4 else raw_key
+    from app_state import parse_api_keys
+    keys = parse_api_keys(raw_key)
+    norm_raw = '\n'.join(keys) if keys else raw_key
+    encrypted = crypto.encrypt_secret(norm_raw)
+    first_k = keys[0] if keys else raw_key
+    tail = first_k[-4:] if len(first_k) >= 4 else first_k
+    last4 = f"{tail} (+{len(keys) - 1}輪詢)" if len(keys) > 1 else tail
     created = db.create_api_config(
         user_uid=user_uid,
         label=label,
@@ -123,8 +128,15 @@ def api_config_item(config_id):
             return jsonify({'status': 'error', 'error': 'API URL 必須以 http:// 或 https:// 開頭'}), 400
 
     raw_key = (data.get('api_key') or '').strip() if 'api_key' in data else ''
-    encrypted = crypto.encrypt_secret(raw_key) if raw_key else None
-    last4 = (raw_key[-4:] if len(raw_key) >= 4 else raw_key) if raw_key else None
+    from app_state import parse_api_keys
+    keys = parse_api_keys(raw_key) if raw_key else []
+    norm_raw = '\n'.join(keys) if keys else raw_key
+    encrypted = crypto.encrypt_secret(norm_raw) if norm_raw else None
+    if keys:
+        tail = keys[0][-4:] if len(keys[0]) >= 4 else keys[0]
+        last4 = f"{tail} (+{len(keys) - 1}輪詢)" if len(keys) > 1 else tail
+    else:
+        last4 = (raw_key[-4:] if len(raw_key) >= 4 else raw_key) if raw_key else None
     model_name = data.get('model_name', data.get('model'))
 
     updated = db.update_api_config(
@@ -218,7 +230,9 @@ def list_upstream_models():
         'User-Agent': 'KTale/1.0',
     }
     if api_key:
-        headers['Authorization'] = f'Bearer {api_key}'
+        from app_state import parse_api_keys
+        keys = parse_api_keys(api_key)
+        headers['Authorization'] = f'Bearer {keys[0] if keys else api_key}'
     if _is_openrouter_url(normalized_base):
         headers.update(_openrouter_headers())
 
@@ -282,16 +296,8 @@ def test_upstream_model():
     if not model:
         return jsonify({'ok': False, 'status_code': 400, 'error': '請輸入要測試的模型名稱'}), 400
 
-    headers = {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-        'User-Agent': 'KTale/1.0',
-    }
-    if api_key:
-        headers['Authorization'] = f'Bearer {api_key}'
-    if _is_openrouter_url(normalized_base):
-        headers.update(_openrouter_headers())
-
+    from app_state import parse_api_keys
+    key_list = parse_api_keys(api_key) if api_key else ['']
     ping_url = f'{normalized_base}/chat/completions'
     payload_bytes = json.dumps({
         'model': model,
@@ -299,33 +305,50 @@ def test_upstream_model():
         'max_tokens': 1,
         'temperature': 0,
     }).encode('utf-8')
-    req = urllib.request.Request(ping_url, data=payload_bytes, headers=headers, method='POST')
 
-    started = time.perf_counter()
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            raw_body = resp.read().decode('utf-8', errors='replace')
-        latency_ms = max(1, int(round((time.perf_counter() - started) * 1000)))
-        if raw_body:
-            json.loads(raw_body)
-        return jsonify({
-            'ok': True,
-            'model': model,
-            'latency_ms': latency_ms,
-            'message': '連線成功',
-        })
-    except urllib.error.HTTPError as exc:
-        label, out_code = _UPSTREAM_TEST_ERROR_MAP.get(exc.code, (f'上游服務回應錯誤 ({exc.code})', 502))
-        return jsonify({'ok': False, 'status_code': out_code, 'error': label}), out_code
-    except TimeoutError:
-        return jsonify({'ok': False, 'status_code': 504, 'error': '連線逾時'}), 504
-    except urllib.error.URLError as exc:
-        reason = exc.reason
-        if isinstance(reason, TimeoutError) or 'timed out' in str(reason).lower():
+    latencies = []
+    for k_idx, single_key in enumerate(key_list[:20], start=1):
+        headers = {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'User-Agent': 'KTale/1.0',
+        }
+        if single_key:
+            headers['Authorization'] = f'Bearer {single_key}'
+        if _is_openrouter_url(normalized_base):
+            headers.update(_openrouter_headers())
+
+        req = urllib.request.Request(ping_url, data=payload_bytes, headers=headers, method='POST')
+        started = time.perf_counter()
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw_body = resp.read().decode('utf-8', errors='replace')
+            latencies.append(max(1, int(round((time.perf_counter() - started) * 1000))))
+            if raw_body:
+                json.loads(raw_body)
+        except urllib.error.HTTPError as exc:
+            label, out_code = _UPSTREAM_TEST_ERROR_MAP.get(exc.code, (f'上游服務回應錯誤 ({exc.code})', 502))
+            prefix = f'第 {k_idx} 把金鑰：{label}' if len(key_list) > 1 else label
+            return jsonify({'ok': False, 'status_code': out_code, 'error': prefix}), out_code
+        except TimeoutError:
             return jsonify({'ok': False, 'status_code': 504, 'error': '連線逾時'}), 504
-        return jsonify({'ok': False, 'status_code': 502, 'error': '無法連線至上游端點'}), 502
-    except Exception:
-        return jsonify({'ok': False, 'status_code': 502, 'error': '測試連線時發生上游回應異常'}), 502
+        except urllib.error.URLError as exc:
+            reason = exc.reason
+            if isinstance(reason, TimeoutError) or 'timed out' in str(reason).lower():
+                return jsonify({'ok': False, 'status_code': 504, 'error': '連線逾時'}), 504
+            return jsonify({'ok': False, 'status_code': 502, 'error': '無法連線至上游端點'}), 502
+        except Exception:
+            return jsonify({'ok': False, 'status_code': 502, 'error': '測試連線時發生上游回應異常'}), 502
+
+    avg_ms = max(1, int(round(sum(latencies) / max(len(latencies), 1))))
+    msg = f'連線成功（共 {len(latencies)} 把金鑰輪詢）' if len(latencies) > 1 else '連線成功'
+    return jsonify({
+        'ok': True,
+        'model': model,
+        'key_count': len(latencies),
+        'latency_ms': avg_ms,
+        'message': msg,
+    })
 
 
 @auth_bp.route('/api/prompts', methods=['GET', 'POST'])

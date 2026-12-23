@@ -42,6 +42,16 @@ function setStageSessionKey(role, value) {
     }
 }
 
+function _parseApiKeyList(raw) {
+    return Array.from(new Set(
+        String(raw || '').split(/[\r\n,;]+/).map(s => s.trim()).filter(Boolean)
+    ));
+}
+
+function _encodeApiKeysForHeader(raw) {
+    return _parseApiKeyList(raw).join(',');
+}
+
 function getByokKeyForRole(role) {
     return getStageSessionKey(role);
 }
@@ -59,7 +69,7 @@ async function apiFetch(path, options = {}) {
     const headers = new Headers(options.headers || {});
     const byokRole = options.byokRole;
     if (byokRole) {
-        const userKey = getByokKeyForRole(byokRole);
+        const userKey = _encodeApiKeysForHeader(getByokKeyForRole(byokRole));
         if (userKey) {
             headers.set('X-User-API-Key', userKey);
         }
@@ -468,14 +478,16 @@ function updateStageKeyNote(stage) {
     const selectedId = document.getElementById(`${stage}ApiConfigSelect`)?.value || '';
     const selectedCfg = (isAuth && selectedId) ? state.apiConfigs.find(c => c.id === selectedId) : null;
     const inlineKey = getStageSessionKey(stage);
+    const keyCount = _parseApiKeyList(inlineKey).length;
 
     if (inlineKey) {
-        if (keyInput) keyInput.placeholder = '貼上 API Key（例如 sk-...）';
+        if (keyInput) keyInput.placeholder = '貼上 API Key（支援一行一個 Key 自動輪詢）';
         if (noteEl) {
             noteEl.classList.remove('saved-active');
+            const poolNote = keyCount > 1 ? `（共 ${keyCount} 把金鑰自動輪詢）` : '';
             noteEl.textContent = selectedCfg
-                ? `已輸入工作階段金鑰（僅存於目前分頁 sessionStorage，將暫時覆寫「${selectedCfg.label}」）。`
-                : '僅暫存於目前分頁 sessionStorage，不會寫入資料庫。';
+                ? `已輸入工作階段金鑰${poolNote}（僅存於目前分頁 sessionStorage，將暫時覆寫「${selectedCfg.label}」）。`
+                : `已載入金鑰${poolNote}，僅暫存於目前分頁 sessionStorage，不會寫入資料庫。`;
         }
         return;
     }
@@ -537,6 +549,12 @@ function onStageKeyInput(stage) {
 function toggleStageKeyVisibility(stage, btn) {
     const input = document.getElementById(`${stage}ApiKey`);
     if (!input) return;
+    if (input.tagName === 'TEXTAREA') {
+        const isHidden = input.classList.contains('api-key-masked');
+        input.classList.toggle('api-key-masked', !isHidden);
+        if (btn) btn.textContent = isHidden ? '隱藏' : '顯示';
+        return;
+    }
     const isHidden = input.type === 'password';
     input.type = isHidden ? 'text' : 'password';
     if (btn) btn.textContent = isHidden ? '隱藏' : '顯示';
@@ -717,7 +735,7 @@ async function testModelConnection(stage) {
     try {
         const headers = { 'Content-Type': 'application/json' };
         if (inlineKey) {
-            headers['X-User-API-Key'] = inlineKey;
+            headers['X-User-API-Key'] = _encodeApiKeysForHeader(inlineKey);
         }
         const response = await apiFetch('/api/models/test', {
             method: 'POST',

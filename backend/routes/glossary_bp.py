@@ -475,6 +475,7 @@ def _start_review_task(
     source_files=None,
     only_new=False,
     locked_indices=None,
+    auto_unify=True,
 ):
     """Launch or resume a glossary review task preserving batch checkpoints."""
     existing = tasks.get(task_id) if resume else None
@@ -529,6 +530,7 @@ def _start_review_task(
             'source_files': list(source_files or []),
             'only_new': bool(only_new),
             'locked_indices': initial_locked,
+            'auto_unify': bool(auto_unify),
         },
         'checkpoint': checkpoint,
     }
@@ -622,6 +624,60 @@ def _start_review_task(
                         if final_glossary[li].get('contexts'):
                             orig_locked['contexts'] = final_glossary[li]['contexts']
                         final_glossary[li] = orig_locked
+
+            # Automatically run related-term unification (names, titles, orgs, places) unless cancelled or disabled
+            if auto_unify and not cancel_event.is_set() and len(final_glossary) >= 2:
+                try:
+                    try:
+                        from name_unifier import unify_related_names
+                    except ImportError:
+                        from glossary.name_unifier import unify_related_names
+
+                    tasks[task_id]['progress'] = {
+                        'current': len(enriched_glossary),
+                        'total': len(enriched_glossary),
+                        'percent': 95,
+                        'message': '正在自動統一關聯譯名（人名／稱謂／組織／地名）...',
+                    }
+                    unify_res = unify_related_names(
+                        final_glossary,
+                        client,
+                        model=model,
+                        output_language=norm_lang,
+                        concurrency=concurrency,
+                        batch_size=max(20, batch_size),
+                    )
+                    proposals_by_src = {
+                        str(p.get('source') or '').strip(): p
+                        for p in (unify_res.get('proposals') or [])
+                        if str(p.get('source') or '').strip() and str(p.get('suggested_translation') or '').strip()
+                    }
+                    if proposals_by_src:
+                        for entry in final_glossary:
+                            if bool(entry.get('approved')) and not bool(entry.get('is_new')):
+                                continue
+                            if entry.get('review_action') == 'drop':
+                                continue
+                            esrc = str(entry.get('src') or '').strip()
+                            prop = proposals_by_src.get(esrc)
+                            if not prop:
+                                continue
+                            new_dst = str(prop.get('suggested_translation') or '').strip()
+                            old_dst = str(entry.get('dst') or '')
+                            if new_dst and new_dst != old_dst:
+                                if not entry.get('original_translation'):
+                                    entry['original_translation'] = old_dst
+                                entry['dst'] = new_dst
+                                entry['review_action'] = 'modify'
+                                p_reason = str(prop.get('reason') or '統一關聯譯名').strip()
+                                cur_reason = str(entry.get('review_reason') or '').strip()
+                                entry['review_reason'] = (
+                                    f"{cur_reason}；{p_reason}"
+                                    if cur_reason and p_reason not in cur_reason
+                                    else (cur_reason or p_reason)
+                                )
+                except Exception as unify_err:
+                    print(f"Auto unify_related_names skipped: {unify_err}")
 
             kept_count = sum(1 for t in final_glossary if (t.get('review_action') or 'keep') == 'keep')
             modified_count = sum(1 for t in final_glossary if t.get('review_action') == 'modify')
@@ -780,6 +836,7 @@ def review_glossary():
         source_files=source_files,
         only_new=bool(data.get('only_new', False)),
         locked_indices=data.get('locked_indices') or None,
+        auto_unify=bool(data.get('auto_unify', True)),
     )
 
     return jsonify({'status': 'success', 'task_id': task_id})

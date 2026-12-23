@@ -862,7 +862,7 @@ def test_extract_and_review_failure_logs_and_selective_retry(monkeypatch):
             self.fail_second = fail_second
 
         def create(self, **kwargs):
-            prompt = kwargs['messages'][0]['content']
+            prompt = kwargs['messages'][-1]['content']
             extract_calls.append(prompt)
             if self.fail_second and 'FAIL_CHUNK' in prompt:
                 raise RuntimeError('HTTP 429 rate limit exceeded')
@@ -1083,7 +1083,7 @@ def test_incremental_glossary_extract_preserves_locked_terms():
     captured_prompts = []
 
     def fake_create(**kwargs):
-        captured_prompts.append(kwargs['messages'][0]['content'])
+        captured_prompts.append(kwargs['messages'][-1]['content'])
         # LLM erroneously tries to rename '노아' to '諾阿' while extracting new '에단'
         payload = json.dumps([
             {'src': '노아', 'dst': '諾阿', 'info': '男性人名'},
@@ -1220,6 +1220,197 @@ def test_build_locked_reference_context_surfaces_similar_fullname_beyond_general
     assert '아르카디아 성' in ctx and '아르카디아 제국→阿爾卡迪亞帝國' in ctx
     assert '드래곤 마법탑' in ctx and '드래곤 길드→龍之公會' in ctx
     assert '高度相似' in ctx
+
+
+def test_glossary_extract_and_review_token_optimizations():
+    from glossary.glossary_extractor_llm import GlossaryExtractor
+    from glossary.glossary_review_engine import GlossaryReviewEngine
+
+    # 1. Stage 02 extract sends identical static system prompt across batches (Context Cache)
+    ext_messages = []
+
+    def fake_extract_create(**kwargs):
+        ext_messages.append(kwargs['messages'])
+        usr = kwargs['messages'][-1]['content']
+        term = '노아' if '노아' in usr else '소피아'
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps([
+                {'src': term, 'dst': '諾亞' if term == '노아' else '索菲亞', 'info': '人名'}
+            ], ensure_ascii=False)))]
+        )
+
+    ext = GlossaryExtractor(api_key='sk-test', model='deepseek-chat', custom_prompt='保持奇幻風格')
+    ext.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_extract_create)))
+    ext.extract_from_text_chunks(['노아 등장', '소피아 등장'], output_language='zh-HK')
+    assert len(ext_messages) == 2
+    assert ext_messages[0][0]['role'] == 'system'
+    assert ext_messages[0][0]['content'] == ext_messages[1][0]['content']
+    assert '強制輸出協議' in ext_messages[0][0]['content']
+    assert '強制輸出協議' not in ext_messages[0][1]['content']
+
+    # 2. Stage 03 review puts static rules in system, trims contexts<=5, drops indent=2, and accepts sparse keep-omitted / [] output
+    rev_messages = []
+
+    def fake_review_create(**kwargs):
+        rev_messages.append(kwargs['messages'])
+        usr = kwargs['messages'][-1]['content']
+        if '사오정' in usr:
+            # Sparse output: omit '노아' (keep) and only return modified '사오정'
+            content = json.dumps([{
+                'source': '사오정',
+                'translation': '沙悟淨',
+                'category': '男性人名',
+                'action': 'modify',
+                'reason': '慣用語修正',
+            }], ensure_ascii=False)
+        else:
+            # All-keep batch returns literal []
+            content = '[]'
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+    rev_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_review_create)))
+    eng = GlossaryReviewEngine(client=rev_client, model='deepseek-chat', output_language='zh-HK')
+
+    many_contexts = [f'語境句子 {i}' for i in range(12)]
+    prompt = eng._build_review_user_prompt(
+        [{'src': '노아', 'dst': '諾亞', 'info': '男性人名', 'frequency': 10, 'contexts': many_contexts}],
+        novel_background='',
+        round_num=1,
+    )
+    assert '\n  {' not in prompt  # compact JSON, no indent=2
+    assert '語境句子 9' in prompt and '語境句子 10' not in prompt  # keeps 10 representative contexts
+    assert '本地化規範' not in prompt  # moved into static system prompt
+
+    terms = [
+        {'src': '노아', 'dst': '諾亞', 'info': '男性人名', 'frequency': 10, 'contexts': many_contexts},
+        {'src': '사오정', 'dst': '沙五正', 'info': '男性人名', 'frequency': 3, 'contexts': ['사오정처럼 굴지 마.']},
+        {'src': '단역1', 'dst': '配角一', 'info': '其他', 'frequency': 1, 'contexts': ['단역1']},
+    ]
+    reviewed, mods = eng.first_round_review(terms, '', batch_size=2, concurrency=1)
+    assert len(rev_messages) == 2
+    assert rev_messages[0][0]['content'] == rev_messages[1][0]['content']  # identical system prompt for cache
+    by_src = {t['src']: t for t in reviewed}
+    assert by_src['노아']['dst'] == '諾亞' and by_src['노아']['review_action'] == 'keep'
+    assert by_src['사오정']['dst'] == '沙悟淨' and by_src['사오정']['review_action'] == 'modify'
+    assert by_src['단역1']['dst'] == '配角一' and by_src['단역1']['review_action'] == 'keep'
+    assert len(mods) == 1
+
+
+def test_review_glossary_auto_unifies_related_names_and_preserves_locked(client_and_db, monkeypatch):
+    import db
+    from routes import glossary_bp
+
+    client, db_path, _ = client_and_db
+    uid = 'user_test_1'
+    db.upsert_user(uid, email='tester@example.com', db_path=db_path)
+    db.create_project(uid, 'auto_unify.epub', 'epub', status='uploaded', project_id='proj_auto_unify', meta={}, db_path=db_path)
+
+    call_stages = []
+
+    class FakeClient:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            user_msg = kwargs['messages'][-1]['content']
+            if '候選關聯詞群' in user_msg:
+                call_stages.append('unify')
+                content = json.dumps({
+                    'proposals': [
+                        {
+                            'cluster_id': 1,
+                            'source': '도현',
+                            'current_translation': '道憲',
+                            'suggested_translation': '道賢',
+                            'canonical_source': '김도현',
+                            'reason': '對齊已鎖定全名 김도현（金道賢）',
+                        }
+                    ]
+                }, ensure_ascii=False)
+            else:
+                call_stages.append('review')
+                content = json.dumps([
+                    {
+                        'source': '도현',
+                        'original_translation': '道憲',
+                        'translation': '道憲',
+                        'category': '男性人名',
+                        'action': 'keep',
+                        'reason': '',
+                    }
+                ], ensure_ascii=False)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+    monkeypatch.setattr(glossary_bp, '_build_openai_client', lambda api_key, base_url: FakeClient())
+    monkeypatch.setattr(glossary_bp, '_resolve_llm_config', lambda data, user_uid=None, role='review': ('sk-fake', 'https://api.deepseek.com', 'deepseek-chat'))
+
+    resp = client.post(
+        '/api/review_glossary',
+        json={
+            'project_id': 'proj_auto_unify',
+            'only_new': True,
+            'glossary': [
+                {'src': '김도현', 'dst': '金道賢', 'info': '男性人名', 'category': '男性人名', 'approved': True, 'is_new': False},
+                {'src': '도현', 'dst': '道憲', 'info': '男性人名', 'category': '男性人名', 'approved': False, 'is_new': True},
+            ],
+            'batch_size': 10,
+            'concurrency': 1,
+        },
+        headers=_auth_headers(),
+    )
+    assert resp.status_code == 200
+    tid = resp.get_json()['task_id']
+    for _ in range(40):
+        st = client.get(f'/api/progress/{tid}', headers=_auth_headers()).get_json()
+        if st.get('status') in ('completed', 'error'):
+            break
+        time.sleep(0.05)
+
+    assert st['status'] == 'completed'
+    assert 'review' in call_stages and 'unify' in call_stages
+    by_src = {t['src']: t for t in st['result']['glossary']}
+    assert by_src['김도현']['dst'] == '金道賢'
+    assert by_src['도현']['dst'] == '道賢'
+    assert by_src['도현']['review_action'] == 'modify'
+    assert '金道賢' in by_src['도현']['review_reason']
+
+
+def test_multi_key_round_robin_and_429_failover(monkeypatch):
+    import openai
+    import app_state
+
+    keys = app_state.parse_api_keys("sk-key-1\nsk-key-2\nsk-key-3\nsk-key-1")
+    assert keys == ['sk-key-1', 'sk-key-2', 'sk-key-3']
+
+    used_keys = []
+
+    class FakeOpenAI:
+        def __init__(self, api_key=None, **_kwargs):
+            self.api_key = api_key
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+            self.models = SimpleNamespace(list=lambda **_kw: SimpleNamespace(data=[]))
+
+        def _create(self, **_kwargs):
+            used_keys.append(self.api_key)
+            if self.api_key == 'sk-key-2' and used_keys.count('sk-key-2') == 1:
+                err = RuntimeError('HTTP 429 rate limit')
+                err.status_code = 429
+                raise err
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=f'ok:{self.api_key}'))])
+
+    monkeypatch.setattr(openai, 'OpenAI', FakeOpenAI)
+    client = app_state._build_openai_client("sk-key-1\nsk-key-2\nsk-key-3", "https://api.deepseek.com")
+
+    r1 = client.chat.completions.create(model='deepseek-chat', messages=[])
+    r2 = client.chat.completions.create(model='deepseek-chat', messages=[])
+    r3 = client.chat.completions.create(model='deepseek-chat', messages=[])
+
+    # r1 -> sk-key-1; r2 -> sk-key-2 hits 429 and fails over to sk-key-3; r3 -> sk-key-3
+    assert r1.choices[0].message.content == 'ok:sk-key-1'
+    assert r2.choices[0].message.content == 'ok:sk-key-3'
+    assert r3.choices[0].message.content == 'ok:sk-key-3'
+    assert used_keys == ['sk-key-1', 'sk-key-2', 'sk-key-3', 'sk-key-3']
+
 
 
 

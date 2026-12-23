@@ -217,6 +217,7 @@ def test_stop_stage2_review_halts_remaining_batches_and_preserves_partial(client
             "glossary": glossary,
             "base_url": "https://api.deepseek.com",
             "model": "deepseek-chat",
+            "auto_unify": False,
         },
     )
     assert res.status_code == 200

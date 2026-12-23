@@ -239,6 +239,69 @@
 
                     <div class="alert hidden" id="epubMergeStatus" style="margin-top:12px;margin-bottom:0;"></div>
                 </div>
+
+                <div class="card" id="batchReplaceCard">
+                    <div class="card-title">批量替換工具（0 Token）</div>
+                    <div class="card-subtitle">同時對多個已翻譯專案或本機 EPUB / TXT 檔案執行順序批量替換（支援純文字、正則表達式、匯入 <code>.txt</code> / <code>.red</code> / <code>.json</code> 規則）</div>
+
+                    <div class="batch-replace-mode-tabs">
+                        <button type="button" class="btn btn-sm btn-primary" id="btnBrModeFiles" onclick="switchBatchReplaceMode('files')">上傳本機 EPUB / TXT</button>
+                        <button type="button" class="btn btn-sm btn-secondary" id="btnBrModeProjects" onclick="switchBatchReplaceMode('projects')">套用至已保存專案</button>
+                    </div>
+
+                    <div id="brFilesPane" class="br-target-pane">
+                        <div class="epub-merge-toolbar">
+                            <input type="file" id="batchReplaceFilesInput" accept=".epub,.txt" multiple style="display:none" onchange="handleBatchReplaceFileSelect(event)">
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="document.getElementById('batchReplaceFilesInput').click()">選擇 EPUB / TXT 檔案（可多選）</button>
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="clearBatchReplaceFiles()">清空檔案</button>
+                        </div>
+                        <div class="br-file-chips" id="batchReplaceFilesList">
+                            <span style="font-size:12.5px;color:var(--text-muted);">尚未選擇檔案</span>
+                        </div>
+                    </div>
+
+                    <div id="brProjectsPane" class="br-target-pane hidden">
+                        <div class="epub-merge-project-picker">
+                            <select class="form-select" id="batchReplaceProjectSelect" style="flex:1;min-width:220px;">
+                                <option value="">選擇已完成的專案或合集...</option>
+                            </select>
+                            <span style="font-size:12px;color:var(--text-muted);">套用後將直接寫回已譯檔案並重掃質量報告</span>
+                        </div>
+                    </div>
+
+                    <div class="br-rules-toolbar">
+                        <div class="br-rules-toolbar-left">
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="addBatchReplaceRule()">+ 新增規則</button>
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="toggleBatchReplacePaste()">貼上規則文字</button>
+                            <input type="file" id="batchReplaceRuleFileInput" accept=".txt,.json,.red" style="display:none" onchange="handleBatchReplaceRuleFileImport(event)">
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="document.getElementById('batchReplaceRuleFileInput').click()">匯入規則 (.txt/.red/.json)</button>
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="exportBatchReplaceRulesTxt()">匯出 .txt</button>
+                        </div>
+                        <div class="br-rules-toolbar-right">
+                            <input type="text" class="form-input br-rule-search" id="batchReplaceRuleSearch" placeholder="搜尋規則..." oninput="_renderBatchReplaceRules()">
+                            <span class="br-rule-count" id="batchReplaceRuleCount">0 條規則</span>
+                        </div>
+                    </div>
+
+                    <div class="br-paste-box hidden" id="batchReplacePasteBox">
+                        <label class="form-label" for="batchReplacePasteInput" style="font-size:12px;">每行一條 <code>原文-&gt;譯文</code> 或 <code>原文#-&gt;#譯文</code>（<code>#</code> 開頭為註解，亦可貼 JSON）</label>
+                        <textarea class="form-textarea" id="batchReplacePasteInput" rows="4" placeholder="舊譯名->新譯名&#10;^第(\d+)章->第 \1 章" style="font-family:var(--font-mono);font-size:12.5px;"></textarea>
+                        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="toggleBatchReplacePaste(false)">取消</button>
+                            <button type="button" class="btn btn-primary btn-sm" onclick="importBatchReplacePastedRules()">解析並加入</button>
+                        </div>
+                    </div>
+
+                    <div class="br-rules-container" id="batchReplaceRulesContainer"></div>
+
+                    <div class="br-footer">
+                        <button type="button" class="btn btn-secondary" id="btnPreviewBatchReplace" onclick="runBatchReplaceTool(true)">預覽替換影響</button>
+                        <button type="button" class="btn btn-primary" id="btnApplyBatchReplace" onclick="runBatchReplaceTool(false)">套用替換並下載 / 更新</button>
+                    </div>
+
+                    <div class="alert hidden" id="batchReplaceStatus" style="margin-top:12px;margin-bottom:0;"></div>
+                    <div class="br-report-box hidden" id="batchReplaceReportBox"></div>
+                </div>
             </div>
 
             <!-- Glossary Extract Page -->
@@ -434,7 +497,7 @@
                             <span>僅校對新增術語 (<span class="mono" id="reviewNewCount">0</span>)</span>
                         </button>
                         <button class="btn btn-primary btn-block" id="btnReview" onclick="reviewGlossary()" disabled>
-                            <span>開始批次校對</span>
+                            <span>開始批次校對（自動統一關聯譯名）</span>
                         </button>
                         <button type="button" class="btn btn-stop hidden" id="btnStopReview" onclick="stopStageTask('review')" disabled>
                             停止
@@ -505,9 +568,12 @@
                             <option value="人名">人名</option>
                             <option value="男性人名">男性人名</option>
                             <option value="女性人名">女性人名</option>
+                            <option value="性別不明">性別不明</option>
                             <option value="組織">組織</option>
                             <option value="職稱">職稱</option>
                             <option value="場所">場所</option>
+                            <option value="地名">地名</option>
+                            <option value="專有名詞">專有名詞</option>
                             <option value="其他">其他</option>
                         </select>
                         <input type="text" class="form-input" id="newGlossaryDst" placeholder="譯名（如：金道賢；多譯名用 / 分隔）">
@@ -526,6 +592,20 @@
                         </div>
                         <div class="glossary-toolbar-actions">
                             <button type="button" class="btn btn-secondary btn-sm" onclick="selectLowFrequencyTerms()">選取低頻詞 (≤1次)</button>
+                            <select class="form-select glossary-bulk-cat-select" id="bulkGlossaryCategorySelect" aria-label="批量修改分類" onchange="onBulkGlossaryCategorySelectChange(this)">
+                                <option value="人名">人名</option>
+                                <option value="男性人名">男性人名</option>
+                                <option value="女性人名">女性人名</option>
+                                <option value="性別不明">性別不明</option>
+                                <option value="組織">組織</option>
+                                <option value="職稱">職稱</option>
+                                <option value="場所">場所</option>
+                                <option value="地名">地名</option>
+                                <option value="專有名詞">專有名詞</option>
+                                <option value="其他">其他</option>
+                                <option value="__custom__">＋ 自訂分類...</option>
+                            </select>
+                            <button type="button" class="btn btn-secondary btn-sm" id="btnBulkCategoryGlossary" onclick="applyBulkGlossaryCategory()" disabled>批量改分類 (<span id="selectedGlossaryCatCount">0</span>)</button>
                             <button type="button" class="btn btn-danger-outline btn-sm" id="btnBulkDeleteGlossary" onclick="deleteSelectedGlossaryTerms()" disabled>刪除選中 (<span id="selectedGlossaryCount">0</span>)</button>
                         </div>
                     </div>
@@ -539,9 +619,12 @@
                             <button type="button" class="glossary-pill" data-filter="modified" onclick="setGlossaryCategoryFilter('modified')">已優化</button>
                             <button type="button" class="glossary-pill" data-filter="drop" onclick="setGlossaryCategoryFilter('drop')">建議移除</button>
                         </div>
-                        <select class="form-select glossary-category-select" id="glossaryCategoryFilter" onchange="onGlossaryFilterChange()" aria-label="依分類篩選">
-                            <option value="">全部分類 (0)</option>
-                        </select>
+                        <div class="glossary-category-controls">
+                            <select class="form-select glossary-category-select" id="glossaryCategoryFilter" onchange="onGlossaryFilterChange()" aria-label="依分類篩選">
+                                <option value="">全部分類 (0)</option>
+                            </select>
+                            <button type="button" class="btn btn-secondary btn-sm" id="btnRenameGlossaryCategory" onclick="renameGlossaryCategory()" title="將指定分類整批改為新分類名稱（例如：男性人名 → 人名）">修改分類名</button>
+                        </div>
                     </div>
 
                     <div id="reviewList"></div>
@@ -828,7 +911,7 @@
                                 </div>
                             </div>
                             <div class="model-input-row">
-                                <input type="password" class="form-input" id="extractApiKey" placeholder="貼上 API Key（例如 sk-...）" autocomplete="off" oninput="onStageKeyInput('extract')">
+                                <textarea class="form-input api-key-textarea api-key-masked" id="extractApiKey" rows="2" placeholder="貼上 API Key（支援一行一個 Key 自動輪詢）" autocomplete="off" spellcheck="false" oninput="onStageKeyInput('extract')"></textarea>
                                 <button type="button" class="btn btn-secondary btn-sm" id="extractKeyToggleBtn" onclick="toggleStageKeyVisibility('extract', this)">顯示</button>
                             </div>
                             <div class="stage-save-bar hidden" id="extractSaveInlineBar">
@@ -892,7 +975,7 @@
                                 </div>
                             </div>
                             <div class="model-input-row">
-                                <input type="password" class="form-input" id="reviewApiKey" placeholder="貼上 API Key（例如 sk-...）" autocomplete="off" oninput="onStageKeyInput('review')">
+                                <textarea class="form-input api-key-textarea api-key-masked" id="reviewApiKey" rows="2" placeholder="貼上 API Key（支援一行一個 Key 自動輪詢）" autocomplete="off" spellcheck="false" oninput="onStageKeyInput('review')"></textarea>
                                 <button type="button" class="btn btn-secondary btn-sm" id="reviewKeyToggleBtn" onclick="toggleStageKeyVisibility('review', this)">顯示</button>
                             </div>
                             <div class="stage-save-bar hidden" id="reviewSaveInlineBar">
@@ -956,7 +1039,7 @@
                                 </div>
                             </div>
                             <div class="model-input-row">
-                                <input type="password" class="form-input" id="translateApiKey" placeholder="貼上 API Key（例如 sk-...）" autocomplete="off" oninput="onStageKeyInput('translate')">
+                                <textarea class="form-input api-key-textarea api-key-masked" id="translateApiKey" rows="2" placeholder="貼上 API Key（支援一行一個 Key 自動輪詢）" autocomplete="off" spellcheck="false" oninput="onStageKeyInput('translate')"></textarea>
                                 <button type="button" class="btn btn-secondary btn-sm" id="translateKeyToggleBtn" onclick="toggleStageKeyVisibility('translate', this)">顯示</button>
                             </div>
                             <div class="stage-save-bar hidden" id="translateSaveInlineBar">

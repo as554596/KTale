@@ -387,37 +387,70 @@ class GlossaryReviewEngine:
         self.output_language = normalize_output_language(output_language)
         self.modification_history = []  # Records all modifications
 
-    def _build_system_prompt(self, output_language: Optional[str] = None) -> str:
+    def _build_system_prompt(self, output_language: Optional[str] = None, round_num: int = 1) -> str:
+        """Build static per-job system prompt containing all rules & JSON protocol for Context Cache."""
         lang = normalize_output_language(output_language or self.output_language)
+        custom_section = ""
+        if self.custom_prompt and str(self.custom_prompt).strip():
+            custom_section = f"\n\n額外校對指示（風格與內容層）：\n{str(self.custom_prompt).strip()}"
+
         if lang == 'simplified':
-            return (
+            base = (
                 "你是专业的韩文翻译术语审查员。"
                 "请结合上下文语境准确审校术语译名，保持称号、人名和专有名词前后完全一致；"
                 "若非人名术语在不同语境确有超过一个合理译名，可用半形斜线 / 分隔（如：公司内部/男子），让正文翻译 AI 依上下文自选；"
-                "仅当语境明确提及血缘/家庭兄弟姐妹关系时，在 sibling_note 简明标注手足关系并严格返回 JSON 数组。"
+                "仅当语境明确提及血缘/家庭兄弟姐妹关系时，在 sibling_note 简明标注手足关系。\n"
             )
-        if lang == 'zh-TW':
-            return (
+        elif lang == 'zh-TW':
+            base = (
                 "你是專業的韓文翻譯術語審查員。\n"
                 "【繁體中文（台灣）書面語與台灣讀者本地化規範（務必嚴格遵守）】\n"
                 "1. 目標文體：自然、典雅的「繁體中文書面語」，符合台灣讀者的閱讀與文化習慣。\n"
                 "2. 嚴禁廣東話口語字（佢、係、啲、唔、嘅、喺、咗、咁、冇、乜、嘢、嚟），並避免中國內地專用詞與生硬直譯（例如：韓國「수능」依語境譯為「學測」「大考」或「大學入學試」而非「高考」；「원룸」譯為「套房」而非「單間套房」；「網路」「軟體」「資訊」採用台灣慣用寫法）。\n"
                 "3. 繁體字與英文縮寫規範：確保全部輸出皆為純正繁體中文（零簡體字殘留）；英文縮寫與中文之間（如 WS 系列詞條）在同組詞條中必須保持完全統一的空格與命名規則。\n"
-                "4. 不可擅自刪除詞條：即使判斷某詞條為普通詞彙建議移除，也必須在回傳 JSON 中保留該項目並設定 action 為 \"drop\"，讓譯者審核決定。\n"
+                "4. 不可擅自刪除詞條：若判斷某詞條為純普通名詞或非專有名詞建議移除，請設定 action 為 \"drop\"。\n"
                 "5. 兄弟姊妹偵測原則：僅當語境明確出現血緣／家庭兄弟姊妹線索時才填寫 sibling_note，禁止臆測或標記情侶／職場敬稱。\n"
-                "6. 多義詞斜線規範：若非人名詞條依書中不同語境確有多於一個合理譯名，可用半形斜線 / 分隔保留多個候選譯名（例：公司內部/男子），讓正文翻譯 AI 依前後文擇一使用；無錯誤時應保留有效斜線譯名。"
+                "6. 多義詞斜線規範：若非人名詞條依書中不同語境確有多於一個合理譯名，可用半形斜線 / 分隔保留多個候選譯名（例：公司內部/男子），讓正文翻譯 AI 依前後文擇一使用；無錯誤時應保留有效斜線譯名。\n"
             )
-        return (
-            "你是專業的韓文翻譯術語審查員。\n"
-            "【繁體中文書面語與香港讀者本地化規範（務必嚴格遵守）】\n"
-            "1. 目標文體：自然、典雅的「繁體中文書面語」，符合香港讀者的閱讀與文化習慣。\n"
-            "2. 嚴禁廣東話口語字：絕對不可使用「佢、係、啲、唔、嘅、喺、咗、咁、冇、乜、嘢、嚟」等粵語口語或方言用字。\n"
-            "3. 避免中國內地專用詞與生硬直譯：優先採用自然繁體書面語（例如：韓國「수능」避免譯作「高考」，應譯為「公開試」「大考」或「大學入學試」；「원룸」避免譯作「單間套房」，應譯為「開放式單位」或「套房」）。\n"
-            "4. 繁體字與英文縮寫規範：確保全部輸出皆為純正繁體中文（零簡體字殘留）；英文縮寫與中文之間（如 WS 系列詞條）在同組詞條中必須保持完全統一的空格與命名規則。\n"
-            "5. 不可擅自刪除詞條：即使判斷某詞條為普通詞彙建議移除，也必須在回傳 JSON 中保留該項目並設定 action 為 \"drop\"，讓譯者審核決定。\n"
-            "6. 兄弟姊妹偵測原則：僅當語境明確出現血緣／家庭兄弟姊妹線索時才填寫 sibling_note，禁止臆測或標記情侶／職場敬稱。\n"
-            "7. 多義詞斜線規範：若非人名詞條依書中不同語境確有多於一個合理譯名，可用半形斜線 / 分隔保留多個候選譯名（例：公司內部/男子），讓正文翻譯 AI 依前後文擇一使用；無錯誤時應保留有效斜線譯名。"
+        else:
+            base = (
+                "你是專業的韓文翻譯術語審查員。\n"
+                "【繁體中文書面語與香港讀者本地化規範（務必嚴格遵守）】\n"
+                "1. 目標文體：自然、典雅的「繁體中文書面語」，符合香港讀者的閱讀與文化習慣。\n"
+                "2. 嚴禁廣東話口語字：絕對不可使用「佢、係、啲、唔、嘅、喺、咗、咁、冇、乜、嘢、嚟」等粵語口語或方言用字。\n"
+                "3. 避免中國內地專用詞與生硬直譯：優先採用自然繁體書面語（例如：韓國「수능」避免譯作「高考」，應譯為「公開試」「大考」或「大學入學試」；「원룸」避免譯作「單間套房」，應譯為「開放式單位」或「套房」）。\n"
+                "4. 繁體字與英文縮寫規範：確保全部輸出皆為純正繁體中文（零簡體字殘留）；英文縮寫與中文之間（如 WS 系列詞條）在同組詞條中必須保持完全統一的空格與命名規則。\n"
+                "5. 不可擅自刪除詞條：若判斷某詞條為純普通名詞或非專有名詞建議移除，請設定 action 為 \"drop\"。\n"
+                "6. 兄弟姊妹偵測原則：僅當語境明確出現血緣／家庭兄弟姊妹線索時才填寫 sibling_note，禁止臆測或標記情侶／職場敬稱。\n"
+                "7. 多義詞斜線規範：若非人名詞條依書中不同語境確有多於一個合理譯名，可用半形斜線 / 分隔保留多個候選譯名（例：公司內部/男子），讓正文翻譯 AI 依前後文擇一使用；無錯誤時應保留有效斜線譯名。\n"
+            )
+
+        if round_num == 1:
+            rules = (
+                "\n審查規則：\n"
+                "- 結合語境判斷是否為慣用語／俗語、角色性別（男性人名／女性人名／性別不明）與上下級關係。\n"
+                "- 同批已聚類相關職稱、姓氏、組織前綴，須確保譯名與英文縮寫空格 100% 統一。\n"
+                "- 血緣手足偵測（僅限兄弟姊妹）：僅當 `contexts` 明確出現血緣線索（`여동생`、`남동생`、`동생`、`친형`、`친오빠`、`친누나`、`친언니`、`쌍둥이` 等）時於 `sibling_note` 填寫精簡無括號中文（例：`有妹妹：姜潤`）；性別誤判時須同步修改 `category` 並設 action 為 `modify`。\n"
+                "- 權重等級（tier）：`S`（出現於背景設定）與 `A`（高頻詞 ≥5）屬核心設定，優先保留並嚴格統一；`C`（低頻詞 <5）僅在明顯誤譯或確屬普通詞彙時謹慎修訂或標記 `drop`。"
+            )
+            cat_hint = "建議分類（僅有變更時填寫）"
+        else:
+            rules = (
+                "\n一致性審查規則（第 2 輪）：\n"
+                "- 性別判斷必須明確標註（男性人名／女性人名）；相似發音或家族成員保持譯名風格一致。\n"
+                "- 僅當 `contexts` 明確提及血緣兄弟姊妹時填寫無括號 `sibling_note`。"
+            )
+            cat_hint = "建議分類（必須包含性別）"
+
+        protocol = (
+            "\n\n【強制輸出協議（不可覆蓋）】\n"
+            "為了節省輸出 Token，**只需回傳需要修改 (`modify`)、建議移除 (`drop`)、或需要補寫 `sibling_note` 的項目**；"
+            "無需改動且無手足註記的 `keep` 詞條**請直接省略**（系統會自動預設保留為 `keep`）；若整批皆無需修改，只回傳 `[]`。\n"
+            "嚴格返回單行精簡 JSON 陣列（不要 Markdown 說明）：\n"
+            '[{"source": "原文韓文", "original_translation": "原譯文(可省)", "translation": "最終建議譯文", '
+            f'"category": "{cat_hint}", "sibling_note": "僅有手足線索時填寫", "action": "keep | modify | drop", "reason": "簡潔一行說明"}}]'
         )
+        return base + rules + custom_section + protocol
 
     def first_round_review(self, glossary: List[Dict], novel_background: str,
                           callback=None, should_stop=None,
@@ -491,7 +524,13 @@ class GlossaryReviewEngine:
                 for pos, (idx, original_term) in enumerate(pending_pairs):
                     src_key = (original_term.get('src') or original_term.get('source') or '').strip()
                     ai_result = by_source.get(src_key)
-                    if ai_result is None and pos < len(batch_results) and isinstance(batch_results[pos], dict):
+                    if (
+                        ai_result is None
+                        and len(batch_results) == len(pending_pairs)
+                        and pos < len(batch_results)
+                        and isinstance(batch_results[pos], dict)
+                        and not (batch_results[pos].get('source') or batch_results[pos].get('korean_term') or batch_results[pos].get('src'))
+                    ):
                         ai_result = batch_results[pos]
                     if ai_result is None:
                         ai_result = {
@@ -689,7 +728,13 @@ class GlossaryReviewEngine:
                     for pos, (idx, original_term) in enumerate(pending_pairs):
                         src_key = (original_term.get('src') or original_term.get('source') or '').strip()
                         ai_result = by_source.get(src_key)
-                        if ai_result is None and pos < len(batch_results) and isinstance(batch_results[pos], dict):
+                        if (
+                            ai_result is None
+                            and len(batch_results) == len(pending_pairs)
+                            and pos < len(batch_results)
+                            and isinstance(batch_results[pos], dict)
+                            and not (batch_results[pos].get('source') or batch_results[pos].get('korean_term') or batch_results[pos].get('src'))
+                        ):
                             ai_result = batch_results[pos]
                         if ai_result is None:
                             ai_result = {
@@ -791,8 +836,8 @@ class GlossaryReviewEngine:
         Call the AI to review a batch of terms with exponential backoff + jitter on transient failures.
         """
         lang = output_language or self.output_language or 'traditional'
-        prompt = self._build_review_prompt(batch, novel_background, round_num, output_language=lang)
-        system_prompt = self._build_system_prompt(lang)
+        prompt = self._build_review_user_prompt(batch, novel_background, round_num, output_language=lang)
+        system_prompt = self._build_system_prompt(lang, round_num=round_num)
 
         create_kwargs = {
             'model': self.model,
@@ -821,6 +866,10 @@ class GlossaryReviewEngine:
                     parsed = self._parse_ai_response(output)
                     if parsed:
                         return parsed
+                    # Literal empty array [] means all items in batch are kept unchanged
+                    cleaned_empty = re.sub(r'```json\s*|\s*```', '', str(output)).strip()
+                    if cleaned_empty == '[]':
+                        return []
                 raise ValueError("Empty or unparseable review response")
             except Exception as e:
                 last_err = e
@@ -851,11 +900,9 @@ class GlossaryReviewEngine:
             'error': err_msg,
         } for t in batch]
 
-    def _build_review_prompt(self, batch: List[Dict], novel_background: str,
-                            round_num: int, output_language: Optional[str] = None) -> str:
-        """Build the context-grounded review prompt."""
-        lang = normalize_output_language(output_language or self.output_language)
-
+    def _build_review_user_prompt(self, batch: List[Dict], novel_background: str,
+                                 round_num: int, output_language: Optional[str] = None) -> str:
+        """Build compact dynamic user prompt (all static rules live in _build_system_prompt for Context Cache)."""
         def _term_contexts(t: Dict) -> List[str]:
             ctxs = t.get('contexts')
             if isinstance(ctxs, list) and ctxs:
@@ -863,33 +910,17 @@ class GlossaryReviewEngine:
             ref = (t.get('reference') or '').strip()
             return [ref] if ref else []
 
-        custom_section = ""
-        if self.custom_prompt and str(self.custom_prompt).strip():
-            custom_section = f"\n額外校對指示（風格與內容層）：\n{str(self.custom_prompt).strip()}\n"
+        bg_text = str(novel_background or '').strip()
+        bg_section = f"小說背景：\n{bg_text}\n\n" if bg_text else ""
 
         if round_num == 1:
-            localization_block = ""
-            if lang == 'zh-TW':
-                localization_block = """
-本地化規範（台灣讀者適用·繁體中文書面語）：
-- 所有譯名與理由一律使用自然流暢的「繁體中文書面語」，符合台灣讀者習慣（如「網路」「軟體」「資訊」），嚴禁廣東話口語字（如：佢、係、啲、唔、嘅、喺、咗、咁、冇）。
-- 避免中國內地專用詞（如韓國「수능」譯為「學測／大學入學試」而非「高考」；「원룸」譯為「套房」而非「單間套房」）。
-- 嚴禁簡體字殘留；同一組詞條（如 WS 系列、同職稱詞條）須統一空格與稱謂（例：統一譯為「課長」或「科長」）。
-"""
-            elif lang != 'simplified':
-                localization_block = """
-本地化規範（香港讀者適用·繁體中文書面語）：
-- 所有譯名與理由一律使用自然流暢的「繁體中文書面語」，嚴禁廣東話口語字（如：佢、係、啲、唔、嘅、喺、咗、咁、冇）。
-- 避免中國內地專用詞（如韓國「수능」譯為「公開試／大學入學試」而非「高考」；「원룸」譯為「開放式單位／套房」而非「單間套房」）。
-- 嚴禁簡體字殘留；同一組詞條（如 WS 系列、同職稱詞條）須統一空格與稱謂（例：統一譯為「課長」或「科長」）。
-"""
             def _term_tier(t: Dict) -> str:
                 src_str = (t.get('src') or '').strip()
                 try:
                     freq_val = int(t.get('frequency') if t.get('frequency') is not None else 1)
                 except (TypeError, ValueError):
                     freq_val = 1
-                if src_str and novel_background and src_str in novel_background:
+                if src_str and bg_text and src_str in bg_text:
                     return 'S'
                 return 'A' if freq_val >= 5 else 'C'
 
@@ -902,75 +933,33 @@ class GlossaryReviewEngine:
                 'contexts': _term_contexts(t),
             } for t in batch]
 
-            prompt = f"""請結合各術語在書中的實際語境句，審查以下韓文術語的中文翻譯。
+            compact_json = json.dumps(payload, ensure_ascii=False)
+            return (
+                f"{bg_section}"
+                f"待審查術語：\n{compact_json}\n\n"
+                "依系統規則審查（權重等級 S/A 嚴保統一、C 謹慎；多義詞以 / 分隔）："
+                "僅回傳需 modify、drop 或含 sibling_note 的 JSON 陣列（無異動 keep 項可省略；全數保留回傳 []）。"
+            )
 
-小說背景：
-{novel_background}
+        payload = [{
+            'source': t.get('src', ''),
+            'translation': t.get('dst', ''),
+            'category': t.get('category') or t.get('info', ''),
+            'contexts': _term_contexts(t),
+        } for t in batch]
+        compact_json = json.dumps(payload, ensure_ascii=False)
+        return (
+            f"{bg_section}"
+            f"人名列表：\n{compact_json}\n\n"
+            "依系統一致性規則審查：僅回傳需 modify、drop 或含 sibling_note 的 JSON 陣列（無異動 keep 項可省略；全數保留回傳 []）。"
+        )
 
-待審查術語（含出現次數與書中語境）：
-{json.dumps(payload, ensure_ascii=False, indent=2)}
-
-審查規則：
-1. **結合語境判斷**：務必閱讀 `contexts` 判斷是否為慣用語／俗語（如「사오정」依語境判斷為「沙悟淨」而非人名）、角色性別與上下級關係。
-2. **稱謂與品牌一致**：同批次已將相關職稱、姓氏、組織前綴聚類，請確保同組術語的職稱譯名及英文縮寫空格格式 100% 統一。
-3. **人名與分類**：確認音譯自然、性別標註正確（男性人名／女性人名／性別不明）；其餘分類如 組織、職稱、場所、其他。
-4. **血緣手足偵測與性別糾正（僅限兄弟姊妹）**：請檢查各角色最多 10 句的 `contexts`，僅當出現明確家庭／血緣手足線索（如 `여동생`、`남동생`、`동생`、`친형`、`친오빠`、`친누나`、`친언니`、`쌍둥이`，或語境明確指家人兄妹／姊弟之 `형`／`오빠`／`누나`／`언니`）時，於 `sibling_note` 填入精簡繁體中文書面語且**不含外層括號**（例如：`有妹妹：姜潤`、`有妹妹`、`姜賢的妹妹`、`有哥哥：姜賢`）。嚴禁標記職場或戀愛敬稱（`오빠`/`형`/`누나`/`언니`）或其他一般人際關係；無明確證據時 `sibling_note` 必須回傳空字串 `""`，不得臆測。若語境證明原本性別分類有誤（例如 `강윤` 被誤標為 `男性人名` 但語境明確提及 `여동생`），須將 `category` 改為 `女性人名`、`action` 設為 `"modify"`，並在 `reason` 說明（例：`修正性別與手足關係：原文提及為姜賢的妹妹`）。
-5. **普通詞／雜訊**：若明顯屬於純普通名詞或非專有名詞，請將 `action` 設為 `"drop"` 並說明原因，但**不可省略該筆項目**。
-6. **權重等級（tier）**：`S`（出現於背景設定）與 `A`（高頻詞 ≥5）屬於核心設定，請優先保留並嚴格統一譯名；`C`（低頻詞 <5）僅在明顯誤譯或確屬普通詞彙時謹慎修訂或建議移除。
-7. **多義詞（`/` 分隔）**：若非人名術語於 `contexts` 中依語境有 >1 種合理譯法（例如不同情境有不同含義或稱謂），可用半形斜線 `/` 分隔保留多個候選譯名（例：`公司內部/男子`、`魔法師/術士`），讓後續正文翻譯 AI 依上下文自行擇一選用；既有合理的 `/` 多義詞條請勿擅自刪減。
-{localization_block}{custom_section}
-【強制輸出協議（不可覆蓋）】
-請嚴格返回 JSON 陣列（每筆輸入術語都必須回傳一筆對應結果）：
-[
-  {{
-    "source": "原文韓文術語",
-    "original_translation": "審查前原譯文",
-    "translation": "最終建議譯文（如 keep 或 drop 則維持原譯文；非人名多義詞可用 / 分隔多個候選譯名）",
-    "category": "建議分類（除非語境證明性別誤判否則維持原分類）",
-    "sibling_note": "簡潔手足備註（無外層括號，無明確血緣兄弟姊妹證據時填空字串 \"\"）",
-    "action": "keep | modify | drop",
-    "reason": "簡潔一行繁體中文說明（keep 時填空字串 \"\"；modify 與 drop 必填，如：統一職稱：科長 → 課長、修正性別與手足關係：原文提及為姜賢的妹妹、建議移除：一般名詞／非專有名詞）"
-  }}
-]
-只返回合法 JSON 陣列，不可省略任何項目。"""
-
-        else:
-            # Second pass: consistency review
-            prompt = f"""請審查以下人名術語的**性別和翻譯一致性**。
-
-小說背景：
-{novel_background}
-
-人名列表：
-{json.dumps([{
-    'source': t.get('src', ''),
-    'translation': t.get('dst', ''),
-    'category': t.get('category') or t.get('info', ''),
-    'contexts': _term_contexts(t),
-} for t in batch], ensure_ascii=False, indent=2)}
-
-一致性規則：
-1. **性別判斷**：根據上下文、代詞、稱謂判斷性別（必須是：男性人名/女性人名）
-2. **音譯一致性**：相似發音的人名應使用相似的中文字
-3. **關係一致性**：家族成員、兄弟姐妹的翻譯風格應一致
-4. **血緣手足標註**：僅當 `contexts` 明確提及兄弟姊妹血緣線索時填寫 `sibling_note`（不含括號），無證據時填 `""`。
-{custom_section}
-【強制輸出協議（不可覆蓋）】
-請嚴格返回 JSON 陣列（每筆輸入術語都必須回傳一筆對應結果）：
-[
-  {{
-    "source": "原文",
-    "original_translation": "原譯文",
-    "translation": "建議譯文（如無需修改則與原譯文相同）",
-    "category": "建議分類（必須包含性別）",
-    "sibling_note": "簡潔手足備註（無外層括號，無明確證據填空字串 \"\"）",
-    "action": "keep | modify | drop",
-    "reason": "一致性審查理由（keep 時填空字串 \"\"）"
-  }}
-]
-只返回合法 JSON 陣列，不可省略任何項目。"""
-
-        return prompt
+    def _build_review_prompt(self, batch: List[Dict], novel_background: str,
+                            round_num: int, output_language: Optional[str] = None) -> str:
+        """Backward-compatible single-string review prompt combining user data + static system protocol."""
+        usr = self._build_review_user_prompt(batch, novel_background, round_num, output_language=output_language)
+        sys_part = self._build_system_prompt(output_language, round_num=round_num)
+        return f"{usr}\n\n{sys_part}"
 
     def _consistency_check_batch(self, batch: List[Dict],
                                  novel_background: str) -> List[Dict]:

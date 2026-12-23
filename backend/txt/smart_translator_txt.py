@@ -52,7 +52,9 @@ def translate_txt_smart(txt_path, glossary, api_key, callback=None,
                        initial_results=None,
                        checkpoint_out=None,
                        max_workers=10,
-                       max_batch_chars=1800):
+                       max_batch_chars=1800,
+                       target_lang="zh-HK",
+                       output_language=None):
     """
     Translate TXT using the smart translator (with quality detection and automatic retry)
 
@@ -73,21 +75,26 @@ def translate_txt_smart(txt_path, glossary, api_key, callback=None,
     workers = _clamp_workers(max_workers)
     http_client = _build_pooled_http_client(workers)
     normalized_url = _normalize_base_url(base_url)
-    client_kwargs = {
-        "api_key": api_key,
-        "base_url": normalized_url,
-        "http_client": http_client,
-    }
-    if _is_openrouter_url(normalized_url):
-        client_kwargs["default_headers"] = {
-            "HTTP-Referer": os.environ.get("OPENROUTER_REFERER", "http://localhost:5000"),
-            "X-Title": "KTale",
-        }
+    client = None
     try:
-        client = openai.OpenAI(**client_kwargs)
-    except TypeError:
-        client_kwargs.pop("http_client", None)
-        client = openai.OpenAI(**client_kwargs)
+        from app_state import _build_openai_client
+        client = _build_openai_client(api_key, normalized_url, max_concurrency=workers)
+    except Exception:
+        client_kwargs = {
+            "api_key": api_key,
+            "base_url": normalized_url,
+            "http_client": http_client,
+        }
+        if _is_openrouter_url(normalized_url):
+            client_kwargs["default_headers"] = {
+                "HTTP-Referer": os.environ.get("OPENROUTER_REFERER", "http://localhost:5000"),
+                "X-Title": "KTale",
+            }
+        try:
+            client = openai.OpenAI(**client_kwargs)
+        except TypeError:
+            client_kwargs.pop("http_client", None)
+            client = openai.OpenAI(**client_kwargs)
 
     # Build compact glossary dictionary + optional non-empty notes
     glossary_dict = {term['src']: term['dst'] for term in glossary if term.get('src') and term.get('dst')}
@@ -115,7 +122,8 @@ def translate_txt_smart(txt_path, glossary, api_key, callback=None,
             chunk_size=batch_size,
             context_lines=3,
             source_lang="ko",  # Assume Korean
-            target_lang="zh",
+            target_lang=target_lang or "zh-HK",
+            output_language=output_language,
             custom_prompt=custom_prompt,
             max_workers=workers,
             max_batch_chars=max_batch_chars,

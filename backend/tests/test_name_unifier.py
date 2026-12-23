@@ -472,3 +472,40 @@ def test_unify_related_names_protects_locked_vol1_anchors():
     assert result['proposals'][0]['suggested_translation'] == '道賢'
 
 
+def test_unify_clusters_regardless_of_category_and_workbench_bulk_category_ui(client_db):
+    def _cluster_for(clusters, target_src):
+        for c in clusters:
+            if any(e['src'] == target_src for e in c['entries']):
+                return c
+        return None
+
+    cross_cat = find_related_name_clusters([
+        {'src': '이강현', 'dst': '李姜賢', 'info': '男性人名'},
+        {'src': '강현', 'dst': '強賢', 'info': '組織'},
+        {'src': '청', 'dst': '青', 'info': '場所'},
+        {'src': '청이', 'dst': '青兒', 'info': '女性人名'},
+        {'src': '권형채', 'dst': '權亨采', 'info': '男性人名'},
+        {'src': '건형채', 'dst': '建亨采', 'info': '專有名詞'},
+        {'src': '아르카디아성', 'dst': '阿卡迪亞城', 'info': '人名'},
+        {'src': '아르카디아 제국', 'dst': '阿爾卡迪亞帝國', 'info': '場所'},
+    ])
+    c_kang = _cluster_for(cross_cat, '이강현')
+    assert c_kang is not None and {'이강현', '강현'} == {e['src'] for e in c_kang['entries']}
+    c_cheong = _cluster_for(cross_cat, '청')
+    assert c_cheong is not None and {'청', '청이'} == {e['src'] for e in c_cheong['entries']}
+    c_kwon = _cluster_for(cross_cat, '권형채')
+    assert c_kwon is not None and {'권형채', '건형채'} == {e['src'] for e in c_kwon['entries']}
+    c_arc = _cluster_for(cross_cat, '아르카디아성')
+    assert c_arc is not None and {'아르카디아성', '아르카디아 제국'} == {e['src'] for e in c_arc['entries']}
+
+    client, _ = client_db
+    html = client.get('/').get_data(as_text=True)
+    assert 'id="bulkGlossaryCategorySelect"' in html
+    assert 'id="btnBulkCategoryGlossary"' in html
+    assert 'id="btnRenameGlossaryCategory"' in html
+    gs_js = (BACKEND_DIR.parent / 'frontend' / 'js' / 'glossary_stage.js').read_text(encoding='utf-8')
+    assert 'function applyBulkGlossaryCategory' in gs_js
+    assert 'function renameGlossaryCategory' in gs_js
+
+
+

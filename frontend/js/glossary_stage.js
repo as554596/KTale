@@ -253,19 +253,23 @@ function updateExtractIncrementalUI() {
 
 function renderGlossaryList() {
     const list = document.getElementById('glossaryList');
-    list.innerHTML = state.glossary.map(term => {
+    list.innerHTML = state.glossary.map((term, idx) => {
         const displayContexts = (term.contexts || []).slice(0, 3);
         const hasMore = (term.contexts || []).length > 3;
         const originTag = term.is_new
             ? ' <span class="glossary-badge-amber">新增</span>'
             : (term.approved ? ' <span class="glossary-badge-sage">沿用</span>' : '');
+        const catLabel = term.category || term.info || '其他';
 
         return `
         <div class="term-item">
             <div class="term-item-left">
                 <div class="term-label">原文${originTag}</div>
                 <div class="term-text">${escapeHtml(term.src)}</div>
-                <div class="term-freq">出現 ${term.frequency || 1} 次${term.info ? ' · ' + escapeHtml(term.info) : ''}</div>
+                <div class="term-freq" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <span>出現 ${term.frequency || 1} 次</span>
+                    ${_buildGlossaryCategorySelectHtml(idx, catLabel)}
+                </div>
                 ${displayContexts.length > 0 ? `
                     <details class="term-contexts">
                         <summary class="term-context-summary">
@@ -1099,11 +1103,15 @@ function _updateGlossaryReviewSummaryUI() {
 function _updateBulkSelectionUI(visibleRows = []) {
     const selectedSet = new Set(state.glossaryUI?.selectedIndices || []);
     const countEl = document.getElementById('selectedGlossaryCount');
+    const catCountEl = document.getElementById('selectedGlossaryCatCount');
     const delBtn = document.getElementById('btnBulkDeleteGlossary');
+    const catBtn = document.getElementById('btnBulkCategoryGlossary');
     const validSelected = Array.from(selectedSet).filter(i => i >= 0 && i < state.glossary.length);
     state.glossaryUI.selectedIndices = validSelected;
     if (countEl) countEl.textContent = validSelected.length;
+    if (catCountEl) catCountEl.textContent = validSelected.length;
     if (delBtn) delBtn.disabled = validSelected.length === 0;
+    if (catBtn) catBtn.disabled = validSelected.length === 0;
 
     const selectAllEl = document.getElementById('glossarySelectAll');
     if (selectAllEl) {
@@ -1698,7 +1706,7 @@ async function runUnifyRelatedNames() {
     }
 }
 
-const GLOSSARY_STANDARD_CATEGORIES = ['人名', '男性人名', '女性人名', '組織', '職稱', '場所', '其他'];
+const GLOSSARY_STANDARD_CATEGORIES = ['人名', '男性人名', '女性人名', '性別不明', '組織', '職稱', '場所', '地名', '專有名詞', '其他'];
 
 function _buildGlossaryCategorySelectHtml(idx, currentCat) {
     const cur = String(currentCat || '其他').trim() || '其他';
@@ -1716,6 +1724,103 @@ function _buildGlossaryCategorySelectHtml(idx, currentCat) {
             <option value="__custom__">＋ 自訂分類...</option>
         </select>
     `;
+}
+
+function onBulkGlossaryCategorySelectChange(selectEl) {
+    if (!selectEl || selectEl.value !== '__custom__') return;
+    const entered = prompt('請輸入要批量套用的自訂分類名稱：', '人名');
+    if (entered === null || !entered.trim()) {
+        selectEl.value = GLOSSARY_STANDARD_CATEGORIES[0];
+        return;
+    }
+    const customCat = entered.trim();
+    if (!Array.from(selectEl.options).some(o => o.value === customCat)) {
+        const opt = document.createElement('option');
+        opt.value = customCat;
+        opt.textContent = customCat;
+        selectEl.insertBefore(opt, selectEl.lastElementChild);
+    }
+    selectEl.value = customCat;
+}
+
+function applyBulkGlossaryCategory() {
+    const selected = (state.glossaryUI?.selectedIndices || []).filter(i => i >= 0 && i < state.glossary.length);
+    if (selected.length === 0) {
+        showToast('請先勾選至少一個術語');
+        return;
+    }
+    const selectEl = document.getElementById('bulkGlossaryCategorySelect');
+    let nextCat = String(selectEl?.value || '人名').trim();
+    if (!nextCat || nextCat === '__custom__') {
+        const entered = prompt('請輸入自訂分類名稱：', '人名');
+        if (entered === null || !entered.trim()) return;
+        nextCat = entered.trim();
+    }
+    selected.forEach(idx => {
+        if (!state.glossary[idx]) return;
+        state.glossary[idx].category = nextCat;
+        state.glossary[idx].info = nextCat;
+    });
+    setGlossaryDirty(true);
+    populateGlossaryCategoryDropdown();
+    renderReviewList();
+    if (document.getElementById('glossaryList')) {
+        renderGlossaryList();
+    }
+    showToast(`已將 ${selected.length} 個術語的分類改為「${nextCat}」`);
+}
+
+function renameGlossaryCategory() {
+    if (!Array.isArray(state.glossary) || state.glossary.length === 0) {
+        showToast('目前沒有可修改的術語');
+        return;
+    }
+    const counts = new Map();
+    state.glossary.forEach(t => {
+        const c = String(t.category || t.info || '其他').trim() || '其他';
+        counts.set(c, (counts.get(c) || 0) + 1);
+    });
+    const filterEl = document.getElementById('glossaryCategoryFilter');
+    let sourceCat = String((state.glossaryUI && state.glossaryUI.selectedCategory) || filterEl?.value || '').trim();
+    if (!sourceCat) {
+        const summary = Array.from(counts.entries())
+            .sort((a, b) => b[1] - a[1])
+            .map(([c, n]) => `${c} (${n})`)
+            .join('、');
+        const enteredSrc = prompt(`請輸入要整批修改的現有分類名稱：\n目前分類：${summary}`, Array.from(counts.keys())[0] || '男性人名');
+        if (enteredSrc === null || !enteredSrc.trim()) return;
+        sourceCat = enteredSrc.trim();
+    }
+    const matchingCount = counts.get(sourceCat) || 0;
+    if (matchingCount === 0) {
+        showToast(`找不到分類為「${sourceCat}」的術語`);
+        return;
+    }
+    const enteredDst = prompt(`將全部 ${matchingCount} 個「${sourceCat}」術語改為哪個分類名稱？（例如：人名）`, sourceCat === '人名' ? '男性人名' : '人名');
+    if (enteredDst === null || !enteredDst.trim()) return;
+    const nextCat = enteredDst.trim();
+    if (nextCat === sourceCat) return;
+
+    state.glossary.forEach(t => {
+        const cur = String(t.category || t.info || '其他').trim() || '其他';
+        if (cur === sourceCat) {
+            t.category = nextCat;
+            t.info = nextCat;
+        }
+    });
+    if (state.glossaryUI && state.glossaryUI.selectedCategory === sourceCat) {
+        state.glossaryUI.selectedCategory = nextCat;
+    }
+    setGlossaryDirty(true);
+    populateGlossaryCategoryDropdown();
+    if (filterEl && state.glossaryUI?.selectedCategory === nextCat) {
+        filterEl.value = nextCat;
+    }
+    renderReviewList();
+    if (document.getElementById('glossaryList')) {
+        renderGlossaryList();
+    }
+    showToast(`已將 ${matchingCount} 個術語從「${sourceCat}」改為「${nextCat}」`);
 }
 
 function updateGlossaryCategory(index, newValue, selectEl = null) {
@@ -1736,6 +1841,9 @@ function updateGlossaryCategory(index, newValue, selectEl = null) {
     setGlossaryDirty(true);
     populateGlossaryCategoryDropdown();
     renderReviewList();
+    if (document.getElementById('glossaryList') && !document.getElementById('glossaryResult')?.classList.contains('hidden')) {
+        renderGlossaryList();
+    }
 }
 
 function updateGlossaryTranslation(index, value, refreshBadges = true) {
@@ -1838,7 +1946,8 @@ function handleTranslateGlossaryUpload(event) {
                 .map(term => ({
                     src: term.src,
                     dst: term.dst || '',
-                    info: term.info || term.type || '未分類',
+                    info: term.category || term.info || term.type || '其他',
+                    category: term.category || term.info || term.type || '其他',
                     frequency: term.frequency || 1,
                     contexts: term.contexts || [],
                     sibling_note: _cleanSiblingNote(term.sibling_note || '')

@@ -15,9 +15,17 @@ import openai
 from enhanced_epub_parser import EnhancedEPUBParser
 
 try:
-    from traditional_converter import get_language_prompt_guidance, normalize_output_language
+    from traditional_converter import (
+        apply_default_traditional_rules,
+        get_language_prompt_guidance,
+        normalize_output_language,
+    )
 except ImportError:
-    from language.traditional_converter import get_language_prompt_guidance, normalize_output_language
+    from language.traditional_converter import (
+        apply_default_traditional_rules,
+        get_language_prompt_guidance,
+        normalize_output_language,
+    )
 
 
 def _clamp_workers(val, default=3):
@@ -684,7 +692,10 @@ async def _translate_batch_async_with_status(
             content = response.choices[0].message.content
             if not content or not str(content).strip():
                 raise ValueError('模型回傳空白內容')
-            return _parse_batch_response(content, texts), None, retried_count
+            parsed = _parse_batch_response(content, texts)
+            if normalize_output_language(output_language or "zh-HK") != "simplified":
+                parsed = [apply_default_traditional_rules(t, target_lang=output_language) for t in parsed]
+            return parsed, None, retried_count
         except Exception as e:
             last_exc = e
             last_err = str(e)
@@ -781,7 +792,10 @@ def _translate_batch_with_status(
             content = response.choices[0].message.content
             if not content or not str(content).strip():
                 raise ValueError('模型回傳空白內容')
-            return _parse_batch_response(content, texts), None, retried_count
+            parsed = _parse_batch_response(content, texts)
+            if normalize_output_language(output_language or "zh-HK") != "simplified":
+                parsed = [apply_default_traditional_rules(t, target_lang=output_language) for t in parsed]
+            return parsed, None, retried_count
         except Exception as e:
             last_exc = e
             last_err = str(e)

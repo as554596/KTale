@@ -212,22 +212,19 @@ def _extract_title_info(src: str) -> Optional[Dict[str, str]]:
     return None
 
 
-def _extract_compound_stem(src: str, category: str) -> Optional[Tuple[str, str]]:
+def _extract_compound_stem(src: str, category: str = '') -> Optional[Tuple[str, str]]:
     """
     Extract (stem, suffix) for organization, brand, modern place, or fantasy location compounds.
-    Returns None if no valid compound stem is matched or false-positive guard triggers.
+    Category-agnostic: never skips entries due to mislabeled category tags.
     """
     compact_src = re.sub(r'\s+', '', src)
     if not compact_src or compact_src in _GENERIC_TERM_SET:
         return None
 
-    is_person = _is_person_category(category)
     for sfx in _ALL_COMPOUND_SUFFIXES:
         if not compact_src.endswith(sfx):
             continue
         if len(compact_src) <= len(sfx):
-            continue
-        if sfx in _SINGLE_CHAR_SUFFIXES and is_person:
             continue
         raw_stem = src[:-len(sfx)].strip() if src.endswith(sfx) else compact_src[:-len(sfx)].strip()
         stem_compact = re.sub(r'\s+', '', raw_stem)
@@ -499,7 +496,7 @@ def find_related_name_clusters(glossary: List[Dict[str, Any]]) -> List[Dict[str,
 
     src_to_idx = {e['src']: i for i, e in enumerate(entries)}
 
-    # Index helper lookups
+    # Index helper lookups (category-agnostic so mislabeled terms still cluster cleanly)
     hangul_plain_indices: List[int] = []
     title_infos: Dict[int, Dict[str, str]] = {}
     for i, e in enumerate(entries):
@@ -507,7 +504,7 @@ def find_related_name_clusters(glossary: List[Dict[str, Any]]) -> List[Dict[str,
         tinfo = _extract_title_info(src)
         if tinfo:
             title_infos[i] = tinfo
-        elif _is_hangul(src) and not _is_non_person_category(e['category']):
+        elif _is_hangul(src):
             hangul_plain_indices.append(i)
 
     # 1. Whitespace-Insensitive Exact Variants (WS기업 <-> WS 기업, 디자인2팀 <-> 디자인 2팀)
@@ -526,18 +523,18 @@ def find_related_name_clusters(glossary: List[Dict[str, Any]]) -> List[Dict[str,
             continue
         given_src = full_src[1:]
         idx_given = src_to_idx.get(given_src)
-        if idx_given is not None and idx_given != idx_full and not _is_non_person_category(entries[idx_given]['category']):
+        if idx_given is not None and idx_given != idx_full:
             union(idx_full, idx_given, '全名與簡稱')
 
     # 3. Vocative / Suffix Variants (강현 <-> 강현아 / 강현이, 상희야 <-> 우상희, 청 <-> 청이 / 청아)
     for i, e in enumerate(entries):
         src = e['src']
-        if not _is_hangul(src) or _is_non_person_category(e['category']):
+        if not _is_hangul(src):
             continue
         if len(src) == 1 and src not in _GENERIC_TERM_SET:
             for cand_suffix in ('이', '아'):
                 idx_nick = src_to_idx.get(src + cand_suffix)
-                if idx_nick is not None and idx_nick != i and not _is_non_person_category(entries[idx_nick]['category']):
+                if idx_nick is not None and idx_nick != i:
                     union(i, idx_nick, '呼稱／助詞變體')
             continue
         if len(src) < 3:
@@ -903,8 +900,8 @@ def unify_related_names(
         )
 
         user_prompt = (
-            '請檢查以下已分組的關聯韓文術語群組（涵蓋人名、機構品牌、地名、數字與等級系列、專有名詞核心詞根及跨角色職稱）。\n'
-            '先依據詞條名稱與 `contexts` 確認實體身分與一致性，再提出需要統一或區隔（撞名）的譯名建議，絕不可刪除任何詞條。'
+            '請檢查以下已分組的關聯韓文術語群組（不分類別，涵蓋人名、機構品牌、地名、數字與等級系列、專有名詞核心詞根及跨角色職稱）。\n'
+            '先依據詞條名稱與 `contexts` 確認實體身分與一致性，不要受 `category` 標籤差異或誤標影響，提出需要統一或區隔（撞名）的譯名建議，絕不可刪除任何詞條。'
             f'{locked_rule}\n\n'
             f'候選關聯詞群：\n{json.dumps(payload, ensure_ascii=False, indent=2)}\n\n'
             '請嚴格返回 JSON 物件，僅包含**確實需要修改譯名**的詞條：\n'

@@ -543,6 +543,8 @@ def _resume_in_memory_or_project_task(task_id, data=None):
                 project_id=params.get('project_id'),
                 project_ids=params.get('project_ids'),
                 resume=True,
+                existing_glossary=params.get('existing_glossary'),
+                incremental=bool(params.get('incremental', False)),
             )
             return jsonify({
                 'ok': True,
@@ -571,6 +573,10 @@ def _resume_in_memory_or_project_task(task_id, data=None):
                 project_id=params.get('project_id'),
                 project_ids=params.get('project_ids'),
                 resume=True,
+                source_files=params.get('source_files'),
+                only_new=bool(params.get('only_new', False)),
+                locked_indices=params.get('locked_indices'),
+                auto_unify=bool(data.get('auto_unify', params.get('auto_unify', True))),
             )
             return jsonify({
                 'ok': True,

@@ -169,6 +169,42 @@ input, select, textarea, button {
     color: #FFFFFF;
 }
 
+.qc-filter-option {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-surface);
+    color: var(--text-muted);
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 500;
+    user-select: none;
+    transition: all 0.15s ease;
+}
+
+.qc-filter-option:hover {
+    background: var(--bg-panel);
+    color: var(--text-ink);
+}
+
+.qc-filter-option.is-active {
+    background: var(--accent-soft, #EFE6D8);
+    border-color: var(--accent-primary, #2F5241);
+    color: var(--accent-primary, #2F5241);
+    font-weight: 600;
+}
+
+.qc-filter-option input[type="checkbox"] {
+    accent-color: var(--accent-primary, #2F5241);
+    width: 14px;
+    height: 14px;
+    margin: 0;
+    cursor: pointer;
+}
+
 .qc-chapter-select {
     padding: 7px 12px;
     border: 1px solid var(--border-hairline);
@@ -665,6 +701,21 @@ input, select, textarea, button {
     min-width: 170px;
 }
 
+.api-key-textarea {
+    min-height: 44px;
+    max-height: 120px;
+    resize: vertical;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    line-height: 1.45;
+    padding-top: 8px;
+    padding-bottom: 8px;
+}
+
+.api-key-masked {
+    -webkit-text-security: disc;
+}
+
 @media (max-width: 720px) {
     .topbar {
         padding: 12px 14px;
@@ -898,4 +949,322 @@ input, select, textarea, button {
     display: flex;
     gap: 8px;
     flex-wrap: wrap;
+}
+
+/* ==================== Batch Replacement Modal ==================== */
+.qc-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 1200;
+    background: rgba(31, 29, 26, 0.48);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+}
+
+.qc-modal-card {
+    width: min(960px, 100%);
+    max-height: 90vh;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+    border-radius: 10px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.qc-modal-header {
+    padding: 16px 20px;
+    background: var(--bg-panel);
+    border-bottom: 1px solid var(--border-hairline);
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+.qc-modal-title {
+    margin: 0;
+    font-family: var(--font-serif);
+    font-size: 18px;
+    color: var(--text-ink);
+}
+
+.qc-modal-subtitle {
+    margin-top: 4px;
+    font-size: 12.5px;
+    color: var(--text-muted);
+}
+
+.qc-modal-body {
+    padding: 16px 20px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.qc-modal-footer {
+    padding: 12px 20px;
+    background: var(--bg-panel);
+    border-top: 1px solid var(--border-hairline);
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.qc-replace-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.qc-replace-toolbar-left,
+.qc-replace-toolbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.qc-replace-search {
+    padding: 6px 10px;
+    border: 1px solid var(--border-hairline);
+    border-radius: 6px;
+    background: var(--bg-surface);
+    color: var(--text-ink);
+    font-size: 13px;
+    min-width: 150px;
+}
+
+.qc-replace-search:focus {
+    outline: none;
+    border-color: var(--accent-primary);
+}
+
+.qc-replace-count {
+    font-size: 12px;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+}
+
+.qc-replace-paste-box {
+    padding: 12px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+    border-radius: 8px;
+}
+
+.qc-replace-paste-label {
+    display: block;
+    font-size: 12.5px;
+    color: var(--text-muted);
+    margin-bottom: 6px;
+}
+
+.qc-replace-paste-textarea {
+    width: 100%;
+    padding: 8px 10px;
+    border: 1px solid var(--border-hairline);
+    border-radius: 6px;
+    background: var(--bg-surface);
+    color: var(--text-ink);
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    resize: vertical;
+}
+
+.qc-replace-rules-wrap {
+    border: 1px solid var(--border-hairline);
+    border-radius: 8px;
+    background: var(--bg-canvas);
+    max-height: 290px;
+    overflow-y: auto;
+}
+
+.qc-replace-rule-row {
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr) 22px minmax(0, 1fr) auto auto auto;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border-hairline);
+}
+
+.qc-replace-rule-row:last-child {
+    border-bottom: none;
+}
+
+.qc-replace-arrow {
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 12px;
+}
+
+.qc-replace-input {
+    width: 100%;
+    min-width: 0;
+    padding: 6px 8px;
+    border: 1px solid var(--border-hairline);
+    border-radius: 5px;
+    background: var(--bg-surface);
+    color: var(--text-ink);
+    font-size: 13px;
+}
+
+.qc-replace-input:focus {
+    outline: none;
+    border-color: var(--accent-primary);
+}
+
+.qc-replace-flag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.qc-replace-empty {
+    padding: 20px;
+    text-align: center;
+    font-size: 13px;
+    color: var(--text-muted);
+}
+
+.qc-replace-status {
+    padding: 10px 12px;
+    border-radius: 6px;
+    font-size: 13px;
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-panel);
+    color: var(--text-ink);
+}
+
+.qc-replace-status.is-error {
+    background: #FDF2F2;
+    border-color: #E8C4C4;
+    color: var(--accent-danger);
+}
+
+.qc-replace-status.is-success {
+    background: var(--accent-sage-bg);
+    border-color: #C5DACD;
+    color: var(--accent-primary);
+}
+
+.qc-replace-report {
+    border: 1px solid var(--border-hairline);
+    border-radius: 8px;
+    padding: 12px;
+    background: var(--bg-surface);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.qc-replace-stats {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+}
+
+.qc-replace-stat {
+    padding: 8px 10px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+    border-radius: 6px;
+}
+
+.qc-replace-stat-label {
+    font-size: 11.5px;
+    color: var(--text-muted);
+}
+
+.qc-replace-stat-val {
+    margin-top: 2px;
+    font-family: var(--font-mono);
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--text-ink);
+}
+
+.qc-replace-rule-detail {
+    border: 1px solid var(--border-hairline);
+    border-radius: 6px;
+    background: var(--bg-canvas);
+    overflow: hidden;
+}
+
+.qc-replace-rule-detail summary {
+    padding: 8px 12px;
+    cursor: pointer;
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.qc-replace-occ-list {
+    border-top: 1px solid var(--border-hairline);
+    background: var(--bg-surface);
+    max-height: 220px;
+    overflow-y: auto;
+}
+
+.qc-replace-occ-item {
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border-hairline);
+    font-size: 12.5px;
+    line-height: 1.55;
+}
+
+.qc-replace-occ-item:last-child {
+    border-bottom: none;
+}
+
+.qc-replace-occ-meta {
+    font-size: 11px;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    margin-bottom: 2px;
+}
+
+.qc-replace-match {
+    background: #F9E5D8;
+    color: var(--accent-danger);
+    padding: 0 3px;
+    border-radius: 3px;
+    text-decoration: line-through;
+}
+
+.qc-replace-after {
+    background: var(--accent-sage-bg);
+    color: var(--accent-primary);
+    padding: 0 3px;
+    border-radius: 3px;
+    font-weight: 600;
+}
+
+@media (max-width: 720px) {
+    .qc-replace-rule-row {
+        grid-template-columns: 24px minmax(0, 1fr) auto;
+    }
+    .qc-replace-arrow {
+        display: none;
+    }
+    .qc-replace-rule-row input[data-field="dst"] {
+        grid-column: 2 / 4;
+    }
+    .qc-replace-stats {
+        grid-template-columns: 1fr;
+    }
 }

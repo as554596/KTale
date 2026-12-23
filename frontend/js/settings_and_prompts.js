@@ -491,7 +491,9 @@ async function fetchModelsForTarget(target) {
     try {
         const headers = { 'Content-Type': 'application/json' };
         if (inlineKey) {
-            headers['X-User-API-Key'] = inlineKey;
+            headers['X-User-API-Key'] = typeof _encodeApiKeysForHeader === 'function'
+                ? _encodeApiKeysForHeader(inlineKey)
+                : inlineKey;
         }
         const fetchOpts = {
             method: 'POST',

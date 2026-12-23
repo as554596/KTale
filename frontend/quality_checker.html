@@ -148,7 +148,7 @@
                 <div class="qc-field-wide">
                     <label class="qc-field-label" for="qcApiKey">API 金鑰</label>
                     <div class="qc-model-row">
-                        <input type="password" class="qc-input" id="qcApiKey" placeholder="貼上 API Key（例如 sk-...）" autocomplete="off" oninput="qcOnKeyInput()">
+                        <textarea class="qc-input api-key-textarea api-key-masked" id="qcApiKey" rows="2" placeholder="貼上 API Key（支援一行一個 Key 自動輪詢）" autocomplete="off" spellcheck="false" oninput="qcOnKeyInput()"></textarea>
                         <button type="button" class="btn btn-secondary" style="white-space:nowrap;padding:7px 10px;font-size:12px;" id="qcKeyToggleBtn" onclick="qcToggleKeyVisibility(this)">顯示</button>
                     </div>
                 </div>
@@ -214,6 +214,10 @@
                 <button class="filter-btn" data-filter="missed">僅看漏翻 (<span id="countMissed">0</span>)</button>
                 <button class="filter-btn" data-filter="anomaly">模型異常 (<span id="countAnomaly">0</span>)</button>
                 <button class="filter-btn" data-filter="glossary">術語不一致 (<span id="countGlossary">0</span>)</button>
+                <label class="qc-filter-option" id="glossaryPersonOnlyLabel" title="僅顯示人名分類術語不一致（自動排除單字人名）">
+                    <input type="checkbox" id="glossaryPersonOnlyCheckbox" onchange="onGlossaryPersonOnlyChange(this.checked)">
+                    <span>只看人名術語 (<span id="countGlossaryPerson">0</span>)</span>
+                </label>
                 <button class="filter-btn" data-filter="line_break">排版／格式 (<span id="countLineBreak">0</span>)</button>
                 <button class="filter-btn" data-filter="ai_suggestion">AI 建議 (<span id="countAiSuggestion">0</span>)</button>
                 <select class="qc-chapter-select" id="qcBookFilter" style="display: none;" onchange="onBookFilterChange(this.value)">
@@ -234,6 +238,7 @@
                 <button type="button" class="btn btn-primary" id="batchRetryMissedBtn" onclick="batchRetryMissed()">批次重譯漏翻段落</button>
                 <button class="btn btn-primary" id="batchRetryBtn" disabled>批量重譯選中段落</button>
                 <button type="button" class="btn btn-secondary" id="aiReviewBtn" onclick="startAiReview()">AI 複核建議</button>
+                <button type="button" class="btn btn-secondary" id="qcBatchReplaceBtn" onclick="openQcBatchReplaceModal()">批量替換</button>
                 <button type="button" class="btn btn-secondary" id="rescanReportBtn" onclick="rescanQualityReport()">重新掃描規則</button>
                 <button type="button" class="btn btn-secondary" id="repairEpubBtn" onclick="repairBrokenEpub()" style="display: none;">修復 EPUB 檔頭 (0 Token)</button>
                 <button type="button" class="btn btn-primary" id="resumeQcBtn" style="display: none;" onclick="qcResumeStoppedTask()">繼續檢查</button>
@@ -287,6 +292,55 @@
         <div class="empty-state" id="emptyState" style="display: none;">
             <h3 id="emptyStateTitle">尚未找到質量報告</h3>
             <p id="emptyStateMessage">請先在主工作室完成一次智慧翻譯任務，或從已保存專案開啟校對。</p>
+        </div>
+    </div>
+
+    <div class="qc-modal-backdrop" id="qcBatchReplaceModal" style="display: none;" onclick="if(event.target===this) closeQcBatchReplaceModal()">
+        <div class="qc-modal-card" role="dialog" aria-modal="true" aria-labelledby="qcBatchReplaceTitle">
+            <div class="qc-modal-header">
+                <div>
+                    <h2 class="qc-modal-title" id="qcBatchReplaceTitle">批量替換（已翻譯檔案）</h2>
+                    <div class="qc-modal-subtitle" id="qcReplaceScopeText">將依序套用下列規則並自動重掃質量報告</div>
+                </div>
+                <button type="button" class="btn btn-secondary" onclick="closeQcBatchReplaceModal()" style="padding:6px 12px;">✕ 關閉</button>
+            </div>
+
+            <div class="qc-modal-body">
+                <div class="qc-replace-toolbar">
+                    <div class="qc-replace-toolbar-left">
+                        <button type="button" class="btn btn-secondary" onclick="qcAddReplaceRule()">+ 新增規則</button>
+                        <button type="button" class="btn btn-secondary" onclick="qcTogglePasteRulesBox()">貼上規則文字</button>
+                        <input type="file" id="qcReplaceRuleFileInput" accept=".txt,.json,.red" style="display:none" onchange="qcHandleRuleFileImport(event)">
+                        <button type="button" class="btn btn-secondary" onclick="document.getElementById('qcReplaceRuleFileInput').click()">匯入規則 (.txt/.red/.json)</button>
+                        <button type="button" class="btn btn-secondary" onclick="qcExportRulesTxt()">匯出 .txt</button>
+                    </div>
+                    <div class="qc-replace-toolbar-right">
+                        <input type="text" class="qc-replace-search" id="qcReplaceRuleSearch" placeholder="搜尋規則..." oninput="qcRenderReplaceRules()">
+                        <span class="qc-replace-count" id="qcReplaceRuleCount">0 條規則</span>
+                    </div>
+                </div>
+
+                <div class="qc-replace-paste-box" id="qcReplacePasteBox" style="display:none;">
+                    <label for="qcReplacePasteInput" class="qc-replace-paste-label">貼上規則（每行一條 <code>原文-&gt;譯文</code> 或 <code>原文#-&gt;#譯文</code>，<code>#</code> 開頭為註解，亦可貼 JSON）</label>
+                    <textarea id="qcReplacePasteInput" class="qc-replace-paste-textarea" rows="4" placeholder="舊譯名->新譯名&#10;^第(\d+)章->第 \1 章"></textarea>
+                    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
+                        <button type="button" class="btn btn-secondary" onclick="qcTogglePasteRulesBox(false)">取消</button>
+                        <button type="button" class="btn btn-primary" onclick="qcImportPastedRules()">解析並加入規則</button>
+                    </div>
+                </div>
+
+                <div class="qc-replace-rules-wrap" id="qcReplaceRulesContainer"></div>
+
+                <div class="qc-replace-status" id="qcReplaceStatus" style="display:none;"></div>
+
+                <div class="qc-replace-report" id="qcReplaceReportBox" style="display:none;"></div>
+            </div>
+
+            <div class="qc-modal-footer">
+                <button type="button" class="btn btn-secondary" onclick="closeQcBatchReplaceModal()">取消</button>
+                <button type="button" class="btn btn-secondary" id="qcReplacePreviewBtn" onclick="qcRunBatchReplace(true)">預覽替換影響</button>
+                <button type="button" class="btn btn-primary" id="qcReplaceApplyBtn" onclick="qcRunBatchReplace(false)">確認套用並重掃報告</button>
+            </div>
         </div>
     </div>
 

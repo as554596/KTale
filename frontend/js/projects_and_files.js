@@ -1957,6 +1957,7 @@ function _loadVolumesIntoEpubMerger(vols, suggestedTitle, autoRun = false) {
 
 function _refreshEpubMergeProjectSelect() {
     _renderEpubMergeAutoBar();
+    _refreshBatchReplaceProjectSelect();
     const sel = document.getElementById('epubMergeProjectSelect');
     if (!sel) return;
     const prev = sel.value;
@@ -2358,6 +2359,439 @@ function onEpubMergeOptionChange() {
                 }
             })
         }).catch(() => {});
+    }
+}
+
+// ==================== 批量替換工具 (Stage 01) ====================
+
+const _batchReplaceState = {
+    mode: 'files',
+    files: [],
+    rules: [{ src: '', dst: '', regex: false, case_sensitive: true, enabled: true }],
+    busy: false,
+};
+
+document.addEventListener('DOMContentLoaded', () => {
+    _renderBatchReplaceRules();
+    _renderBatchReplaceFiles();
+});
+
+function switchBatchReplaceMode(mode) {
+    _batchReplaceState.mode = mode === 'projects' ? 'projects' : 'files';
+    const filesPane = document.getElementById('brFilesPane');
+    const projPane = document.getElementById('brProjectsPane');
+    const btnFiles = document.getElementById('btnBrModeFiles');
+    const btnProj = document.getElementById('btnBrModeProjects');
+    const isProj = _batchReplaceState.mode === 'projects';
+    if (filesPane) filesPane.classList.toggle('hidden', isProj);
+    if (projPane) projPane.classList.toggle('hidden', !isProj);
+    if (btnFiles) {
+        btnFiles.classList.toggle('btn-primary', !isProj);
+        btnFiles.classList.toggle('btn-secondary', isProj);
+    }
+    if (btnProj) {
+        btnProj.classList.toggle('btn-primary', isProj);
+        btnProj.classList.toggle('btn-secondary', !isProj);
+    }
+}
+
+function _refreshBatchReplaceProjectSelect() {
+    const sel = document.getElementById('batchReplaceProjectSelect');
+    if (!sel) return;
+    const prev = sel.value;
+    const entries = _groupProjectsIntoDisplayEntries(state.projects || []);
+    const isCompletedTranslatable = p => {
+        if (!p || p.status !== 'completed') return false;
+        const name = String(p.original_filename || p.filename || '').toLowerCase();
+        const ftype = String(p.file_type || '').toLowerCase();
+        return ftype === 'epub' || ftype === 'txt' || name.endsWith('.epub') || name.endsWith('.txt');
+    };
+    const seriesOpts = [];
+    const singleOpts = [];
+    entries.forEach(entry => {
+        if (entry.kind === 'series') {
+            const doneVols = entry.volumes.filter(isCompletedTranslatable);
+            if (doneVols.length >= 1) {
+                seriesOpts.push(`<option value="series:${escapeHtml(entry.seriesId)}">【整個合集】${escapeHtml(entry.title)}（${doneVols.length} 卷）</option>`);
+            }
+            doneVols.forEach(p => {
+                const label = _cleanDisplayProjectTitle(p.original_filename || p.filename || p.id);
+                singleOpts.push(`<option value="project:${escapeHtml(p.id)}">${escapeHtml(label)}</option>`);
+            });
+        } else if (isCompletedTranslatable(entry.project)) {
+            const p = entry.project;
+            const label = _cleanDisplayProjectTitle(p.original_filename || p.filename || p.id);
+            singleOpts.push(`<option value="project:${escapeHtml(p.id)}">${escapeHtml(label)}</option>`);
+        }
+    });
+    let html = '<option value="">選擇已完成的專案或合集...</option>';
+    if (seriesOpts.length) html += `<optgroup label="合集專案（一次套用全部卷）">${seriesOpts.join('')}</optgroup>`;
+    if (singleOpts.length) html += `<optgroup label="單卷專案">${singleOpts.join('')}</optgroup>`;
+    sel.innerHTML = html;
+    if (prev && sel.querySelector(`option[value="${CSS.escape(prev)}"]`)) {
+        sel.value = prev;
+    }
+}
+
+function handleBatchReplaceFileSelect(event) {
+    const picked = Array.from(event.target?.files || []);
+    if (event.target) event.target.value = '';
+    for (const f of picked) {
+        if (!/\.(epub|txt)$/i.test(f.name)) {
+            showToast(`僅支援 EPUB 與 TXT 檔案：${f.name}`);
+            continue;
+        }
+        _batchReplaceState.files.push(f);
+    }
+    _renderBatchReplaceFiles();
+}
+
+function removeBatchReplaceFile(idx) {
+    _batchReplaceState.files.splice(idx, 1);
+    _renderBatchReplaceFiles();
+}
+
+function clearBatchReplaceFiles() {
+    _batchReplaceState.files = [];
+    _renderBatchReplaceFiles();
+}
+
+function _renderBatchReplaceFiles() {
+    const el = document.getElementById('batchReplaceFilesList');
+    if (!el) return;
+    if (!_batchReplaceState.files.length) {
+        el.innerHTML = '<span style="font-size:12.5px;color:var(--text-muted);">尚未選擇檔案</span>';
+        return;
+    }
+    el.innerHTML = _batchReplaceState.files.map((f, idx) => `
+        <span class="br-file-chip">
+            <span>${escapeHtml(f.name)}</span>
+            <button type="button" class="btn btn-secondary btn-sm" style="padding:1px 6px;font-size:11px;" onclick="removeBatchReplaceFile(${idx})">✕</button>
+        </span>
+    `).join('');
+}
+
+function addBatchReplaceRule(src = '', dst = '', regex = false, caseSensitive = true) {
+    _batchReplaceState.rules.push({
+        src,
+        dst,
+        regex: Boolean(regex),
+        case_sensitive: caseSensitive !== false,
+        enabled: true,
+    });
+    _renderBatchReplaceRules();
+}
+
+function deleteBatchReplaceRule(idx) {
+    _batchReplaceState.rules.splice(idx, 1);
+    if (!_batchReplaceState.rules.length) {
+        _batchReplaceState.rules.push({ src: '', dst: '', regex: false, case_sensitive: true, enabled: true });
+    }
+    _renderBatchReplaceRules();
+}
+
+function updateBatchReplaceRule(idx, field, value) {
+    const r = _batchReplaceState.rules[idx];
+    if (!r) return;
+    r[field] = value;
+    const countEl = document.getElementById('batchReplaceRuleCount');
+    if (countEl) {
+        const active = _batchReplaceState.rules.filter(item => item.enabled && item.src).length;
+        countEl.textContent = `${active} / ${_batchReplaceState.rules.length} 條啟用`;
+    }
+}
+
+function _renderBatchReplaceRules() {
+    const container = document.getElementById('batchReplaceRulesContainer');
+    const countEl = document.getElementById('batchReplaceRuleCount');
+    const kw = (document.getElementById('batchReplaceRuleSearch')?.value || '').trim().toLowerCase();
+    if (!container) return;
+
+    const active = _batchReplaceState.rules.filter(r => r.enabled && r.src).length;
+    if (countEl) countEl.textContent = `${active} / ${_batchReplaceState.rules.length} 條啟用`;
+
+    const visible = _batchReplaceState.rules
+        .map((rule, idx) => ({ rule, idx }))
+        .filter(({ rule }) => !kw || String(rule.src || '').toLowerCase().includes(kw) || String(rule.dst || '').toLowerCase().includes(kw));
+
+    if (!visible.length) {
+        container.innerHTML = `<div style="padding:16px;text-align:center;font-size:13px;color:var(--text-muted);">${kw ? '沒有符合搜尋的規則' : '尚未新增規則'}</div>`;
+        return;
+    }
+
+    container.innerHTML = visible.map(({ rule, idx }) => `
+        <div class="br-rule-row">
+            <input type="checkbox" ${rule.enabled ? 'checked' : ''} onchange="updateBatchReplaceRule(${idx}, 'enabled', this.checked)">
+            <input type="text" class="form-input br-rule-input" data-field="src" value="${escapeHtml(rule.src)}" placeholder="尋找原文 / 正則" oninput="updateBatchReplaceRule(${idx}, 'src', this.value)">
+            <span class="br-rule-arrow">→</span>
+            <input type="text" class="form-input br-rule-input" data-field="dst" value="${escapeHtml(rule.dst)}" placeholder="替換為（可留空）" oninput="updateBatchReplaceRule(${idx}, 'dst', this.value)">
+            <label class="br-rule-flag"><input type="checkbox" ${rule.regex ? 'checked' : ''} onchange="updateBatchReplaceRule(${idx}, 'regex', this.checked)"> 正則</label>
+            <label class="br-rule-flag"><input type="checkbox" ${rule.case_sensitive ? 'checked' : ''} onchange="updateBatchReplaceRule(${idx}, 'case_sensitive', this.checked)"> 大小寫</label>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="deleteBatchReplaceRule(${idx})">刪</button>
+        </div>
+    `).join('');
+}
+
+function toggleBatchReplacePaste(forceState) {
+    const box = document.getElementById('batchReplacePasteBox');
+    if (!box) return;
+    const show = typeof forceState === 'boolean' ? forceState : box.classList.contains('hidden');
+    box.classList.toggle('hidden', !show);
+}
+
+function _mergeStageBatchReplaceRules(imported) {
+    if (!Array.isArray(imported) || !imported.length) return 0;
+    if (_batchReplaceState.rules.length === 1 && !_batchReplaceState.rules[0].src && !_batchReplaceState.rules[0].dst) {
+        _batchReplaceState.rules = [];
+    }
+    for (const r of imported) {
+        if (!r || !r.src) continue;
+        _batchReplaceState.rules.push({
+            src: String(r.src),
+            dst: String(r.dst || ''),
+            regex: Boolean(r.regex),
+            case_sensitive: r.case_sensitive !== false,
+            enabled: r.enabled !== false,
+        });
+    }
+    if (!_batchReplaceState.rules.length) {
+        _batchReplaceState.rules.push({ src: '', dst: '', regex: false, case_sensitive: true, enabled: true });
+    }
+    _renderBatchReplaceRules();
+    return imported.length;
+}
+
+async function importBatchReplacePastedRules() {
+    const input = document.getElementById('batchReplacePasteInput');
+    const text = (input?.value || '').trim();
+    if (!text) {
+        showToast('請先貼上規則內容');
+        return;
+    }
+    try {
+        const resp = await apiFetch('/api/replacement/parse-rules', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ rules_text: text }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || '規則解析失敗');
+        }
+        const added = _mergeStageBatchReplaceRules(data.rules || []);
+        toggleBatchReplacePaste(false);
+        if (input) input.value = '';
+        showToast(`已匯入 ${added} 條規則`);
+    } catch (err) {
+        showToast(err.message || '規則解析失敗');
+    }
+}
+
+async function handleBatchReplaceRuleFileImport(event) {
+    const file = event.target?.files?.[0];
+    if (event.target) event.target.value = '';
+    if (!file) return;
+    try {
+        const fd = new FormData();
+        fd.append('file', file);
+        const resp = await apiFetch('/api/replacement/parse-rules', { method: 'POST', body: fd });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || '規則檔匯入失敗');
+        }
+        const added = _mergeStageBatchReplaceRules(data.rules || []);
+        showToast(`已從 ${file.name} 匯入 ${added} 條規則`);
+    } catch (err) {
+        showToast(err.message || '規則檔匯入失敗');
+    }
+}
+
+function exportBatchReplaceRulesTxt() {
+    const valid = _batchReplaceState.rules.filter(r => r && r.src);
+    if (!valid.length) {
+        showToast('沒有可匯出的規則');
+        return;
+    }
+    const content = valid.map(r => {
+        const useAnchor = r.src.endsWith(' ') || r.src.endsWith('\t') || r.dst.startsWith(' ') || r.dst.startsWith('\t');
+        return `${r.src}${useAnchor ? '#->#' : '->'}${r.dst}`;
+    }).join('\n') + '\n';
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'replacement_rules.txt';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function _setBatchReplaceStatus(msg, variant = '') {
+    const el = document.getElementById('batchReplaceStatus');
+    if (!el) return;
+    if (!msg) {
+        el.className = 'alert hidden';
+        el.textContent = '';
+        return;
+    }
+    const cls = variant === 'error'
+        ? 'alert alert-error'
+        : variant === 'success'
+            ? 'alert alert-success'
+            : 'alert alert-info';
+    el.className = cls;
+    el.textContent = msg;
+}
+
+function _renderBatchReplaceReport(data) {
+    const box = document.getElementById('batchReplaceReportBox');
+    if (!box) return;
+    const ruleSums = Array.isArray(data.rule_summaries) ? data.rule_summaries : [];
+    const errs = Array.isArray(data.errors) ? data.errors : [];
+
+    const errHtml = errs.length
+        ? `<div class="alert alert-error" style="margin:0;">${errs.map(escapeHtml).join('；')}</div>`
+        : '';
+
+    const rulesHtml = ruleSums.length
+        ? ruleSums.map(rs => {
+            const occs = Array.isArray(rs.occurrences) ? rs.occurrences : [];
+            const occItems = occs.map(o => `
+                <div class="br-occ-item">
+                    <div class="br-occ-meta">${escapeHtml(o.file_name)} · ${escapeHtml(o.location || '')}</div>
+                    <div>${escapeHtml(o.before_context)}<span class="br-match-del">${escapeHtml(o.match_text)}</span> → <span class="br-match-ins">${escapeHtml(o.replacement_text)}</span>${escapeHtml(o.after_context)}</div>
+                </div>
+            `).join('');
+            return `
+                <details class="br-rule-detail" open>
+                    <summary>
+                        <span><code>${escapeHtml(rs.src)}</code> → <code>${escapeHtml(rs.dst || '（刪除）')}</code></span>
+                        <span style="font-family:var(--font-mono);color:var(--accent-primary);font-weight:600;">${rs.match_count} 處</span>
+                    </summary>
+                    <div class="br-occ-list">${occItems}</div>
+                </details>
+            `;
+        }).join('')
+        : '<div style="font-size:13px;color:var(--text-muted);text-align:center;padding:8px;">未命中任何符合條件的內容</div>';
+
+    box.innerHTML = `
+        <div class="br-report-stats">
+            <div class="br-report-stat"><div class="br-report-stat-label">掃描檔案</div><div class="br-report-stat-val">${data.total_files || 0}</div></div>
+            <div class="br-report-stat"><div class="br-report-stat-label">命中檔案</div><div class="br-report-stat-val">${data.changed_files || 0}</div></div>
+            <div class="br-report-stat"><div class="br-report-stat-label">總替換次數</div><div class="br-report-stat-val">${data.total_replacements || 0}</div></div>
+        </div>
+        ${errHtml}
+        ${rulesHtml}
+    `;
+    box.classList.remove('hidden');
+}
+
+async function _downloadReplacementJob(downloadUrl, fallbackName) {
+    const resp = await apiFetch(downloadUrl);
+    if (!resp.ok) {
+        let msg = '下載替換結果失敗';
+        try {
+            const j = await resp.json();
+            msg = j.error || msg;
+        } catch (e) {}
+        throw new Error(msg);
+    }
+    const blob = await resp.blob();
+    const disp = resp.headers.get('Content-Disposition') || '';
+    const dlName = _parseContentDispositionFilename(disp, fallbackName || 'replaced_books.zip');
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = dlName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return dlName;
+}
+
+async function runBatchReplaceTool(dryRun) {
+    if (_batchReplaceState.busy) return;
+    const validRules = _batchReplaceState.rules.filter(r => r && r.enabled && String(r.src || '').length > 0);
+    if (!validRules.length) {
+        _setBatchReplaceStatus('請至少輸入一條已啟用的替換規則', 'error');
+        return;
+    }
+
+    const previewBtn = document.getElementById('btnPreviewBatchReplace');
+    const applyBtn = document.getElementById('btnApplyBatchReplace');
+    _batchReplaceState.busy = true;
+    if (previewBtn) previewBtn.disabled = true;
+    if (applyBtn) applyBtn.disabled = true;
+    _setBatchReplaceStatus(dryRun ? '正在掃描預覽替換結果...' : '正在執行批量替換...', 'info');
+
+    try {
+        let data;
+        if (_batchReplaceState.mode === 'projects') {
+            const val = document.getElementById('batchReplaceProjectSelect')?.value || '';
+            if (!val) {
+                throw new Error('請先選擇已保存的專案或合集');
+            }
+            let targetIds = [];
+            if (val.startsWith('series:')) {
+                const entry = _getSeriesEntry(val.slice('series:'.length));
+                targetIds = entry ? entry.volumes.filter(v => v.status === 'completed').map(v => v.id) : [];
+            } else if (val.startsWith('project:')) {
+                targetIds = [val.slice('project:'.length)];
+            }
+            if (!targetIds.length) {
+                throw new Error('所選專案沒有已完成的翻譯檔案');
+            }
+            const resp = await apiFetch('/api/replacement/projects', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ task_ids: targetIds, rules: validRules, dry_run: Boolean(dryRun) }),
+            });
+            data = await resp.json();
+            if (!resp.ok || data.status !== 'success') {
+                throw new Error(data.error || '批量替換失敗');
+            }
+            _renderBatchReplaceReport(data);
+            _setBatchReplaceStatus(
+                dryRun
+                    ? `預覽完成：預計替換 ${data.total_replacements || 0} 處（尚未寫入專案）`
+                    : `已將 ${data.total_replacements || 0} 處替換寫入專案並更新質量報告`,
+                'success'
+            );
+        } else {
+            if (!_batchReplaceState.files.length) {
+                throw new Error('請先選擇要替換的 EPUB 或 TXT 檔案');
+            }
+            const fd = new FormData();
+            _batchReplaceState.files.forEach(f => fd.append('files', f));
+            fd.append('rules', JSON.stringify(validRules));
+            fd.append('dry_run', dryRun ? 'true' : 'false');
+
+            const resp = await apiFetch('/api/replacement/files', { method: 'POST', body: fd });
+            data = await resp.json();
+            if (!resp.ok || data.status !== 'success') {
+                throw new Error(data.error || '批量替換失敗');
+            }
+            _renderBatchReplaceReport(data);
+            if (dryRun) {
+                _setBatchReplaceStatus(`預覽完成：預計替換 ${data.total_replacements || 0} 處（未修改檔案）`, 'success');
+            } else if (data.download_url) {
+                const dlName = await _downloadReplacementJob(data.download_url, data.download_name);
+                _setBatchReplaceStatus(`替換完成（共 ${data.total_replacements || 0} 處），已下載：${dlName}`, 'success');
+                showToast(`批量替換完成並已下載：${dlName}`);
+            } else {
+                _setBatchReplaceStatus(`替換完成：共 ${data.total_replacements || 0} 處`, 'success');
+            }
+        }
+    } catch (err) {
+        const msg = err.message || '批量替換失敗';
+        _setBatchReplaceStatus(msg, 'error');
+        showToast(msg);
+    } finally {
+        _batchReplaceState.busy = false;
+        if (previewBtn) previewBtn.disabled = false;
+        if (applyBtn) applyBtn.disabled = false;
     }
 }
 

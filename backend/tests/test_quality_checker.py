@@ -2167,4 +2167,77 @@ def test_rescan_and_zero_token_repair_epub_endpoints(client, tmp_path):
     assert "第二句已存譯文。" in fixed_html
 
 
+def test_person_glossary_filter_and_skip_single_char_person_names():
+    from quality.epub_quality_report import build_quality_report_v2, evaluate_translation_quality
+
+    glossary = [
+        {"src": "한", "dst": "韓", "category": "男性人名"},
+        {"src": "케이", "dst": "K", "category": "人名"},
+        {"src": "이해든", "dst": "李海燈", "category": "男性人名"},
+        {"src": "마법탑", "dst": "魔法塔", "category": "場所"},
+        {"src": "기", "dst": "氣", "category": "專有名詞"},
+    ]
+
+    # Single-char person names ("한"->"韓", "케이"->"K") must NOT trigger glossary mismatch
+    ev_single_person = evaluate_translation_quality(
+        "한 번만 케이가 웃었다.",
+        "凱伊只笑了一次。",
+        glossary=glossary,
+    )
+    assert "glossary" not in ev_single_person["issue_types"]
+    assert ev_single_person["glossary_person"] is False
+
+    # Non-person 1-char term ("기"->"氣") is still checked
+    ev_single_non_person = evaluate_translation_quality(
+        "몸속의 기가 흘렀다.",
+        "體內的能量流動著。",
+        glossary=glossary,
+    )
+    assert "glossary" in ev_single_non_person["issue_types"]
+    assert ev_single_non_person["glossary_person"] is False
+
+    # Multi-char person name mismatch sets glossary_person=True
+    ev_person = evaluate_translation_quality(
+        "이해든은 조용히 문밖으로 나갔다.",
+        "李海登靜靜地走出門外。",
+        glossary=glossary,
+    )
+    assert "glossary" in ev_person["issue_types"]
+    assert ev_person["glossary_person"] is True
+
+    # Non-person mismatch does NOT set glossary_person=True
+    ev_place = evaluate_translation_quality(
+        "그는 마법탑으로 향했다.",
+        "他朝著法師塔前進。",
+        glossary=glossary,
+    )
+    assert "glossary" in ev_place["issue_types"]
+    assert ev_place["glossary_person"] is False
+
+    # Summary tracks both total glossary_count and glossary_person_count
+    report = build_quality_report_v2(
+        [
+            {"index": 0, "source_text": "한 번만 케이가 웃었다.", "translated_text": "凱伊只笑了一次。"},
+            {"index": 1, "source_text": "이해든은 조용히 나갔다.", "translated_text": "李海登靜靜地出去了。"},
+            {"index": 2, "source_text": "그는 마법탑으로 갔다.", "translated_text": "他去了法師塔。"},
+        ],
+        glossary=glossary,
+        rescore=True,
+    )
+    assert report["summary"]["glossary_count"] == 2
+    assert report["summary"]["glossary_person_count"] == 1
+    person_probs = [p for p in report["low_quality_paragraphs"] if p.get("glossary_person")]
+    assert len(person_probs) == 1
+    assert person_probs[0]["index"] == 1
+
+    frontend_dir = BACKEND_DIR.parent / "frontend"
+    qc_html = (frontend_dir / "quality_checker.html").read_text(encoding="utf-8")
+    assert 'id="glossaryPersonOnlyCheckbox"' in qc_html
+    assert 'id="countGlossaryPerson"' in qc_html
+    qc_js = (frontend_dir / "quality_checker.js").read_text(encoding="utf-8")
+    assert "onGlossaryPersonOnlyChange" in qc_js
+    assert "_isSingleCharPersonGlossaryEntry" in qc_js
+
+
+
 

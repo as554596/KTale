@@ -7,6 +7,7 @@ from functools import wraps
 import ipaddress
 import os
 from pathlib import Path
+import re
 import tempfile
 import threading
 import time
@@ -177,32 +178,192 @@ def _build_async_http_client(max_concurrency: int = 10) -> httpx.AsyncClient:
     )
 
 
+def parse_api_keys(raw_key: str) -> list:
+    """Parse one or more API keys separated by newlines, commas, or semicolons (deduplicated, preserving order)."""
+    if not raw_key:
+        return []
+    keys = []
+    for piece in re.split(r'[\r\n,;]+', str(raw_key)):
+        k = piece.strip()
+        if k and k not in keys:
+            keys.append(k)
+    return keys
+
+
+def _is_failover_key_exc(exc: Exception) -> bool:
+    code = getattr(exc, 'status_code', None)
+    if code is None:
+        resp = getattr(exc, 'response', None)
+        code = getattr(resp, 'status_code', None)
+    if isinstance(code, int) and code in (401, 402, 403, 429):
+        return True
+    msg = str(exc or '').lower()
+    return any(tok in msg for tok in (
+        '429', 'rate limit', 'too many requests', 'insufficient_quota',
+        'exceeded your current quota', 'invalid api key', 'unauthorized',
+    ))
+
+
+class _RotatingCompletionsProxy:
+    def __init__(self, parent):
+        self._parent = parent
+
+    def create(self, **kwargs):
+        clients = self._parent._clients
+        n = len(clients)
+        start = self._parent._next_index()
+        attempts = min(n, 4)
+        last_exc = None
+        for offset in range(attempts):
+            cli = clients[(start + offset) % n]
+            try:
+                return cli.chat.completions.create(**kwargs)
+            except Exception as exc:
+                last_exc = exc
+                if offset < attempts - 1 and _is_failover_key_exc(exc):
+                    continue
+                raise
+        raise last_exc
+
+
+class _RotatingChatProxy:
+    def __init__(self, parent):
+        self.completions = _RotatingCompletionsProxy(parent)
+
+
+class _RotatingModelsProxy:
+    def __init__(self, parent):
+        self._parent = parent
+
+    def list(self, **kwargs):
+        clients = self._parent._clients
+        n = len(clients)
+        start = self._parent._next_index()
+        attempts = min(n, 4)
+        last_exc = None
+        for offset in range(attempts):
+            cli = clients[(start + offset) % n]
+            try:
+                return cli.models.list(**kwargs)
+            except Exception as exc:
+                last_exc = exc
+                if offset < attempts - 1 and _is_failover_key_exc(exc):
+                    continue
+                raise
+        raise last_exc
+
+
+class RotatingOpenAIClient:
+    """Thread-safe round-robin OpenAI client pool with automatic per-request key failover."""
+
+    def __init__(self, clients: list, base_url: str = ''):
+        self._clients = list(clients)
+        self.base_url = base_url
+        self._lock = threading.Lock()
+        self._idx = 0
+        self.chat = _RotatingChatProxy(self)
+        self.models = _RotatingModelsProxy(self)
+
+    def _next_index(self) -> int:
+        with self._lock:
+            cur = self._idx
+            self._idx = (self._idx + 1) % len(self._clients)
+            return cur
+
+
+class _RotatingAsyncCompletionsProxy:
+    def __init__(self, parent):
+        self._parent = parent
+
+    async def create(self, **kwargs):
+        clients = self._parent._clients
+        n = len(clients)
+        start = self._parent._next_index()
+        attempts = min(n, 4)
+        last_exc = None
+        for offset in range(attempts):
+            cli = clients[(start + offset) % n]
+            try:
+                return await cli.chat.completions.create(**kwargs)
+            except Exception as exc:
+                last_exc = exc
+                if offset < attempts - 1 and _is_failover_key_exc(exc):
+                    continue
+                raise
+        raise last_exc
+
+
+class _RotatingAsyncChatProxy:
+    def __init__(self, parent):
+        self.completions = _RotatingAsyncCompletionsProxy(parent)
+
+
+class RotatingAsyncOpenAIClient:
+    """Async round-robin OpenAI client pool sharing one keep-alive httpx.AsyncClient."""
+
+    def __init__(self, clients: list, base_url: str = ''):
+        self._clients = list(clients)
+        self.base_url = base_url
+        self._lock = threading.Lock()
+        self._idx = 0
+        self.chat = _RotatingAsyncChatProxy(self)
+
+    def _next_index(self) -> int:
+        with self._lock:
+            cur = self._idx
+            self._idx = (self._idx + 1) % len(self._clients)
+            return cur
+
+    async def close(self):
+        for cli in self._clients:
+            try:
+                await cli.close()
+            except Exception:
+                pass
+
+
+def _build_single_sync_client(openai_mod, key: str, normalized_url: str, http_client):
+    kwargs = {'api_key': key, 'base_url': normalized_url, 'http_client': http_client}
+    if _is_openrouter_url(normalized_url):
+        kwargs['default_headers'] = _openrouter_headers()
+    try:
+        return openai_mod.OpenAI(**kwargs)
+    except TypeError:
+        kwargs.pop('http_client', None)
+        return openai_mod.OpenAI(**kwargs)
+
+
+def _build_single_async_client(openai_mod, key: str, normalized_url: str, http_client):
+    kwargs = {'api_key': key, 'base_url': normalized_url, 'http_client': http_client}
+    if _is_openrouter_url(normalized_url):
+        kwargs['default_headers'] = _openrouter_headers()
+    try:
+        return openai_mod.AsyncOpenAI(**kwargs)
+    except TypeError:
+        kwargs.pop('http_client', None)
+        return openai_mod.AsyncOpenAI(**kwargs)
+
+
 def _build_openai_client(api_key: str, base_url: str, max_concurrency: int = 10):
     import openai
     normalized = _normalize_base_url(base_url) or 'https://api.deepseek.com'
     http_client = _get_shared_http_client(max_concurrency)
-    kwargs = {'api_key': api_key, 'base_url': normalized, 'http_client': http_client}
-    if _is_openrouter_url(normalized):
-        kwargs['default_headers'] = _openrouter_headers()
-    try:
-        return openai.OpenAI(**kwargs)
-    except TypeError:
-        kwargs.pop('http_client', None)
-        return openai.OpenAI(**kwargs)
+    keys = parse_api_keys(api_key)
+    if len(keys) <= 1:
+        return _build_single_sync_client(openai, keys[0] if keys else api_key, normalized, http_client)
+    clients = [_build_single_sync_client(openai, k, normalized, http_client) for k in keys]
+    return RotatingOpenAIClient(clients, base_url=normalized)
 
 
 def _build_async_openai_client(api_key: str, base_url: str, max_concurrency: int = 10):
     import openai
     normalized = _normalize_base_url(base_url) or 'https://api.deepseek.com'
     http_client = _build_async_http_client(max_concurrency)
-    kwargs = {'api_key': api_key, 'base_url': normalized, 'http_client': http_client}
-    if _is_openrouter_url(normalized):
-        kwargs['default_headers'] = _openrouter_headers()
-    try:
-        return openai.AsyncOpenAI(**kwargs), http_client
-    except TypeError:
-        kwargs.pop('http_client', None)
-        return openai.AsyncOpenAI(**kwargs), http_client
+    keys = parse_api_keys(api_key)
+    if len(keys) <= 1:
+        return _build_single_async_client(openai, keys[0] if keys else api_key, normalized, http_client), http_client
+    clients = [_build_single_async_client(openai, k, normalized, http_client) for k in keys]
+    return RotatingAsyncOpenAIClient(clients, base_url=normalized), http_client
 
 
 def _validate_model_discovery_url(raw_url: str):

@@ -25,6 +25,9 @@ const contextDrawerCache = new Map();
 const contextParagraphLookup = new Map();
 const bookMetaByTaskId = new Map();
 const projectGlossaryCache = new Map();
+const projectGlossaryIndexCache = new Map();
+const _QC_PERSON_CATEGORY_RE = /(人名|男性|女性|性別|角色|人物|인물|person)/i;
+let glossaryPersonOnly = false;
 const expandedContextIndices = new Set();
 let lastDismissedUndo = null;
 const QC_PAGE_LIMIT = 50;
@@ -82,8 +85,105 @@ function _qcClassifyFailure(rawErr, explicitType = '') {
     return { type, label: _QC_FAILURE_LABELS[type] };
 }
 
+function _isPersonGlossaryCategory(cat) {
+    return _QC_PERSON_CATEGORY_RE.test(String(cat || '').trim());
+}
+
+function _compactGlossaryLen(text) {
+    return String(text || '').replace(/\s+/g, '').length;
+}
+
+function _isSingleCharPersonGlossaryEntry(entry) {
+    if (!entry) return false;
+    const cat = entry.category || entry.info || entry.notes || '';
+    if (!_isPersonGlossaryCategory(cat)) return false;
+    const src = String(entry.src || entry.source_term || '').trim();
+    if (_compactGlossaryLen(src) <= 1) return true;
+    const dst = String(entry.dst || entry.target_term || '').trim();
+    const variants = dst.split(/[|/／]/).map(v => v.trim()).filter(Boolean);
+    if (variants.length > 0 && variants.every(v => _compactGlossaryLen(v) <= 1)) {
+        return true;
+    }
+    return false;
+}
+
+function _getTaskGlossaryIndex(tid) {
+    const ownerTid = tid || taskId;
+    const list = projectGlossaryCache.get(ownerTid);
+    if (!Array.isArray(list)) return null;
+    const cached = projectGlossaryIndexCache.get(ownerTid);
+    if (cached && cached.sourceList === list) return cached.map;
+    const map = new Map();
+    list.forEach(entry => {
+        if (!entry) return;
+        const src = String(entry.src || entry.source_term || '').trim();
+        if (!src) return;
+        const cat = entry.category || entry.info || entry.notes || '';
+        const isPerson = _isPersonGlossaryCategory(cat);
+        const isSingleCharPerson = _isSingleCharPersonGlossaryEntry(entry);
+        const prev = map.get(src);
+        if (!prev) {
+            map.set(src, { src, isPerson, isSingleCharPerson });
+        } else {
+            map.set(src, {
+                src,
+                isPerson: prev.isPerson || isPerson,
+                isSingleCharPerson: prev.isSingleCharPerson && isSingleCharPerson
+            });
+        }
+    });
+    projectGlossaryIndexCache.set(ownerTid, { sourceList: list, map });
+    return map;
+}
+
+function _parseGlossaryIssueText(msg) {
+    const m = /^術語不一致：(.+?)\s+應譯為\s+(.+)$/.exec(String(msg || '').trim());
+    if (!m) return null;
+    return { gSrc: m[1].trim(), gDst: m[2].trim() };
+}
+
+function _classifyGlossaryIssueForPara(para, issueMsg) {
+    const parsed = _parseGlossaryIssueText(issueMsg);
+    if (!parsed) return null;
+    const gIndex = _getTaskGlossaryIndex(para && (para._taskId || taskId));
+    const meta = gIndex ? gIndex.get(parsed.gSrc) : null;
+    const isPerson = meta ? meta.isPerson : false;
+    const isSingleCharPerson = meta ? meta.isSingleCharPerson : false;
+    return { ...parsed, isPerson, isSingleCharPerson };
+}
+
+function _getVisibleIssuesForPara(para) {
+    const rawIssues = Array.isArray(para && para.issues) ? para.issues : [];
+    return rawIssues.filter(msg => {
+        const info = _classifyGlossaryIssueForPara(para, msg);
+        return !(info && info.isSingleCharPerson);
+    });
+}
+
+function _hasVisibleGlossaryIssue(para, personOnly = false) {
+    if (!para || para.dismissed) return false;
+    const types = Array.isArray(para.issue_types) ? para.issue_types : [];
+    if (!types.includes('glossary')) return false;
+    const rawIssues = Array.isArray(para.issues) ? para.issues : [];
+    const glossaryInfos = rawIssues
+        .map(msg => _classifyGlossaryIssueForPara(para, msg))
+        .filter(Boolean);
+    if (glossaryInfos.length === 0) {
+        return personOnly ? Boolean(para.glossary_person) : true;
+    }
+    const nonSingle = glossaryInfos.filter(info => !info.isSingleCharPerson);
+    if (nonSingle.length === 0) return false;
+    if (!personOnly) return true;
+    if (nonSingle.some(info => info.isPerson)) return true;
+    const gIndex = _getTaskGlossaryIndex(para._taskId || taskId);
+    if (!gIndex && para.glossary_person) return true;
+    return false;
+}
+
 function buildGlossaryConflictSummary(entries) {
-    const active = (entries || []).filter(e => e && (e.src || e.source_term) && (e.dst || e.target_term));
+    const active = (entries || []).filter(
+        e => e && (e.src || e.source_term) && (e.dst || e.target_term) && !_isSingleCharPersonGlossaryEntry(e)
+    );
     const conflicts = [];
     const bySource = new Map();
     active.forEach(e => {
@@ -405,7 +505,13 @@ async function loadQualityReport(preserveDirty = false) {
                 _syncAiSuggestionsFromReport(qualityReport.ai_suggestions, taskId);
                 problemParagraphs = (qualityReport.all_paragraphs || qualityReport.low_quality_paragraphs || [])
                     .map(p => _normalizeReportParagraph(p, taskId, 1, bookTitle));
-                fetchProjectGlossary(taskId).then(gl => _renderGlossaryConflictBanner(gl)).catch(() => {});
+                fetchProjectGlossary(taskId).then(gl => {
+                    _renderGlossaryConflictBanner(gl);
+                    _recomputeLiveReportSummary();
+                    if (currentFilter === 'glossary' || currentFilter === 'low') {
+                        applyFilter(currentFilter);
+                    }
+                }).catch(() => {});
                 lastCheckedIndex = null;
                 updateUnsavedBanner();
 
@@ -485,6 +591,12 @@ async function loadQualityReport(preserveDirty = false) {
         lastCheckedIndex = null;
         updateUnsavedBanner();
         displayReport();
+        Promise.all(taskIds.map(tid => fetchProjectGlossary(tid))).then(() => {
+            _recomputeLiveReportSummary();
+            if (currentFilter === 'glossary' || currentFilter === 'low') {
+                applyFilter(currentFilter);
+            }
+        }).catch(() => {});
     } catch (error) {
         console.error('加載質量報告失敗:', error);
         showToast(`加載失敗: ${error.message}`, 'error');
@@ -615,7 +727,12 @@ function _updateFilterCounts() {
     const lowCount = summary.problem_count ?? summary.low_quality_count ?? activeProblems.length;
     const missedCount = summary.missed_count ?? activeProblems.filter(p => _isMissedType(p)).length;
     const anomalyCount = summary.anomaly_count ?? activeProblems.filter(p => (p.issue_types || []).some(t => t === 'anomaly' || t === 'placeholder')).length;
-    const glossaryCount = summary.glossary_count ?? activeProblems.filter(p => (p.issue_types || []).includes('glossary')).length;
+    const glossaryCount = activeProblems.length > 0
+        ? activeProblems.filter(p => _hasVisibleGlossaryIssue(p, false)).length
+        : (summary.glossary_count ?? 0);
+    const glossaryPersonCount = activeProblems.length > 0
+        ? activeProblems.filter(p => _hasVisibleGlossaryIssue(p, true)).length
+        : (summary.glossary_person_count ?? 0);
     const lineBreakCount = activeProblems.filter(p => (p.issue_types || []).some(t => t === 'line_break' || t === 'punctuation' || t === 'inline_boundary')).length;
     const aiSuggCount = Array.from(aiSuggestionsMap.values()).filter(s => s && s.status === 'pending').length;
 
@@ -623,12 +740,14 @@ function _updateFilterCounts() {
     const cMissed = document.getElementById('countMissed');
     const cAnomaly = document.getElementById('countAnomaly');
     const cGlossary = document.getElementById('countGlossary');
+    const cGlossaryPerson = document.getElementById('countGlossaryPerson');
     const cLineBreak = document.getElementById('countLineBreak');
     const cAiSugg = document.getElementById('countAiSuggestion');
     if (cLow) cLow.textContent = lowCount;
     if (cMissed) cMissed.textContent = missedCount;
     if (cAnomaly) cAnomaly.textContent = anomalyCount;
     if (cGlossary) cGlossary.textContent = glossaryCount;
+    if (cGlossaryPerson) cGlossaryPerson.textContent = glossaryPersonCount;
     if (cLineBreak) cLineBreak.textContent = lineBreakCount;
     if (cAiSugg) cAiSugg.textContent = aiSuggCount;
     _updateAiReviewBar();
@@ -715,8 +834,40 @@ function _isMissedType(p) {
 }
 
 function _isProblemPara(p) {
-    const issues = Array.isArray(p.issues) ? p.issues : [];
-    return issues.length > 0 || _normConf(p) < 0.80;
+    const visibleIssues = _getVisibleIssuesForPara(p);
+    return visibleIssues.length > 0 || _normConf(p) < 0.80;
+}
+
+function _syncGlossaryPersonOptionUI() {
+    const cb = document.getElementById('glossaryPersonOnlyCheckbox');
+    const label = document.getElementById('glossaryPersonOnlyLabel');
+    if (cb) cb.checked = Boolean(glossaryPersonOnly);
+    if (label) {
+        label.classList.toggle('is-active', Boolean(glossaryPersonOnly && currentFilter === 'glossary'));
+    }
+}
+
+function onGlossaryPersonOnlyChange(checked) {
+    glossaryPersonOnly = Boolean(checked);
+    if (glossaryPersonOnly && currentFilter !== 'glossary') {
+        if (allSectionExpanded) {
+            allSectionExpanded = false;
+            allOffset = 0;
+            allHasMore = false;
+            allParagraphs = problemParagraphs.map(_normalizeReportParagraph);
+            _updateAllToggleButtons();
+        }
+        document.querySelectorAll('.filter-btn').forEach(b => {
+            b.classList.toggle('active', b.dataset.filter === 'glossary');
+        });
+        lastCheckedIndex = null;
+        applyFilter('glossary');
+        return;
+    }
+    _syncGlossaryPersonOptionUI();
+    if (currentFilter === 'glossary') {
+        applyFilter('glossary');
+    }
 }
 
 function onChapterFilterChange(chapterVal) {
@@ -743,7 +894,7 @@ function applyFilter(filter) {
             .sort((a, b) => _normConf(a) - _normConf(b));
     } else if (filter === 'glossary') {
         filteredParagraphs = allParagraphs
-            .filter(p => !p.dismissed && (p.issue_types || []).includes('glossary'))
+            .filter(p => _hasVisibleGlossaryIssue(p, glossaryPersonOnly))
             .sort((a, b) => _normConf(a) - _normConf(b));
     } else if (filter === 'line_break') {
         filteredParagraphs = allParagraphs
@@ -768,6 +919,7 @@ function applyFilter(filter) {
         filteredParagraphs = filteredParagraphs.filter(p => p.chapter_href === selectedChapter);
     }
 
+    _syncGlossaryPersonOptionUI();
     renderParagraphs();
 }
 
@@ -787,7 +939,11 @@ const _ISSUE_BADGE_MAP = {
 
 function _renderIssueBadges(para) {
     const types = Array.isArray(para.issue_types) ? para.issue_types : [];
+    const showGlossaryBadge = types.includes('glossary')
+        ? _hasVisibleGlossaryIssue({ ...para, dismissed: false }, false)
+        : false;
     const badges = types
+        .filter(t => t !== 'glossary' || showGlossaryBadge)
         .map(t => _ISSUE_BADGE_MAP[t])
         .filter(Boolean)
         .map(b => `<span class="qc-issue-badge ${b.cls}">${escapeHtml(b.label)}</span>`);
@@ -898,8 +1054,9 @@ function renderParagraphs() {
             ? `<span class="chapter-tag" title="${_escapeAttr(para.chapter_href)}">${escapeHtml(para.chapter_href.split('/').pop() || para.chapter_href)}</span>`
             : '';
         const issueBadges = _renderIssueBadges(para);
-        const issueDetailHtml = (para.issues && para.issues.length > 0)
-            ? `<div class="qc-issue-detail">${escapeHtml(para.issues.join('；'))}</div>`
+        const visibleIssues = _getVisibleIssuesForPara(para);
+        const issueDetailHtml = visibleIssues.length > 0
+            ? `<div class="qc-issue-detail">${escapeHtml(visibleIssues.join('；'))}</div>`
             : '';
         const dismissBtnHtml = isProblem && !isDismissed
             ? `<button type="button" class="btn-small btn-dismiss" data-action="dismiss" data-uid="${uidAttr}" data-index="${para.index}">忽略此項</button>`
@@ -994,6 +1151,9 @@ function setupEventListeners() {
             }
             document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
             btn.classList.add('active');
+            if (btn.dataset.filter !== 'glossary') {
+                glossaryPersonOnly = false;
+            }
             lastCheckedIndex = null;
             applyFilter(btn.dataset.filter);
         });
@@ -1342,9 +1502,15 @@ function _getParagraphContext(targetTaskId, index) {
     return ctx;
 }
 
+function _qcEncodeKeysForHeader(raw) {
+    return Array.from(new Set(
+        String(raw || '').split(/[\r\n,;]+/).map(s => s.trim()).filter(Boolean)
+    )).join(',');
+}
+
 function _buildRetryHeaders() {
     const headers = { 'Content-Type': 'application/json' };
-    const userKey = getSessionByokKey();
+    const userKey = _qcEncodeKeysForHeader(getSessionByokKey());
     if (userKey) {
         headers['X-User-API-Key'] = userKey;
     }
@@ -1386,7 +1552,8 @@ function _recomputeLiveReportSummary() {
     const problemCount = activeProblems.length;
     const missedCount = activeProblems.filter(p => _isMissedType(p)).length;
     const anomalyCount = activeProblems.filter(p => (p.issue_types || []).some(t => t === 'anomaly' || t === 'placeholder')).length;
-    const glossaryCount = activeProblems.filter(p => (p.issue_types || []).includes('glossary')).length;
+    const glossaryCount = activeProblems.filter(p => _hasVisibleGlossaryIssue(p, false)).length;
+    const glossaryPersonCount = activeProblems.filter(p => _hasVisibleGlossaryIssue(p, true)).length;
     const total = (qualityReport.summary && qualityReport.summary.total) ?? allTotalItems ?? allParagraphs.length;
     const lowPct = total > 0 ? (problemCount / total) * 100 : 0;
 
@@ -1398,6 +1565,7 @@ function _recomputeLiveReportSummary() {
         missed_count: missedCount,
         anomaly_count: anomalyCount,
         glossary_count: glossaryCount,
+        glossary_person_count: glossaryPersonCount,
         low_quality_percent: lowPct
     };
 
@@ -1467,6 +1635,7 @@ async function retryParagraph(uidKey) {
             para.confidence = data.confidence;
             para.issue_types = Array.isArray(data.issue_types) ? data.issue_types : [];
             para.issues = Array.isArray(data.issues) ? data.issues : [];
+            para.glossary_person = Boolean(data.glossary_person);
             para.edited = true;
             dirtyIndices.add(uid);
             dirtyOverrides.set(uid, {
@@ -1475,6 +1644,7 @@ async function retryParagraph(uidKey) {
                 confidence: para.confidence,
                 issue_types: para.issue_types,
                 issues: para.issues,
+                glossary_person: para.glossary_person,
                 edited: true
             });
             const probTarget = problemParagraphs.find(p => (p._uid || _makeParaUid(p._taskId || taskId, p.index)) === uid);
@@ -1570,6 +1740,7 @@ function _applySubBatchTranslations(data, persisted, targetTaskId = taskId) {
                 target.confidence = trans.confidence;
                 target.issue_types = Array.isArray(trans.issue_types) ? trans.issue_types : [];
                 target.issues = Array.isArray(trans.issues) ? trans.issues : [];
+                target.glossary_person = Boolean(trans.glossary_person);
                 target.edited = true;
             }
         };
@@ -1589,6 +1760,7 @@ function _applySubBatchTranslations(data, persisted, targetTaskId = taskId) {
                     confidence: trans.confidence,
                     issue_types: Array.isArray(trans.issue_types) ? trans.issue_types : [],
                     issues: Array.isArray(trans.issues) ? trans.issues : [],
+                    glossary_person: Boolean(trans.glossary_person),
                     edited: true
                 });
             }
@@ -1917,7 +2089,7 @@ async function qcResumeStoppedTask() {
     try {
         showToast(`繼續檢查剩餘段落 (${saved.done}/${saved.total})...`, 'info');
         const headers = { 'Content-Type': 'application/json' };
-        const userKey = getSessionByokKey();
+        const userKey = _qcEncodeKeysForHeader(getSessionByokKey());
         if (userKey) headers['X-User-API-Key'] = userKey;
 
         const glossary = await fetchProjectGlossary();
@@ -2376,11 +2548,13 @@ function qcUpdateKeyNote() {
     const cfgId = (document.getElementById('qcApiConfigSelect')?.value || '').trim();
     const cfg = cfgId ? qcApiConfigs.find(c => c.id === cfgId) : null;
     if (inlineKey) {
-        if (keyInput) keyInput.placeholder = '貼上 API Key（例如 sk-...）';
+        const keyCnt = _qcEncodeKeysForHeader(inlineKey).split(',').filter(Boolean).length;
+        const poolNote = keyCnt > 1 ? `（共 ${keyCnt} 把金鑰自動輪詢）` : '';
+        if (keyInput) keyInput.placeholder = '貼上 API Key（支援一行一個 Key 自動輪詢）';
         noteEl.style.color = 'var(--text-muted)';
         noteEl.textContent = cfg
-            ? `已輸入工作階段金鑰（僅存於目前分頁 sessionStorage，將暫時覆寫「${cfg.label}」）。`
-            : '僅暫存於目前分頁 sessionStorage，不會寫入資料庫。';
+            ? `已輸入工作階段金鑰${poolNote}（僅存於目前分頁 sessionStorage，將暫時覆寫「${cfg.label}」）。`
+            : `已載入金鑰${poolNote}，僅暫存於目前分頁 sessionStorage，不會寫入資料庫。`;
         return;
     }
     if (cfg && cfg.masked_key) {
@@ -2411,6 +2585,12 @@ function qcOnKeyInput() {
 function qcToggleKeyVisibility(btn) {
     const input = document.getElementById('qcApiKey');
     if (!input) return;
+    if (input.tagName === 'TEXTAREA') {
+        const isHidden = input.classList.contains('api-key-masked');
+        input.classList.toggle('api-key-masked', !isHidden);
+        if (btn) btn.textContent = isHidden ? '隱藏' : '顯示';
+        return;
+    }
     const isHidden = input.type === 'password';
     input.type = isHidden ? 'text' : 'password';
     if (btn) btn.textContent = isHidden ? '隱藏' : '顯示';
@@ -2625,7 +2805,7 @@ async function qcFetchModels() {
         _setQcModelStatus('請先輸入 API 端點 URL', true);
         return;
     }
-    const userKey = getSessionByokKey();
+    const userKey = _qcEncodeKeysForHeader(getSessionByokKey());
     const apiConfigId = userKey ? '' : (document.getElementById('qcApiConfigSelect')?.value || '').trim();
     const headers = { 'Content-Type': 'application/json' };
     if (userKey) headers['X-User-API-Key'] = userKey;
@@ -2700,7 +2880,7 @@ async function qcTestApi() {
         return;
     }
 
-    const userKey = getSessionByokKey();
+    const userKey = _qcEncodeKeysForHeader(getSessionByokKey());
     const apiConfigId = userKey ? '' : (document.getElementById('qcApiConfigSelect')?.value || '').trim();
     const headers = { 'Content-Type': 'application/json' };
     if (userKey) headers['X-User-API-Key'] = userKey;
@@ -3032,5 +3212,313 @@ async function repairBrokenEpub() {
             btn.disabled = false;
             btn.textContent = '修復 EPUB 檔頭 (0 Token)';
         }
+    }
+}
+
+// ==================== 批量替換 (Quality Checker) ====================
+
+const qcReplaceState = {
+    rules: [{ src: '', dst: '', regex: false, case_sensitive: true, enabled: true }],
+    busy: false,
+    report: null,
+};
+
+function _qcEscapeHtml(str) {
+    return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+function _qcGetReplaceTargetIds() {
+    if (isMultiBookMode && Array.isArray(taskIds) && taskIds.length > 0) {
+        if (selectedBookTaskId) return [selectedBookTaskId];
+        return [...taskIds];
+    }
+    return taskId ? [taskId] : [];
+}
+
+function openQcBatchReplaceModal() {
+    const modal = document.getElementById('qcBatchReplaceModal');
+    if (!modal) return;
+    const targets = _qcGetReplaceTargetIds();
+    const scopeEl = document.getElementById('qcReplaceScopeText');
+    if (scopeEl) {
+        scopeEl.textContent = targets.length > 1
+            ? `目標範圍：已載入合集全部 ${targets.length} 卷（套用後將自動重掃質量報告）`
+            : `目標範圍：目前檢視中的單卷專案（套用後將自動重掃質量報告）`;
+    }
+    qcRenderReplaceRules();
+    modal.style.display = 'flex';
+}
+
+function closeQcBatchReplaceModal() {
+    const modal = document.getElementById('qcBatchReplaceModal');
+    if (modal) modal.style.display = 'none';
+}
+
+function qcAddReplaceRule(src = '', dst = '', regex = false, caseSensitive = true) {
+    qcReplaceState.rules.push({
+        src,
+        dst,
+        regex: Boolean(regex),
+        case_sensitive: caseSensitive !== false,
+        enabled: true,
+    });
+    qcRenderReplaceRules();
+}
+
+function qcDeleteReplaceRule(idx) {
+    qcReplaceState.rules.splice(idx, 1);
+    if (qcReplaceState.rules.length === 0) {
+        qcReplaceState.rules.push({ src: '', dst: '', regex: false, case_sensitive: true, enabled: true });
+    }
+    qcRenderReplaceRules();
+}
+
+function qcUpdateReplaceRule(idx, field, value) {
+    const r = qcReplaceState.rules[idx];
+    if (!r) return;
+    r[field] = value;
+    const countEl = document.getElementById('qcReplaceRuleCount');
+    if (countEl) {
+        const active = qcReplaceState.rules.filter(item => item.enabled && item.src).length;
+        countEl.textContent = `${active} / ${qcReplaceState.rules.length} 條啟用`;
+    }
+}
+
+function qcTogglePasteRulesBox(forceState) {
+    const box = document.getElementById('qcReplacePasteBox');
+    if (!box) return;
+    const show = typeof forceState === 'boolean' ? forceState : box.style.display === 'none';
+    box.style.display = show ? 'block' : 'none';
+}
+
+function qcRenderReplaceRules() {
+    const container = document.getElementById('qcReplaceRulesContainer');
+    const countEl = document.getElementById('qcReplaceRuleCount');
+    const kw = (document.getElementById('qcReplaceRuleSearch')?.value || '').trim().toLowerCase();
+    if (!container) return;
+
+    const activeCount = qcReplaceState.rules.filter(r => r.enabled && r.src).length;
+    if (countEl) countEl.textContent = `${activeCount} / ${qcReplaceState.rules.length} 條啟用`;
+
+    const visible = qcReplaceState.rules
+        .map((rule, idx) => ({ rule, idx }))
+        .filter(({ rule }) => !kw || String(rule.src || '').toLowerCase().includes(kw) || String(rule.dst || '').toLowerCase().includes(kw));
+
+    if (!visible.length) {
+        container.innerHTML = `<div class="qc-replace-empty">${kw ? '沒有符合搜尋條件的規則' : '尚未新增規則'}</div>`;
+        return;
+    }
+
+    container.innerHTML = visible.map(({ rule, idx }) => `
+        <div class="qc-replace-rule-row">
+            <input type="checkbox" ${rule.enabled ? 'checked' : ''} title="啟用此規則" onchange="qcUpdateReplaceRule(${idx}, 'enabled', this.checked)">
+            <input type="text" class="qc-replace-input" data-field="src" value="${_qcEscapeHtml(rule.src)}" placeholder="尋找原文 / 正則" oninput="qcUpdateReplaceRule(${idx}, 'src', this.value)">
+            <span class="qc-replace-arrow">→</span>
+            <input type="text" class="qc-replace-input" data-field="dst" value="${_qcEscapeHtml(rule.dst)}" placeholder="替換為（可留空刪除）" oninput="qcUpdateReplaceRule(${idx}, 'dst', this.value)">
+            <label class="qc-replace-flag" title="使用正則表達式"><input type="checkbox" ${rule.regex ? 'checked' : ''} onchange="qcUpdateReplaceRule(${idx}, 'regex', this.checked)"> 正則</label>
+            <label class="qc-replace-flag" title="區分大小寫"><input type="checkbox" ${rule.case_sensitive ? 'checked' : ''} onchange="qcUpdateReplaceRule(${idx}, 'case_sensitive', this.checked)"> 大小寫</label>
+            <button type="button" class="btn btn-secondary" style="padding:4px 8px;font-size:12px;" onclick="qcDeleteReplaceRule(${idx})">刪</button>
+        </div>
+    `).join('');
+}
+
+function _qcMergeImportedRules(imported) {
+    if (!Array.isArray(imported) || !imported.length) return 0;
+    if (qcReplaceState.rules.length === 1 && !qcReplaceState.rules[0].src && !qcReplaceState.rules[0].dst) {
+        qcReplaceState.rules = [];
+    }
+    for (const r of imported) {
+        if (!r || !r.src) continue;
+        qcReplaceState.rules.push({
+            src: String(r.src),
+            dst: String(r.dst || ''),
+            regex: Boolean(r.regex),
+            case_sensitive: r.case_sensitive !== false,
+            enabled: r.enabled !== false,
+        });
+    }
+    if (!qcReplaceState.rules.length) {
+        qcReplaceState.rules.push({ src: '', dst: '', regex: false, case_sensitive: true, enabled: true });
+    }
+    qcRenderReplaceRules();
+    return imported.length;
+}
+
+async function qcImportPastedRules() {
+    const input = document.getElementById('qcReplacePasteInput');
+    const text = (input?.value || '').trim();
+    if (!text) {
+        showToast('請先貼上規則內容', 'error');
+        return;
+    }
+    try {
+        const resp = await qcFetch(`${API_BASE}/replacement/parse-rules`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ rules_text: text }),
+        });
+        const data = await parseJsonResponse(resp);
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || '規則解析失敗');
+        }
+        const added = _qcMergeImportedRules(data.rules || []);
+        qcTogglePasteRulesBox(false);
+        if (input) input.value = '';
+        showToast(`已匯入 ${added} 條規則${(data.warnings && data.warnings.length) ? `（略過 ${data.warnings.length} 行）` : ''}`, 'success');
+    } catch (err) {
+        showToast(err.message || '規則解析失敗', 'error');
+    }
+}
+
+async function qcHandleRuleFileImport(event) {
+    const file = event.target?.files?.[0];
+    if (event.target) event.target.value = '';
+    if (!file) return;
+    try {
+        const fd = new FormData();
+        fd.append('file', file);
+        const resp = await qcFetch(`${API_BASE}/replacement/parse-rules`, { method: 'POST', body: fd });
+        const data = await parseJsonResponse(resp);
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || '規則檔匯入失敗');
+        }
+        const added = _qcMergeImportedRules(data.rules || []);
+        showToast(`從 ${file.name} 匯入 ${added} 條規則`, 'success');
+    } catch (err) {
+        showToast(err.message || '規則檔匯入失敗', 'error');
+    }
+}
+
+function qcExportRulesTxt() {
+    const valid = qcReplaceState.rules.filter(r => r && r.src);
+    if (!valid.length) {
+        showToast('目前沒有可匯出的規則', 'error');
+        return;
+    }
+    const content = valid.map(r => {
+        const useAnchor = r.src.endsWith(' ') || r.src.endsWith('\t') || r.dst.startsWith(' ') || r.dst.startsWith('\t');
+        return `${r.src}${useAnchor ? '#->#' : '->'}${r.dst}`;
+    }).join('\n') + '\n';
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'replacement_rules.txt';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function _qcSetReplaceStatus(msg, kind = 'info') {
+    const el = document.getElementById('qcReplaceStatus');
+    if (!el) return;
+    if (!msg) {
+        el.style.display = 'none';
+        el.textContent = '';
+        el.className = 'qc-replace-status';
+        return;
+    }
+    el.style.display = 'block';
+    el.className = `qc-replace-status ${kind === 'error' ? 'is-error' : kind === 'success' ? 'is-success' : ''}`;
+    el.textContent = msg;
+}
+
+function _qcRenderReplaceReport(data) {
+    const box = document.getElementById('qcReplaceReportBox');
+    if (!box) return;
+    const ruleSums = Array.isArray(data.rule_summaries) ? data.rule_summaries : [];
+    const errs = Array.isArray(data.errors) ? data.errors : [];
+
+    const errHtml = errs.length
+        ? `<div class="qc-replace-status is-error">規則執行警告：${errs.map(_qcEscapeHtml).join('；')}</div>`
+        : '';
+
+    const rulesHtml = ruleSums.length
+        ? ruleSums.map(rs => {
+            const occs = Array.isArray(rs.occurrences) ? rs.occurrences : [];
+            const occItems = occs.map(o => `
+                <div class="qc-replace-occ-item">
+                    <div class="qc-replace-occ-meta">${_qcEscapeHtml(o.file_name)} · ${_qcEscapeHtml(o.location || '')}</div>
+                    <div>${_qcEscapeHtml(o.before_context)}<span class="qc-replace-match">${_qcEscapeHtml(o.match_text)}</span> → <span class="qc-replace-after">${_qcEscapeHtml(o.replacement_text)}</span>${_qcEscapeHtml(o.after_context)}</div>
+                </div>
+            `).join('');
+            return `
+                <details class="qc-replace-rule-detail" open>
+                    <summary>
+                        <span><code>${_qcEscapeHtml(rs.src)}</code> → <code>${_qcEscapeHtml(rs.dst || '（刪除）')}</code></span>
+                        <span style="font-family:var(--font-mono);color:var(--accent-primary);font-weight:600;">${rs.match_count} 處</span>
+                    </summary>
+                    <div class="qc-replace-occ-list">${occItems}</div>
+                </details>
+            `;
+        }).join('')
+        : '<div class="qc-replace-empty">未命中任何符合條件的內容</div>';
+
+    box.innerHTML = `
+        <div class="qc-replace-stats">
+            <div class="qc-replace-stat"><div class="qc-replace-stat-label">掃描卷數</div><div class="qc-replace-stat-val">${data.total_files || 0}</div></div>
+            <div class="qc-replace-stat"><div class="qc-replace-stat-label">命中卷數</div><div class="qc-replace-stat-val">${data.changed_files || 0}</div></div>
+            <div class="qc-replace-stat"><div class="qc-replace-stat-label">總替換次數</div><div class="qc-replace-stat-val">${data.total_replacements || 0}</div></div>
+        </div>
+        ${errHtml}
+        ${rulesHtml}
+    `;
+    box.style.display = 'flex';
+}
+
+async function qcRunBatchReplace(dryRun) {
+    if (qcReplaceState.busy) return;
+    const validRules = qcReplaceState.rules.filter(r => r && r.enabled && String(r.src || '').length > 0);
+    if (!validRules.length) {
+        _qcSetReplaceStatus('請至少輸入一條已啟用的替換規則', 'error');
+        return;
+    }
+    const targetIds = _qcGetReplaceTargetIds();
+    if (!targetIds.length) {
+        _qcSetReplaceStatus('找不到目前載入的專案任務 ID', 'error');
+        return;
+    }
+
+    const previewBtn = document.getElementById('qcReplacePreviewBtn');
+    const applyBtn = document.getElementById('qcReplaceApplyBtn');
+    qcReplaceState.busy = true;
+    if (previewBtn) previewBtn.disabled = true;
+    if (applyBtn) applyBtn.disabled = true;
+    _qcSetReplaceStatus(dryRun ? '正在掃描預覽替換影響...' : '正在套用批量替換並重新掃描報告...', 'info');
+
+    try {
+        const resp = await qcFetch(`${API_BASE}/replacement/projects`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                task_ids: targetIds,
+                rules: validRules,
+                dry_run: Boolean(dryRun),
+            }),
+        });
+        handleAuthRedirect(resp);
+        const data = await parseJsonResponse(resp);
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || '批量替換執行失敗');
+        }
+        _qcRenderReplaceReport(data);
+        if (dryRun) {
+            _qcSetReplaceStatus(`預覽完成：預計共替換 ${data.total_replacements || 0} 處（尚未寫入檔案）`, 'success');
+        } else {
+            _qcSetReplaceStatus(`已套用 ${data.total_replacements || 0} 處替換並更新質量報告`, 'success');
+            await loadQualityReport(false);
+            showToast(`批量替換完成：共更新 ${data.total_replacements || 0} 處`, 'success');
+        }
+    } catch (err) {
+        _qcSetReplaceStatus(`執行失敗：${err.message || err}`, 'error');
+    } finally {
+        qcReplaceState.busy = false;
+        if (previewBtn) previewBtn.disabled = false;
+        if (applyBtn) applyBtn.disabled = false;
     }
 }
