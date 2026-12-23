@@ -421,7 +421,9 @@ def compute_report_summary_and_chapters(items: List[Dict]) -> Tuple[Dict, List[D
     dismissed_count = 0
     chapter_set = set()
 
-    for item in items or []:
+    for item in (items or []):
+        if not isinstance(item, dict):
+            continue
         normalize_hangul_leak_tags(item)
         ch = item.get("chapter_href")
         if ch:
@@ -499,6 +501,8 @@ def build_quality_report_v2(
     normalized_items = []
 
     for seq_idx, para in enumerate(paragraphs or []):
+        if not isinstance(para, dict):
+            continue
         idx = para.get("index", seq_idx)
         src_text = para.get("source_text")
         if src_text is None:

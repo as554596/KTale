@@ -329,13 +329,14 @@ async function parseJsonResponse(res) {
     const data = await res.json();
     if (!res.ok) {
         const msg = (data && (data.error || data.message)) || '請求失敗';
+        const detail = data && data.detail ? ` (${data.detail})` : '';
         if (res.status === 401) {
-            throw new Error(String(msg).includes('401') ? msg : `HTTP 401：${msg}`);
+            throw new Error(String(msg).includes('401') ? `${msg}${detail}` : `HTTP 401：${msg}${detail}`);
         }
         if (res.status === 404) {
-            throw new Error(String(msg).includes('404') ? msg : `HTTP 404：${msg}`);
+            throw new Error(String(msg).includes('404') ? `${msg}${detail}` : `HTTP 404：${msg}${detail}`);
         }
-        throw new Error(`HTTP ${res.status}：${msg}`);
+        throw new Error(`HTTP ${res.status}：${msg}${detail}`);
     }
     return data;
 }

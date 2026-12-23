@@ -107,7 +107,7 @@ def _format_quality_report_response(report: dict):
     from quality.epub_quality_report import compute_report_summary_and_chapters
 
     file_type = report.get('file_type', 'txt')
-    all_items = list(report.get('all_paragraphs') or report.get('items') or [])
+    all_items = [p for p in (report.get('all_paragraphs') or report.get('items') or []) if isinstance(p, dict)]
     summary, _, chapters = compute_report_summary_and_chapters(all_items)
     report['summary'] = summary
     report['chapters'] = chapters
@@ -1451,7 +1451,7 @@ def ai_review_quality_report(task_id):
     with _get_report_persist_lock(task_id):
         with open(report_path, 'r', encoding='utf-8') as f:
             report = json.load(f)
-        all_items = list(report.get('all_paragraphs') or report.get('items') or [])
+        all_items = [p for p in (report.get('all_paragraphs') or report.get('items') or []) if isinstance(p, dict)]
         by_idx = {p.get('index'): p for p in all_items if p.get('index') is not None}
 
     raw_indices = data.get('indices')
@@ -1667,7 +1667,7 @@ def ai_assist_quality_report(task_id):
     with _get_report_persist_lock(task_id):
         with open(report_path, 'r', encoding='utf-8-sig') as f:
             report = json.load(f)
-        all_items = list(report.get('all_paragraphs') or report.get('items') or [])
+        all_items = [p for p in (report.get('all_paragraphs') or report.get('items') or []) if isinstance(p, dict)]
         by_idx = {p.get('index'): p for p in all_items if p.get('index') is not None}
 
     overrides = data.get('overrides') or {}
