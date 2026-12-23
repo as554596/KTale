@@ -557,7 +557,11 @@ def _resume_in_memory_or_project_task(task_id, data=None):
             glossary = params.get('glossary') or []
             if not glossary:
                 return jsonify({'ok': False, 'status': 'error', 'error': '術語表為空'}), 400
-            resolved_prompt = _resolve_prompt(data, user_uid=caller_uid, category='glossary') or params.get('custom_prompt', '')
+            resolved_prompt = (
+                _resolve_prompt(data, user_uid=caller_uid, category='quality')
+                or _resolve_prompt(data, user_uid=caller_uid, category='glossary')
+                or params.get('custom_prompt', '')
+            )
             _start_review_task(
                 task_id=task_id,
                 glossary=glossary,

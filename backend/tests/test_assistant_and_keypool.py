@@ -1,0 +1,398 @@
+import asyncio
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+import app_new
+import app_state
+import db
+from app_state import AllKeysFailedError, RotatingAsyncOpenAIClient, RotatingOpenAIClient
+from quality.prefilter import is_fixed_identifier_line, is_translation_skippable
+
+
+def test_prefilter_skips_non_letter_and_identifiers():
+    assert is_translation_skippable('') is True
+    assert is_translation_skippable('   \n  ') is True
+    assert is_translation_skippable('1234') is True
+    assert is_translation_skippable('——— *** ———') is True
+    assert is_translation_skippable('...') is True
+    assert is_translation_skippable('https://example.com/novel/123') is True
+    assert is_translation_skippable('@author_handle') is True
+    assert is_fixed_identifier_line('ISBN: 978-89-12345-67-8') is True
+    assert is_translation_skippable('978-89-12345-67-8') is True
+    assert is_translation_skippable('010-****-5678') is True
+
+    # Real novel text must NOT be skipped
+    assert is_translation_skippable('한서준이 고개를 끄덕였다.') is False
+    assert is_translation_skippable('Chapter 1: Awakening') is False
+    assert is_translation_skippable('「你好。」') is False
+
+
+def test_rotating_client_evicts_dead_keys_and_fails_over():
+    clients_by_key = {}
+
+    class _FakeResp:
+        def __init__(self, text):
+            self.choices = [SimpleNamespace(message=SimpleNamespace(content=text))]
+            self.usage = SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+
+    class _FakeClient:
+        def __init__(self, key):
+            self.key = key
+            self.calls = 0
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            self.calls += 1
+            if self.key == 'dead-key':
+                raise Exception('Error code: 401 - Incorrect API key provided')
+            return _FakeResp('ok-from-' + self.key)
+
+    dead_cli = _FakeClient('dead-key')
+    good_cli = _FakeClient('good-key')
+    clients_by_key['dead-key'] = dead_cli
+    clients_by_key['good-key'] = good_cli
+
+    pool = RotatingOpenAIClient([dead_cli, good_cli])
+    assert pool.total_keys == 2
+    assert pool.alive_count == 2
+
+    res1 = pool.chat.completions.create(model='m', messages=[])
+    assert res1.choices[0].message.content == 'ok-from-good-key'
+    assert pool.dead_count == 1
+    assert pool.alive_count == 1
+
+    # Next call should NOT hit dead-key again
+    calls_before = dead_cli.calls
+    res2 = pool.chat.completions.create(model='m', messages=[])
+    assert res2.choices[0].message.content == 'ok-from-good-key'
+    assert dead_cli.calls == calls_before
+
+    # When the remaining key also dies permanently, raise AllKeysFailedError
+    def _die_too(**kwargs):
+        raise Exception('Error code: 403 - insufficient_quota')
+
+    good_cli.chat.completions.create = _die_too
+    with pytest.raises(AllKeysFailedError):
+        pool.chat.completions.create(model='m', messages=[])
+    assert pool.alive_count == 0
+
+
+def test_rotating_async_client_evicts_dead_keys():
+    class _FakeAsyncClient:
+        def __init__(self, key):
+            self.key = key
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        async def _create(self, **kwargs):
+            if self.key == 'k1':
+                raise Exception('401 unauthorized invalid_api_key')
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='async-ok'))])
+
+    pool = RotatingAsyncOpenAIClient([_FakeAsyncClient('k1'), _FakeAsyncClient('k2')])
+
+    async def _run():
+        resp = await pool.chat.completions.create(model='m', messages=[])
+        assert resp.choices[0].message.content == 'async-ok'
+        assert pool.alive_count == 1
+
+    asyncio.run(_run())
+
+
+def test_get_quality_report_server_500_regressions(tmp_path, monkeypatch):
+    """Ensure meta=None, Windows file paths, string confidence, and read-only files do not cause HTTP 500."""
+    test_db = str(tmp_path / 'ktale_test.db')
+    db.init_db(test_db)
+    monkeypatch.setattr(db, 'DEFAULT_DB_PATH', test_db)
+
+    uploads_dir = tmp_path / 'uploads'
+    outputs_dir = tmp_path / 'outputs'
+    uploads_dir.mkdir()
+    outputs_dir.mkdir()
+    monkeypatch.setattr(app_state, 'UPLOAD_FOLDER', str(uploads_dir))
+    monkeypatch.setattr(app_state, 'OUTPUT_FOLDER', str(outputs_dir))
+
+    task_id = 'proj-500-repro'
+    uid = 'user-500'
+    db.upsert_user(uid, email='demo500@example.com')
+    out_file = outputs_dir / f'{task_id}.zh.txt'
+    out_file.write_text('第一句譯文\n第二句譯文\n', encoding='utf-8')
+    report_file = outputs_dir / f'{task_id}.zh_quality_report.json'
+    report_file.write_text(
+        json.dumps(
+            {
+                'report_version': '1',
+                'all_paragraphs': [
+                    {
+                        'index': 0,
+                        'original': '첫 번째 문장',
+                        'text': '첫 번째 문장',
+                        'confidence': '0.25',
+                    },
+                    {
+                        'index': 1,
+                        'original': '두 번째 문장',
+                        'text': '第二句譯文',
+                        'confidence': 1,
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding='utf-8',
+    )
+
+    # Project with meta=None and Windows-style output path mapped into Linux outputs_dir
+    db.create_project(uid, 'demo.txt', 'txt', status='completed', project_id=task_id, meta=None)
+    app_state.tasks[task_id] = {
+        'id': task_id,
+        'user_uid': uid,
+        'status': 'completed',
+        'file_type': 'txt',
+        'file_path': f'C:\\fake\\uploads\\{task_id}_demo.txt',
+        'result_file': f'C:\\fake\\outputs\\{task_id}.zh.txt',
+    }
+
+    monkeypatch.setattr(app_new.auth, 'is_auth_enabled', lambda: True)
+    monkeypatch.setattr(app_new.auth, 'verify_request_token', lambda req, **kwargs: {'uid': uid, 'email': 'demo500@example.com'})
+
+    import routes.quality_bp as qbp
+
+    def _readonly_write(*args, **kwargs):
+        raise PermissionError('read-only fs')
+
+    monkeypatch.setattr(qbp, '_atomic_write_json', _readonly_write)
+
+    client = app_new.app.test_client()
+    resp = client.get(f'/api/quality-report/{task_id}')
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body['status'] == 'success'
+    assert len(body['report']['all_paragraphs']) == 2
+    assert any(p.get('issues') or float(p.get('confidence', 1)) < 0.8 for p in body['report']['all_paragraphs'])
+
+    app_state.tasks.pop(task_id, None)
+
+
+def test_smart_translator_prefilter_skips_llm_on_non_text():
+    from quality.smart_translator import SmartTranslator
+
+    called_inputs = []
+
+    class _FakeClient:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            content = kwargs['messages'][-1]['content']
+            called_inputs.append(content)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps({'index': 2, 'text': '這是正文譯文'}, ensure_ascii=False)))],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+            )
+
+    tr = SmartTranslator(_FakeClient(), 'deepseek-chat', {}, use_adaptive_chunking=False, chunk_size=1)
+    out = tr.translate_paragraphs(
+        [
+            {'index': 0, 'text': '123'},
+            {'index': 1, 'text': '———'},
+            {'index': 2, 'text': '한서준이 웃었다.'},
+            {'index': 3, 'text': 'https://example.com'},
+        ]
+    )
+    by_idx = {item['index']: item['text'] for item in out}
+    assert by_idx[0] == '123'
+    assert by_idx[1] == '———'
+    assert by_idx[2] == '這是正文譯文'
+    assert by_idx[3] == 'https://example.com'
+    assert len(called_inputs) == 1
+    assert '한서준이 웃었다.' in called_inputs[0]
+
+
+def test_assistant_chat_and_apply_proposal(tmp_path, monkeypatch):
+    test_db = str(tmp_path / 'ktale_assist.db')
+    db.init_db(test_db)
+    monkeypatch.setattr(db, 'DEFAULT_DB_PATH', test_db)
+
+    outputs_dir = tmp_path / 'outputs'
+    outputs_dir.mkdir()
+    monkeypatch.setattr(app_state, 'OUTPUT_FOLDER', str(outputs_dir))
+
+    uid = 'user-assist-1'
+    pid1 = 'vol-1'
+    pid2 = 'vol-2'
+    db.upsert_user(uid, email='demo@example.com')
+
+    out1 = outputs_dir / 'vol1.zh.txt'
+    out1.write_text('卡伊走進了房間。\n卡伊看向窗外。\n', encoding='utf-8')
+    out2 = outputs_dir / 'vol2.zh.txt'
+    out2.write_text('凱伊在宮殿等待。\n', encoding='utf-8')
+
+    db.create_project(
+        uid,
+        'vol1.txt',
+        'txt',
+        project_id=pid1,
+        meta={'original_filename': 'vol1.txt', 'series_id': 'ser-1', 'series_name': 'TestSeries', 'volume_number': 1, 'result_file': str(out1)},
+    )
+    db.create_project(
+        uid,
+        'vol2.txt',
+        'txt',
+        project_id=pid2,
+        meta={'original_filename': 'vol2.txt', 'series_id': 'ser-1', 'series_name': 'TestSeries', 'volume_number': 2, 'result_file': str(out2)},
+    )
+    db.upsert_chunk(pid1, 0, 0, '카이가 방에 들어왔다.', '卡伊走進了房間。', status='completed', user_uid=uid)
+    db.upsert_chunk(pid2, 0, 0, '카이가 궁전에서 기다렸다.', '凱伊在宮殿等待。', status='completed', user_uid=uid)
+    db.save_glossary(uid, pid1, [{'src': '카이', 'dst': '卡伊', 'category': '人名', 'frequency': 10}], replace=True)
+    db.save_glossary(uid, pid2, [{'src': '카이', 'dst': '凱伊', 'category': '人名', 'frequency': 8}], replace=True)
+
+    monkeypatch.setattr(app_new.auth, 'is_auth_enabled', lambda: True)
+    monkeypatch.setattr(app_new.auth, 'verify_request_token', lambda req, **kwargs: {'uid': uid, 'email': 'demo@example.com'})
+
+    class _FakeAssistClient:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            payload = {
+                'reply_markdown': '發現第1卷與第2卷對「카이」分別譯作「卡伊」與「凱伊」，建議統一為「凱伊」。',
+                'relations': [{'from': '凱伊', 'to': '皇女', 'relation': '護衛', 'evidence': '第1卷'}],
+                'title_evolution': [{'character': '凱伊', 'volumes': [{'volume': '第1卷', 'names': ['卡伊'], 'note': '初登場'}]}],
+                'proposals': [{'source': '카이', 'old_dst': '卡伊', 'new_dst': '凱伊', 'category': '人名', 'reason': '跨卷統一', 'apply_scope': 'both'}],
+            }
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload, ensure_ascii=False)))],
+                usage=SimpleNamespace(prompt_tokens=20, completion_tokens=30, total_tokens=50),
+            )
+
+    import routes.assistant_bp as abp
+    monkeypatch.setattr(abp, '_build_openai_client', lambda *a, **kw: _FakeAssistClient())
+
+    client = app_new.app.test_client()
+    chat_resp = client.post(
+        '/api/assistant/chat',
+        headers={'X-User-API-Key': 'sk-test'},
+        json={
+            'project_ids': [pid1, pid2],
+            'mode': 'rename_audit',
+            'model': 'deepseek-chat',
+        },
+    )
+    assert chat_resp.status_code == 200
+    cdata = chat_resp.get_json()
+    assert cdata['status'] == 'success'
+    assert len(cdata['consistency_hints']) >= 1
+    assert cdata['relations'][0]['from'] == '凱伊'
+    assert cdata['proposals'][0]['new_dst'] == '凱伊'
+
+    # Apply proposal to both glossary and files
+    apply_resp = client.post(
+        '/api/assistant/apply-proposal',
+        json={
+            'project_ids': [pid1, pid2],
+            'source': '카이',
+            'old_dst': '卡伊',
+            'new_dst': '凱伊',
+            'apply_glossary': True,
+            'apply_replacement': True,
+            'dry_run': False,
+        },
+    )
+    assert apply_resp.status_code == 200
+    adata = apply_resp.get_json()
+    assert adata['status'] == 'success'
+    assert pid1 in adata['glossary_updated_projects']
+    assert '凱伊走進了房間。' in out1.read_text(encoding='utf-8')
+    g1 = db.get_glossary(uid, pid1)
+    assert g1[0]['target_term'] == '凱伊'
+
+
+def test_quality_ai_assist_endpoint_and_gate(tmp_path, monkeypatch):
+    test_db = str(tmp_path / 'ktale_qc_assist.db')
+    db.init_db(test_db)
+    monkeypatch.setattr(db, 'DEFAULT_DB_PATH', test_db)
+    monkeypatch.setenv('KTALE_AUTH_REQUIRED', 'false')
+
+    outputs_dir = tmp_path / 'outputs'
+    outputs_dir.mkdir()
+    monkeypatch.setattr(app_state, 'OUTPUT_FOLDER', str(outputs_dir))
+
+    task_id = 'qc-assist-1'
+    out_file = outputs_dir / f'{task_id}.zh.txt'
+    out_file.write_text('他走進了殿堂。\n', encoding='utf-8')
+    report_file = outputs_dir / f'{task_id}.zh_quality_report.json'
+    report_file.write_text(
+        json.dumps(
+            {
+                'report_version': '2',
+                'all_paragraphs': [
+                    {
+                        'index': 0,
+                        'original': '그는 전당으로 들어섰다.',
+                        'text': '他走進了殿堂。',
+                        'translated_text': '他走進了殿堂。',
+                        'issues': ['詞氣略平淡'],
+                        'confidence': 0.72,
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding='utf-8',
+    )
+    app_state.tasks[task_id] = {
+        'id': task_id,
+        'status': 'completed',
+        'file_type': 'txt',
+        'result_file': str(out_file),
+    }
+
+    class _FakeQcClient:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            payload = {
+                'reply': '可將「殿堂」微調為「大殿」，更符合宮廷氛圍。',
+                'proposals': [
+                    {
+                        'segment_id': '0',
+                        'old': '殿堂',
+                        'new': '大殿',
+                        'issue': 'style',
+                        'reason': '貼合宮廷語境',
+                    }
+                ],
+            }
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload, ensure_ascii=False)))],
+                usage=SimpleNamespace(prompt_tokens=15, completion_tokens=20, total_tokens=35),
+            )
+
+    import routes.quality_bp as qbp
+    monkeypatch.setattr(qbp, '_build_openai_client', lambda *a, **kw: _FakeQcClient())
+
+    client = app_new.app.test_client()
+    resp = client.post(
+        f'/api/quality-report/{task_id}/ai-assist',
+        headers={'X-User-API-Key': 'sk-test'},
+        json={'mode': 'discuss', 'indices': [0], 'model': 'deepseek-chat'},
+    )
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data['status'] == 'success'
+    assert '大殿' in data['reply']
+    assert len(data['suggestions']) == 1
+    assert data['suggestions'][0]['suggested_dst'] == '他走進了大殿。'
+
+    saved_rep = json.loads(report_file.read_text(encoding='utf-8'))
+    assert '0' in saved_rep['ai_suggestions']
+    app_state.tasks.pop(task_id, None)

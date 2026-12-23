@@ -69,6 +69,7 @@ function navigateTo(page) {
         'glossary-review': '術語校對',
         'translate': '翻譯與斷點進度',
         'quality-check': '校對與匯出',
+        'assistant': 'AI 閱讀與改名助手',
         'prompts': '提示詞庫',
         'settings': '已保存 API 與偏好'
     };
@@ -106,6 +107,9 @@ function navigateTo(page) {
     if (page === 'translate') {
         const countEl = document.getElementById('reviewedGlossaryCount');
         if (countEl) countEl.textContent = state.glossary.length;
+    }
+    if (page === 'assistant' && typeof renderAssistantWorkspace === 'function') {
+        renderAssistantWorkspace();
     }
 
     if (window.innerWidth < 900) {
@@ -261,12 +265,16 @@ async function resumeStageTask(stage) {
     setStageRunningState(stage, true);
 
     try {
+        const promptSub = typeof getStagePromptSubmission === 'function'
+            ? getStagePromptSubmission(stage)
+            : { prompt_id: promptId || undefined, custom_prompt: customPrompt, use_system_default: false };
         const payload = {
             api_config_id: apiConfigId || undefined,
-            prompt_id: promptId || undefined,
+            prompt_id: promptSub.prompt_id,
             base_url: stageUrl,
             model: stageModel,
-            custom_prompt: customPrompt
+            custom_prompt: promptSub.custom_prompt,
+            use_system_default: promptSub.use_system_default
         };
         if (stage === 'review') {
             payload.novel_background = settings.novel_background || '';
@@ -446,16 +454,24 @@ async function retryStageFailures(stage) {
         state.activeTasks.extract = { taskId, controller: null };
         setStageRunningState('extract', true);
         try {
+            const extPromptSub = typeof getStagePromptSubmission === 'function'
+                ? getStagePromptSubmission('extract')
+                : {
+                    prompt_id: document.getElementById('extractPromptSelect')?.value || undefined,
+                    custom_prompt: document.getElementById('extractPrompt')?.value || '',
+                    use_system_default: false
+                };
             const resp = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/retry-failed`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 byokRole: 'extract',
                 body: JSON.stringify({
                     api_config_id: inlineKey ? '' : (document.getElementById('extractApiConfigSelect')?.value || undefined),
-                    prompt_id: document.getElementById('extractPromptSelect')?.value || undefined,
+                    prompt_id: extPromptSub.prompt_id,
                     base_url: document.getElementById('extractApiUrl')?.value.trim() || settings.extract_api_url,
                     model: document.getElementById('extractApiModel')?.value.trim() || settings.extract_api_model,
-                    custom_prompt: document.getElementById('extractPrompt')?.value || '',
+                    custom_prompt: extPromptSub.custom_prompt,
+                    use_system_default: extPromptSub.use_system_default,
                     concurrency: Math.max(1, parseInt(document.getElementById('extractMaxWorkers')?.value, 10) || 5),
                     batch_size: Math.max(500, parseInt(document.getElementById('extractBatchSize')?.value, 10) || 3000),
                     output_language: outputLanguage
@@ -487,16 +503,24 @@ async function retryStageFailures(stage) {
         state.activeTasks.review = { taskId, controller: null };
         setStageRunningState('review', true);
         try {
+            const revPromptSub = typeof getStagePromptSubmission === 'function'
+                ? getStagePromptSubmission('review')
+                : {
+                    prompt_id: document.getElementById('reviewPromptSelect')?.value || undefined,
+                    custom_prompt: document.getElementById('reviewPrompt')?.value || '',
+                    use_system_default: false
+                };
             const resp = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/retry-failed`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 byokRole: 'review',
                 body: JSON.stringify({
                     api_config_id: inlineKey ? '' : (document.getElementById('reviewApiConfigSelect')?.value || undefined),
-                    prompt_id: document.getElementById('reviewPromptSelect')?.value || undefined,
+                    prompt_id: revPromptSub.prompt_id,
                     base_url: document.getElementById('reviewApiUrl')?.value.trim() || settings.review_api_url,
                     model: document.getElementById('reviewApiModel')?.value.trim() || settings.review_api_model,
-                    custom_prompt: document.getElementById('reviewPrompt')?.value || '',
+                    custom_prompt: revPromptSub.custom_prompt,
+                    use_system_default: revPromptSub.use_system_default,
                     novel_background: document.getElementById('novelBackground')?.value || '',
                     concurrency: Math.max(1, parseInt(document.getElementById('reviewMaxWorkers')?.value, 10) || 5),
                     batch_size: Math.max(1, parseInt(document.getElementById('reviewBatchSize')?.value, 10) || 10),
@@ -529,12 +553,20 @@ async function retryStageFailures(stage) {
         if (btn) btn.disabled = true;
         if (progress) progress.classList.remove('hidden');
 
+        const trPromptSub = typeof getStagePromptSubmission === 'function'
+            ? getStagePromptSubmission('translate')
+            : {
+                prompt_id: document.getElementById('translatePromptSelect')?.value || undefined,
+                custom_prompt: document.getElementById('translatePrompt')?.value || '',
+                use_system_default: false
+            };
         const commonPayload = {
             api_config_id: inlineKey ? '' : (document.getElementById('translateApiConfigSelect')?.value || undefined),
-            prompt_id: document.getElementById('translatePromptSelect')?.value || undefined,
+            prompt_id: trPromptSub.prompt_id,
             base_url: document.getElementById('translateApiUrl')?.value.trim() || settings.translate_api_url,
             model: document.getElementById('translateApiModel')?.value.trim() || settings.translate_api_model,
-            custom_prompt: document.getElementById('translatePrompt')?.value || '',
+            custom_prompt: trPromptSub.custom_prompt,
+            use_system_default: trPromptSub.use_system_default,
             max_workers: Math.max(1, parseInt(document.getElementById('maxWorkers')?.value, 10) || 10),
             batch_size: Math.max(1, parseInt(document.getElementById('batchSize')?.value, 10) || 15),
             output_language: outputLanguage
@@ -1044,6 +1076,7 @@ function renderSavedProjects() {
                             <button class="btn btn-primary btn-sm" onclick="openSeriesForExtraction('${sid}')">開啟全部 ${vols.length} 卷（02 術語提取）</button>
                             ${!allDone ? `<button class="btn btn-secondary btn-sm" onclick="resumeSeriesTranslation('${sid}')">連續翻譯剩餘卷</button>` : ''}
                             ${doneCount > 0 ? `<button class="btn btn-secondary btn-sm" onclick="openSeriesQuality('${sid}')">一次校對所有卷</button>` : ''}
+                            <button class="btn btn-secondary btn-sm" onclick="openSeriesInAssistant('${sid}')">AI 閱讀助手</button>
                             ${hasAnyResult ? `<button class="btn btn-secondary btn-sm" onclick="downloadSeriesZip('${sid}')">下載全部 ZIP</button>` : ''}
                             ${hasAnyResult && vols.filter(v => v.file_type === 'epub' && ((v.meta && v.meta.result_file) || v.status === 'completed')).length >= 2 ? `<button class="btn btn-secondary btn-sm" onclick="loadSeriesIntoEpubMerger('${sid}', true)">一鍵無損合併 EPUB</button>` : ''}
                             <button class="btn btn-secondary btn-sm" onclick="ungroupSeries('${sid}')">拆分為單卷</button>
@@ -1195,7 +1228,13 @@ async function resumeProject(projectId) {
         const settings = loadSettings();
         const inlineKey = getStageSessionKey('translate');
         const selectedApiConfigId = inlineKey ? '' : (document.getElementById('translateApiConfigSelect')?.value || '');
-        const selectedPromptId = document.getElementById('translatePromptSelect')?.value || '';
+        const trPromptSub = typeof getStagePromptSubmission === 'function'
+            ? getStagePromptSubmission('translate')
+            : {
+                prompt_id: document.getElementById('translatePromptSelect')?.value || undefined,
+                custom_prompt: document.getElementById('translatePrompt')?.value || '',
+                use_system_default: false
+            };
         const stageUrl = document.getElementById('translateApiUrl')?.value.trim() || settings.translate_api_url;
         const stageModel = document.getElementById('translateApiModel')?.value.trim() || settings.translate_api_model;
         const response = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/resume`, {
@@ -1204,10 +1243,11 @@ async function resumeProject(projectId) {
             byokRole: 'translate',
             body: JSON.stringify({
                 api_config_id: selectedApiConfigId || undefined,
-                prompt_id: selectedPromptId || undefined,
+                prompt_id: trPromptSub.prompt_id,
                 base_url: stageUrl,
                 model: stageModel,
-                custom_prompt: document.getElementById('translatePrompt')?.value || ''
+                custom_prompt: trPromptSub.custom_prompt,
+                use_system_default: trPromptSub.use_system_default
             })
         });
         const data = await response.json();

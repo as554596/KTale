@@ -190,18 +190,49 @@ def parse_api_keys(raw_key: str) -> list:
     return keys
 
 
-def _is_failover_key_exc(exc: Exception) -> bool:
+class AllKeysFailedError(RuntimeError):
+    """Raised when every API key in the rotating pool has failed permanently."""
+
+
+def _is_permanent_dead_key_exc(exc: Exception) -> bool:
+    """True when an API error indicates this key itself is invalid, revoked, or out of quota."""
     code = getattr(exc, 'status_code', None)
     if code is None:
         resp = getattr(exc, 'response', None)
         code = getattr(resp, 'status_code', None)
-    if isinstance(code, int) and code in (401, 402, 403, 429):
+    if isinstance(code, int) and code in (401, 402, 403):
         return True
     msg = str(exc or '').lower()
     return any(tok in msg for tok in (
-        '429', 'rate limit', 'too many requests', 'insufficient_quota',
-        'exceeded your current quota', 'invalid api key', 'unauthorized',
+        'invalid api key', 'incorrect api key', 'invalid_api_key', 'unauthorized',
+        'insufficient_quota', 'exceeded your current quota', 'account deactivated',
+        'billing hard limit', 'credit balance is too low',
     ))
+
+
+def _is_failover_key_exc(exc: Exception) -> bool:
+    if _is_permanent_dead_key_exc(exc):
+        return True
+    code = getattr(exc, 'status_code', None)
+    if code is None:
+        resp = getattr(exc, 'response', None)
+        code = getattr(resp, 'status_code', None)
+    if isinstance(code, int) and code == 429:
+        return True
+    msg = str(exc or '').lower()
+    return any(tok in msg for tok in (
+        '429', 'rate limit', 'too many requests',
+    ))
+
+
+def _evict_dead_key_and_check(pool, cli_idx: int, exc: Exception) -> None:
+    """Evict a permanently failed key from the task pool and raise AllKeysFailedError if none survive."""
+    if _is_permanent_dead_key_exc(exc) and hasattr(pool, 'mark_dead'):
+        alive_left = pool.mark_dead(cli_idx)
+        if alive_left <= 0:
+            raise AllKeysFailedError(
+                f"所有 {pool.total_keys} 組 API Key 皆已失效（401/403/額度用盡），請更換金鑰後重試。"
+            ) from exc
 
 
 class _RotatingCompletionsProxy:
@@ -209,18 +240,15 @@ class _RotatingCompletionsProxy:
         self._parent = parent
 
     def create(self, **kwargs):
-        clients = self._parent._clients
-        n = len(clients)
-        start = self._parent._next_index()
-        attempts = min(n, 4)
+        candidates = self._parent._acquire_candidate_order(max_attempts=len(self._parent._clients))
         last_exc = None
-        for offset in range(attempts):
-            cli = clients[(start + offset) % n]
+        for pos, (cli_idx, cli) in enumerate(candidates):
             try:
                 return cli.chat.completions.create(**kwargs)
             except Exception as exc:
                 last_exc = exc
-                if offset < attempts - 1 and _is_failover_key_exc(exc):
+                _evict_dead_key_and_check(self._parent, cli_idx, exc)
+                if pos < len(candidates) - 1 and _is_failover_key_exc(exc):
                     continue
                 raise
         raise last_exc
@@ -236,33 +264,63 @@ class _RotatingModelsProxy:
         self._parent = parent
 
     def list(self, **kwargs):
-        clients = self._parent._clients
-        n = len(clients)
-        start = self._parent._next_index()
-        attempts = min(n, 4)
+        candidates = self._parent._acquire_candidate_order(max_attempts=len(self._parent._clients))
         last_exc = None
-        for offset in range(attempts):
-            cli = clients[(start + offset) % n]
+        for pos, (cli_idx, cli) in enumerate(candidates):
             try:
                 return cli.models.list(**kwargs)
             except Exception as exc:
                 last_exc = exc
-                if offset < attempts - 1 and _is_failover_key_exc(exc):
+                _evict_dead_key_and_check(self._parent, cli_idx, exc)
+                if pos < len(candidates) - 1 and _is_failover_key_exc(exc):
                     continue
                 raise
         raise last_exc
 
 
 class RotatingOpenAIClient:
-    """Thread-safe round-robin OpenAI client pool with automatic per-request key failover."""
+    """Thread-safe round-robin OpenAI client pool with dead-key auto-eviction and failover."""
 
     def __init__(self, clients: list, base_url: str = ''):
         self._clients = list(clients)
         self.base_url = base_url
         self._lock = threading.Lock()
         self._idx = 0
+        self._dead_indices = set()
         self.chat = _RotatingChatProxy(self)
         self.models = _RotatingModelsProxy(self)
+
+    @property
+    def total_keys(self) -> int:
+        return len(self._clients)
+
+    @property
+    def alive_count(self) -> int:
+        with self._lock:
+            return len(self._clients) - len(self._dead_indices)
+
+    @property
+    def dead_count(self) -> int:
+        with self._lock:
+            return len(self._dead_indices)
+
+    def mark_dead(self, client_idx: int) -> int:
+        with self._lock:
+            if 0 <= client_idx < len(self._clients):
+                self._dead_indices.add(client_idx)
+            return len(self._clients) - len(self._dead_indices)
+
+    def _acquire_candidate_order(self, max_attempts: int = 4) -> list:
+        with self._lock:
+            alive = [(i, cli) for i, cli in enumerate(self._clients) if i not in self._dead_indices]
+            if not alive:
+                raise AllKeysFailedError(
+                    f"所有 {len(self._clients)} 組 API Key 皆已失效（401/403/額度用盡），請更換金鑰後重試。"
+                )
+            start = self._idx % len(alive)
+            self._idx = (self._idx + 1) % len(alive)
+            limit = min(len(alive), max(1, max_attempts))
+            return [alive[(start + off) % len(alive)] for off in range(limit)]
 
     def _next_index(self) -> int:
         with self._lock:
@@ -276,18 +334,15 @@ class _RotatingAsyncCompletionsProxy:
         self._parent = parent
 
     async def create(self, **kwargs):
-        clients = self._parent._clients
-        n = len(clients)
-        start = self._parent._next_index()
-        attempts = min(n, 4)
+        candidates = self._parent._acquire_candidate_order(max_attempts=len(self._parent._clients))
         last_exc = None
-        for offset in range(attempts):
-            cli = clients[(start + offset) % n]
+        for pos, (cli_idx, cli) in enumerate(candidates):
             try:
                 return await cli.chat.completions.create(**kwargs)
             except Exception as exc:
                 last_exc = exc
-                if offset < attempts - 1 and _is_failover_key_exc(exc):
+                _evict_dead_key_and_check(self._parent, cli_idx, exc)
+                if pos < len(candidates) - 1 and _is_failover_key_exc(exc):
                     continue
                 raise
         raise last_exc
@@ -299,14 +354,47 @@ class _RotatingAsyncChatProxy:
 
 
 class RotatingAsyncOpenAIClient:
-    """Async round-robin OpenAI client pool sharing one keep-alive httpx.AsyncClient."""
+    """Async round-robin OpenAI client pool sharing one keep-alive httpx.AsyncClient with dead-key auto-eviction."""
 
     def __init__(self, clients: list, base_url: str = ''):
         self._clients = list(clients)
         self.base_url = base_url
         self._lock = threading.Lock()
         self._idx = 0
+        self._dead_indices = set()
         self.chat = _RotatingAsyncChatProxy(self)
+
+    @property
+    def total_keys(self) -> int:
+        return len(self._clients)
+
+    @property
+    def alive_count(self) -> int:
+        with self._lock:
+            return len(self._clients) - len(self._dead_indices)
+
+    @property
+    def dead_count(self) -> int:
+        with self._lock:
+            return len(self._dead_indices)
+
+    def mark_dead(self, client_idx: int) -> int:
+        with self._lock:
+            if 0 <= client_idx < len(self._clients):
+                self._dead_indices.add(client_idx)
+            return len(self._clients) - len(self._dead_indices)
+
+    def _acquire_candidate_order(self, max_attempts: int = 4) -> list:
+        with self._lock:
+            alive = [(i, cli) for i, cli in enumerate(self._clients) if i not in self._dead_indices]
+            if not alive:
+                raise AllKeysFailedError(
+                    f"所有 {len(self._clients)} 組 API Key 皆已失效（401/403/額度用盡），請更換金鑰後重試。"
+                )
+            start = self._idx % len(alive)
+            self._idx = (self._idx + 1) % len(alive)
+            limit = min(len(alive), max(1, max_attempts))
+            return [alive[(start + off) % len(alive)] for off in range(limit)]
 
     def _next_index(self) -> int:
         with self._lock:
@@ -462,7 +550,11 @@ def _resolve_llm_config(data=None, user_uid: str = None, role: str = 'translate'
 def _resolve_prompt(data=None, user_uid: str = None, category: str = 'translation') -> str:
     """Resolve custom prompt from explicit prompt_id, request custom_prompt, or user's default saved prompt."""
     data = data or {}
+    if data.get('use_system_default'):
+        return ''
+
     prompt_id = (data.get('prompt_id') or '').strip()
+    explicit = (data.get('custom_prompt') or '').strip()
     if prompt_id:
         if not user_uid:
             raise _ApiLookupError('Unauthorized', 401)
@@ -474,9 +566,11 @@ def _resolve_prompt(data=None, user_uid: str = None, category: str = 'translatio
         p = db.get_prompt(prompt_id, user_uid)
         if p:
             parts = [part.strip() for part in (p.get('system_prompt', ''), p.get('user_prompt', '')) if part and part.strip()]
-            return '\n\n'.join(parts)
+            saved_text = '\n\n'.join(parts)
+            if explicit and explicit != saved_text.strip():
+                return explicit
+            return saved_text
 
-    explicit = (data.get('custom_prompt') or '').strip()
     if explicit:
         return explicit
 
@@ -582,6 +676,31 @@ def _user_owns_file_path(user_uid: str, resolved_path: Path) -> bool:
     return False
 
 
+def _resolve_server_upload_path(raw_path: str) -> str:
+    """Resolve stored file path across Windows/Linux path differences into REPO_ROOT/uploads if relocated."""
+    raw = str(raw_path or '').strip()
+    if not raw:
+        return ''
+    if os.path.exists(raw):
+        return raw
+    parts = [p for p in re.split(r'[\\/]+', raw) if p]
+    if not parts:
+        return raw
+    basename = parts[-1]
+    candidates = [
+        Path(UPLOAD_FOLDER) / basename,
+        Path(OUTPUT_FOLDER) / basename,
+        _paths.REPO_ROOT / 'uploads' / basename,
+        _paths.REPO_ROOT / 'data' / basename,
+    ]
+    if len(parts) >= 2 and parts[-2].lower() in ('uploads', 'data'):
+        candidates.insert(0, _paths.REPO_ROOT / parts[-2].lower() / basename)
+    for cand in candidates:
+        if cand.exists():
+            return str(cand)
+    return raw
+
+
 def _quality_report_path(file_path: str) -> str:
     """Derive *_quality_report.json path safely for any extension (never returns the source .epub/.txt path)."""
     if not file_path:
@@ -592,9 +711,19 @@ def _quality_report_path(file_path: str) -> str:
 
 def _resolve_existing_report_path(result_file: str = '', file_path: str = '') -> str:
     for candidate_src in (result_file, file_path):
-        rp = _quality_report_path(candidate_src)
-        if rp and os.path.exists(rp):
-            return rp
+        if not candidate_src:
+            continue
+        for resolved_src in (candidate_src, _resolve_server_upload_path(candidate_src)):
+            rp = _quality_report_path(resolved_src)
+            if rp and os.path.exists(rp):
+                return rp
+            if resolved_src != candidate_src:
+                parts = [p for p in re.split(r'[\\/]+', str(candidate_src)) if p]
+                if parts:
+                    stem = Path(parts[-1]).stem
+                    cand_rp = _paths.REPO_ROOT / 'uploads' / f"{stem}_quality_report.json"
+                    if cand_rp.exists():
+                        return str(cand_rp)
     return ''
 
 

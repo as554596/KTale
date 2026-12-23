@@ -36,7 +36,15 @@ def _clamp_workers(val, default=3):
     return max(1, min(n, 900))
 
 
+try:
+    from prefilter import is_translation_skippable
+except ImportError:
+    from quality.prefilter import is_translation_skippable
+
+
 def _is_retryable_exc(exc):
+    if type(exc).__name__ == 'AllKeysFailedError':
+        return False
     code = getattr(exc, 'status_code', None)
     if code is None:
         resp = getattr(exc, 'response', None)
@@ -179,6 +187,15 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
                         'text': cached_text,
                         'original': node['text'],
                     }
+            elif is_translation_skippable(node['text']):
+                completed_by_seq[seq_idx] = {
+                    'index': node['index'],
+                    'text': node['text'],
+                    'original': node['text'],
+                    'file': node['file'],
+                    'type': node['type'],
+                    'prefiltered': True,
+                }
             else:
                 pending_nodes_by_file[node['file']].append(node_with_seq)
 
@@ -666,6 +683,8 @@ async def _translate_batch_async_with_status(
 ):
     if not texts:
         return [], None, 0
+    if all(is_translation_skippable(t) for t in texts):
+        return list(texts), None, 0
     messages = _build_batch_messages(
         texts,
         glossary_dict,
@@ -766,6 +785,8 @@ def _translate_batch_with_status(
     """
     if not texts:
         return [], None, 0
+    if all(is_translation_skippable(t) for t in texts):
+        return list(texts), None, 0
     messages = _build_batch_messages(
         texts,
         glossary_dict,

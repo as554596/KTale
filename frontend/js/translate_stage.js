@@ -93,12 +93,17 @@ function renderTranslateQueue() {
 function _buildTranslateCommonPayload() {
     const settings = loadSettings();
     const useGlossary = document.getElementById('useGlossary').checked;
-    const customPrompt = document.getElementById('translatePrompt').value;
+    const promptSub = typeof getStagePromptSubmission === 'function'
+        ? getStagePromptSubmission('translate')
+        : {
+            prompt_id: document.getElementById('translatePromptSelect')?.value || undefined,
+            custom_prompt: document.getElementById('translatePrompt').value,
+            use_system_default: false
+        };
     const maxWorkers = Math.max(1, parseInt(document.getElementById('maxWorkers').value, 10) || 10);
     const batchSize = Math.max(1, parseInt(document.getElementById('batchSize').value, 10) || 15);
     const inlineKey = getStageSessionKey('translate');
     const apiConfigId = inlineKey ? '' : (document.getElementById('translateApiConfigSelect')?.value || '');
-    const promptId = document.getElementById('translatePromptSelect')?.value || '';
     const stageUrl = document.getElementById('translateApiUrl')?.value.trim() || settings.translate_api_url;
     const stageModel = document.getElementById('translateApiModel')?.value.trim() || settings.translate_api_model;
     const outputLanguage = typeof normalizeOutputLanguage === 'function'
@@ -107,10 +112,11 @@ function _buildTranslateCommonPayload() {
     return {
         glossary: useGlossary ? state.glossary : [],
         api_config_id: apiConfigId || undefined,
-        prompt_id: promptId || undefined,
+        prompt_id: promptSub.prompt_id,
         base_url: stageUrl,
         model: stageModel,
-        custom_prompt: customPrompt,
+        custom_prompt: promptSub.custom_prompt,
+        use_system_default: promptSub.use_system_default,
         max_workers: maxWorkers,
         batch_size: batchSize,
         delay: 0.0,

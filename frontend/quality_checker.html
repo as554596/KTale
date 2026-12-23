@@ -238,6 +238,7 @@
                 <button type="button" class="btn btn-primary" id="batchRetryMissedBtn" onclick="batchRetryMissed()">批次重譯漏翻段落</button>
                 <button class="btn btn-primary" id="batchRetryBtn" disabled>批量重譯選中段落</button>
                 <button type="button" class="btn btn-secondary" id="aiReviewBtn" onclick="startAiReview()">AI 複核建議</button>
+                <button type="button" class="btn btn-secondary" id="aiAssistToggleBtn" onclick="toggleQcAiAssistDrawer()">AI 校對助手</button>
                 <button type="button" class="btn btn-secondary" id="qcBatchReplaceBtn" onclick="openQcBatchReplaceModal()">批量替換</button>
                 <button type="button" class="btn btn-secondary" id="rescanReportBtn" onclick="rescanQualityReport()">重新掃描規則</button>
                 <button type="button" class="btn btn-secondary" id="repairEpubBtn" onclick="repairBrokenEpub()" style="display: none;">修復 EPUB 檔頭 (0 Token)</button>
@@ -274,6 +275,31 @@
             <div class="qc-ai-review-actions">
                 <button type="button" class="btn btn-primary" id="btnAcceptAllAi" onclick="acceptAllAiSuggestions()" style="padding:6px 14px;font-size:12px;">全部套用建議</button>
                 <button type="button" class="btn btn-stop" id="btnStopAiReview" onclick="stopAiReview()" style="display:none;padding:6px 14px;font-size:12px;">停止複核</button>
+            </div>
+        </div>
+
+        <div class="qc-ai-assist-drawer" id="qcAiAssistDrawer" style="display: none;">
+            <div class="qc-ai-assist-header">
+                <div>
+                    <div class="qc-ai-assist-title">AI 校對助手</div>
+                    <div class="qc-ai-assist-subtitle" id="qcAiAssistScopeText">將針對已勾選段落（若未勾選則取目前篩選問題段落前 15 段）進行診斷與修訂討論</div>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;">
+                    <button type="button" class="btn btn-secondary" onclick="clearQcAiAssistHistory()" style="padding:5px 10px;font-size:12px;">清空對話</button>
+                    <button type="button" class="btn btn-secondary" onclick="toggleQcAiAssistDrawer(false)" style="padding:5px 10px;font-size:12px;">收合</button>
+                </div>
+            </div>
+            <div class="qc-ai-assist-presets">
+                <button type="button" class="btn btn-primary" onclick="sendQcAiAssist('diagnose')" style="padding:6px 12px;font-size:12px;">診斷目前問題</button>
+                <button type="button" class="btn btn-secondary" onclick="sendQcAiAssist('discuss')" style="padding:6px 12px;font-size:12px;">針對選中段落討論修訂</button>
+                <button type="button" class="btn btn-secondary" onclick="sendQcAiAssist('unify')" style="padding:6px 12px;font-size:12px;">統一本頁稱謂譯名</button>
+            </div>
+            <div class="qc-ai-assist-messages" id="qcAiAssistMessages">
+                <div class="qc-ai-assist-empty">點擊上方快捷按鈕或輸入問題，AI 校對助手會檢查選中／問題段落並提供可一鍵套用的安全修訂建議。</div>
+            </div>
+            <div class="qc-ai-assist-input-row">
+                <textarea class="qc-input" id="qcAiAssistInput" rows="2" placeholder="例如：這幾段對話的敬語太生硬，或請檢查人物稱謂是否應改為……"></textarea>
+                <button type="button" class="btn btn-primary" id="qcAiAssistSendBtn" onclick="sendQcAiAssist('chat')">詢問助手</button>
             </div>
         </div>
 

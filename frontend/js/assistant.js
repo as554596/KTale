@@ -1,0 +1,491 @@
+// ==================== AI 閱讀・角色關係與改名討論助手 ====================
+
+const _assistantState = {
+    selectedProjectIds: [],
+    history: [],
+    lastRelations: [],
+    lastEvolution: [],
+    lastProposals: [],
+    lastHints: [],
+    busy: false,
+};
+
+function _assistantGetVolumeList() {
+    const projects = Array.isArray(state.projects) ? state.projects : [];
+    return projects.slice().sort((a, b) => {
+        const sa = String(a.series_id || '');
+        const sb = String(b.series_id || '');
+        if (sa !== sb) return sa.localeCompare(sb);
+        const va = Number(a.volume_number || 0);
+        const vb = Number(b.volume_number || 0);
+        if (va !== vb) return va - vb;
+        return String(b.updated_at || '').localeCompare(String(a.updated_at || ''));
+    });
+}
+
+function renderAssistantWorkspace() {
+    const pickerEl = document.getElementById('assistantScopePicker');
+    if (!pickerEl) return;
+
+    const projects = _assistantGetVolumeList();
+    if (projects.length === 0) {
+        pickerEl.innerHTML = '<div style="font-size:13px;color:var(--text-muted);padding:8px 0;">目前尚無已保存專案。請先上傳或登入以載入您的書籍與合集。</div>';
+        return;
+    }
+
+    // Default selection if empty: current project or first completed series/project
+    const validIds = new Set(projects.map(p => p.id));
+    _assistantState.selectedProjectIds = _assistantState.selectedProjectIds.filter(id => validIds.has(id));
+    if (_assistantState.selectedProjectIds.length === 0) {
+        const curId = state.currentProjectId;
+        const curProj = projects.find(p => p.id === curId) || projects[0];
+        if (curProj && curProj.series_id) {
+            _assistantState.selectedProjectIds = projects
+                .filter(p => p.series_id === curProj.series_id)
+                .map(p => p.id);
+        } else if (curProj) {
+            _assistantState.selectedProjectIds = [curProj.id];
+        }
+    }
+
+    // Group by series + standalone
+    const seriesGroups = new Map();
+    const standalone = [];
+    projects.forEach(p => {
+        if (p.series_id) {
+            if (!seriesGroups.has(p.series_id)) {
+                seriesGroups.set(p.series_id, {
+                    series_id: p.series_id,
+                    title: p.series_name || p.title || '未命名合集',
+                    vols: [],
+                });
+            }
+            seriesGroups.get(p.series_id).vols.push(p);
+        } else {
+            standalone.push(p);
+        }
+    });
+
+    const selectedSet = new Set(_assistantState.selectedProjectIds);
+    const parts = [];
+
+    seriesGroups.forEach(grp => {
+        const volIds = grp.vols.map(v => v.id);
+        const allChecked = volIds.every(id => selectedSet.has(id));
+        const pills = grp.vols.map(v => {
+            const checked = selectedSet.has(v.id);
+            const label = v.volume_number ? `第${v.volume_number}卷` : _cleanDisplayProjectTitle(v.original_filename || v.filename);
+            return `
+                <label class="assistant-vol-pill ${checked ? 'checked' : ''}">
+                    <input type="checkbox" value="${escapeHtml(v.id)}" ${checked ? 'checked' : ''} onchange="onAssistantToggleProject('${escapeHtml(v.id)}', this.checked)">
+                    <span>${escapeHtml(label)}</span>
+                </label>
+            `;
+        }).join('');
+        parts.push(`
+            <div class="assistant-scope-group">
+                <div class="assistant-scope-group-head">
+                    <span class="assistant-scope-title">${escapeHtml(_cleanDisplayProjectTitle(grp.title))}（${grp.vols.length} 卷）</span>
+                    <button type="button" class="btn btn-secondary btn-sm" onclick="onAssistantSelectSeries('${escapeHtml(grp.series_id)}', ${!allChecked})">${allChecked ? '取消整組' : '全選整組'}</button>
+                </div>
+                <div class="assistant-vol-pills">${pills}</div>
+            </div>
+        `);
+    });
+
+    if (standalone.length > 0) {
+        const pills = standalone.map(p => {
+            const checked = selectedSet.has(p.id);
+            const label = _cleanDisplayProjectTitle(p.original_filename || p.title || p.filename);
+            return `
+                <label class="assistant-vol-pill ${checked ? 'checked' : ''}">
+                    <input type="checkbox" value="${escapeHtml(p.id)}" ${checked ? 'checked' : ''} onchange="onAssistantToggleProject('${escapeHtml(p.id)}', this.checked)">
+                    <span>${escapeHtml(label)}</span>
+                </label>
+            `;
+        }).join('');
+        parts.push(`
+            <div class="assistant-scope-group">
+                <div class="assistant-scope-group-head">
+                    <span class="assistant-scope-title">單卷書籍</span>
+                </div>
+                <div class="assistant-vol-pills">${pills}</div>
+            </div>
+        `);
+    }
+
+    pickerEl.innerHTML = parts.join('');
+    const countBadge = document.getElementById('assistantSelectedVolBadge');
+    if (countBadge) {
+        countBadge.textContent = `已選 ${_assistantState.selectedProjectIds.length} 卷`;
+    }
+}
+
+function onAssistantToggleProject(pid, checked) {
+    const set = new Set(_assistantState.selectedProjectIds);
+    if (checked) set.add(pid);
+    else set.delete(pid);
+    _assistantState.selectedProjectIds = Array.from(set);
+    renderAssistantWorkspace();
+}
+
+function onAssistantSelectSeries(seriesId, selectAll) {
+    const vols = _assistantGetVolumeList().filter(p => p.series_id === seriesId);
+    const set = new Set(_assistantState.selectedProjectIds);
+    vols.forEach(v => {
+        if (selectAll) set.add(v.id);
+        else set.delete(v.id);
+    });
+    _assistantState.selectedProjectIds = Array.from(set);
+    renderAssistantWorkspace();
+}
+
+function openSeriesInAssistant(seriesId) {
+    const vols = _assistantGetVolumeList().filter(p => p.series_id === seriesId);
+    if (vols.length > 0) {
+        _assistantState.selectedProjectIds = vols.map(v => v.id);
+    }
+    navigateTo('assistant');
+}
+
+function _assistantGetLlmPayload() {
+    const settings = loadSettings();
+    const role = (getStageSessionKey('review') || document.getElementById('reviewApiConfigSelect')?.value) ? 'review' : 'translate';
+    const inlineKey = getStageSessionKey(role) || getStageSessionKey('review') || getStageSessionKey('translate');
+    const apiConfigId = inlineKey
+        ? ''
+        : (document.getElementById(`${role}ApiConfigSelect`)?.value || document.getElementById('reviewApiConfigSelect')?.value || document.getElementById('translateApiConfigSelect')?.value || '');
+    const baseUrl = document.getElementById(`${role}ApiUrl`)?.value.trim() || settings.review_api_url || settings.translate_api_url || 'https://api.deepseek.com';
+    const apiModel = document.getElementById(`${role}ApiModel`)?.value.trim() || settings.review_api_model || settings.translate_api_model || 'deepseek-chat';
+    return {
+        role,
+        api_config_id: apiConfigId || undefined,
+        base_url: baseUrl,
+        model: apiModel,
+        output_language: settings.output_language || 'traditional',
+    };
+}
+
+function _renderAssistantMessages() {
+    const listEl = document.getElementById('assistantChatMessages');
+    if (!listEl) return;
+    if (_assistantState.history.length === 0) {
+        listEl.innerHTML = '<div class="assistant-empty-hint">選擇上方單卷或多卷合集後，可點擊「整理角色關係圖」、「追蹤跨卷稱謂變化」或直接發問，系統會結合全書術語表與相關段落分析，並可產生一鍵改名建議卡。</div>';
+        return;
+    }
+    listEl.innerHTML = _assistantState.history.map(turn => {
+        const isUser = turn.role === 'user';
+        const formatted = escapeHtml(turn.content || '').replace(/\n/g, '<br>');
+        return `
+            <div class="assistant-msg ${isUser ? 'assistant-msg-user' : 'assistant-msg-ai'}">
+                <div class="assistant-msg-role">${isUser ? '您' : 'AI 閱讀助手'}</div>
+                <div class="assistant-msg-body">${formatted}</div>
+            </div>
+        `;
+    }).join('');
+    listEl.scrollTop = listEl.scrollHeight;
+}
+
+function _renderRelationsGraph(relations) {
+    const container = document.getElementById('assistantRelationsPanel');
+    if (!container) return;
+    if (!Array.isArray(relations) || relations.length === 0) {
+        container.innerHTML = '<div class="assistant-sub-empty">尚無角色關係圖資料，點擊「整理角色關係圖」即可生成。</div>';
+        return;
+    }
+
+    // Build deterministic SVG radial/grid graph using KTale warm editorial palette (NO blue)
+    const nodes = [];
+    const seen = new Set();
+    relations.forEach(r => {
+        if (r.from && !seen.has(r.from)) { seen.add(r.from); nodes.push(r.from); }
+        if (r.to && !seen.has(r.to)) { seen.add(r.to); nodes.push(r.to); }
+    });
+    const maxNodes = nodes.slice(0, 14);
+    const width = 680;
+    const height = 340;
+    const cx = width / 2;
+    const cy = height / 2;
+    const rx = 240;
+    const ry = 120;
+    const pos = {};
+    maxNodes.forEach((name, idx) => {
+        const angle = (2 * Math.PI * idx) / Math.max(1, maxNodes.length) - Math.PI / 2;
+        pos[name] = {
+            x: Math.round(cx + rx * Math.cos(angle)),
+            y: Math.round(cy + ry * Math.sin(angle)),
+        };
+    });
+
+    const edgesSvg = relations.map(r => {
+        const p1 = pos[r.from];
+        const p2 = pos[r.to];
+        if (!p1 || !p2) return '';
+        const mx = Math.round((p1.x + p2.x) / 2);
+        const my = Math.round((p1.y + p2.y) / 2);
+        return `
+            <line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}" stroke="#C9BFA9" stroke-width="1.6" />
+            <rect x="${mx - 36}" y="${my - 10}" width="72" height="18" rx="4" fill="#FFFDF9" stroke="#DDD6CA" />
+            <text x="${mx}" y="${my + 3}" text-anchor="middle" font-size="10.5" fill="#635D54">${escapeHtml(String(r.relation || '').slice(0, 8))}</text>
+        `;
+    }).join('');
+
+    const nodesSvg = maxNodes.map((name, idx) => {
+        const p = pos[name];
+        const isPrimary = idx === 0;
+        const fill = isPrimary ? '#2F5241' : '#EFE6D8';
+        const textFill = isPrimary ? '#FFFDF9' : '#1F1D1A';
+        const stroke = isPrimary ? '#244133' : '#C9BFA9';
+        const label = String(name).slice(0, 10);
+        const boxW = Math.max(74, label.length * 14 + 18);
+        return `
+            <g>
+                <rect x="${p.x - boxW / 2}" y="${p.y - 16}" width="${boxW}" height="32" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="1.4" />
+                <text x="${p.x}" y="${p.y + 4}" text-anchor="middle" font-size="12" font-weight="600" fill="${textFill}">${escapeHtml(label)}</text>
+            </g>
+        `;
+    }).join('');
+
+    const rowsHtml = relations.map(r => `
+        <tr>
+            <td><strong>${escapeHtml(r.from)}</strong></td>
+            <td><span class="assistant-rel-badge">${escapeHtml(r.relation)}</span></td>
+            <td><strong>${escapeHtml(r.to)}</strong></td>
+            <td class="assistant-rel-evidence">${escapeHtml(r.evidence || '—')}</td>
+        </tr>
+    `).join('');
+
+    container.innerHTML = `
+        <div class="assistant-svg-wrap">
+            <svg viewBox="0 0 ${width} ${height}" class="assistant-rel-svg" role="img" aria-label="角色關係圖">
+                ${edgesSvg}
+                ${nodesSvg}
+            </svg>
+        </div>
+        <div class="assistant-table-wrap">
+            <table class="assistant-rel-table">
+                <thead><tr><th>角色 A</th><th>關係</th><th>角色 B</th><th>原文／劇情依據</th></tr></thead>
+                <tbody>${rowsHtml}</tbody>
+            </table>
+        </div>
+    `;
+}
+
+function _renderTitleEvolution(evolution) {
+    const container = document.getElementById('assistantEvolutionPanel');
+    if (!container) return;
+    if (!Array.isArray(evolution) || evolution.length === 0) {
+        container.innerHTML = '<div class="assistant-sub-empty">尚無跨卷稱謂變化資料，點擊「追蹤跨卷稱謂變化」即可整理。</div>';
+        return;
+    }
+    container.innerHTML = evolution.map(item => {
+        const steps = (item.volumes || []).map(v => `
+            <div class="assistant-evo-step">
+                <span class="assistant-evo-vol">${escapeHtml(v.volume)}</span>
+                <span class="assistant-evo-names">${(v.names || []).map(n => `<code>${escapeHtml(n)}</code>`).join(' ')}</span>
+                ${v.note ? `<span class="assistant-evo-note">${escapeHtml(v.note)}</span>` : ''}
+            </div>
+        `).join('');
+        return `
+            <div class="assistant-evo-card">
+                <div class="assistant-evo-char">${escapeHtml(item.character)}</div>
+                <div class="assistant-evo-steps">${steps}</div>
+            </div>
+        `;
+    }).join('');
+}
+
+function _renderRenameProposals(proposals, hints) {
+    const container = document.getElementById('assistantProposalsPanel');
+    if (!container) return;
+
+    const hintBanner = Array.isArray(hints) && hints.length > 0
+        ? `<div class="assistant-hints-box"><div class="assistant-hints-title">系統偵測跨卷／重複譯名提示（${hints.length}）</div>${hints.slice(0, 8).map(h => `<div class="assistant-hint-row">• ${escapeHtml(h.detail)}</div>`).join('')}</div>`
+        : '';
+
+    if (!Array.isArray(proposals) || proposals.length === 0) {
+        container.innerHTML = hintBanner + '<div class="assistant-sub-empty">尚無改名建議卡。您可以直接對 AI 說「把某角色全改名為……」，或點擊「檢查改名建議」。</div>';
+        return;
+    }
+
+    const cards = proposals.map((p, idx) => `
+        <div class="assistant-proposal-card" id="assistantProposalCard_${idx}">
+            <div class="assistant-proposal-top">
+                <div>
+                    ${p.source ? `<span class="assistant-proposal-src">${escapeHtml(p.source)}</span>` : ''}
+                    <span class="assistant-proposal-diff">
+                        <del>${escapeHtml(p.old_dst || '（未設定）')}</del>
+                        <span>→</span>
+                        <ins>${escapeHtml(p.new_dst)}</ins>
+                    </span>
+                </div>
+                <span class="badge badge-processing">${escapeHtml(p.category || '術語')}</span>
+            </div>
+            ${p.reason ? `<div class="assistant-proposal-reason">${escapeHtml(p.reason)}</div>` : ''}
+            <div class="assistant-proposal-actions">
+                <button type="button" class="btn btn-secondary btn-sm" onclick="applyAssistantProposal(${idx}, { glossary: true, replace: false })">僅套用至術語表</button>
+                <button type="button" class="btn btn-primary btn-sm" onclick="applyAssistantProposal(${idx}, { glossary: true, replace: true })">套用術語表 + 批量替換全文 (0 Token)</button>
+            </div>
+            <div class="assistant-proposal-status" id="assistantProposalStatus_${idx}"></div>
+        </div>
+    `).join('');
+
+    container.innerHTML = hintBanner + cards;
+}
+
+async function sendAssistantPrompt(mode = 'chat', presetText = '') {
+    if (_assistantState.busy) return;
+    if (_assistantState.selectedProjectIds.length === 0) {
+        showToast('請先勾選至少一本書或合集分卷');
+        return;
+    }
+
+    const inputEl = document.getElementById('assistantChatInput');
+    const message = (presetText || (inputEl ? inputEl.value : '') || '').trim();
+    if (mode === 'chat' && !message) {
+        showToast('請輸入想討論的問題或改名指令');
+        return;
+    }
+
+    const userDisplayText = message || ({
+        relations: '請整理所選書卷的角色關係圖。',
+        evolution: '請追蹤角色在各卷的稱謂與譯名變化。',
+        rename_audit: '請檢查目前術語與段落並提供改名建議卡。',
+    }[mode] || '請分析所選書卷。');
+
+    _assistantState.history.push({ role: 'user', content: userDisplayText });
+    if (!presetText && inputEl) inputEl.value = '';
+    _renderAssistantMessages();
+
+    _assistantState.busy = true;
+    const sendBtn = document.getElementById('assistantSendBtn');
+    if (sendBtn) {
+        sendBtn.disabled = true;
+        sendBtn.textContent = '分析中...';
+    }
+
+    try {
+        const llm = _assistantGetLlmPayload();
+        const reqRole = llm.role;
+        delete llm.role;
+        const resp = await apiFetch('/api/assistant/chat', {
+            method: 'POST',
+            byokRole: reqRole,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                project_ids: _assistantState.selectedProjectIds,
+                mode,
+                message: userDisplayText,
+                history: _assistantState.history.slice(0, -1).slice(-8),
+                glossary: Array.isArray(state.glossary) && state.glossary.length > 0 ? state.glossary : undefined,
+                ...llm,
+            }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || `HTTP ${resp.status}`);
+        }
+
+        _assistantState.history.push({
+            role: 'assistant',
+            content: data.reply_markdown || '已完成分析，請查看下方角色關係圖、稱謂演變與改名建議卡。',
+        });
+        _renderAssistantMessages();
+
+        if (Array.isArray(data.relations) && data.relations.length > 0) {
+            _assistantState.lastRelations = data.relations;
+        }
+        if (Array.isArray(data.title_evolution) && data.title_evolution.length > 0) {
+            _assistantState.lastEvolution = data.title_evolution;
+        }
+        if (Array.isArray(data.proposals) && data.proposals.length > 0) {
+            _assistantState.lastProposals = data.proposals;
+        }
+        _assistantState.lastHints = data.consistency_hints || [];
+
+        _renderRelationsGraph(_assistantState.lastRelations);
+        _renderTitleEvolution(_assistantState.lastEvolution);
+        _renderRenameProposals(_assistantState.lastProposals, _assistantState.lastHints);
+    } catch (err) {
+        _assistantState.history.push({ role: 'assistant', content: `分析失敗：${err.message}` });
+        _renderAssistantMessages();
+        showToast('AI 閱讀助手失敗: ' + err.message);
+    } finally {
+        _assistantState.busy = false;
+        if (sendBtn) {
+            sendBtn.disabled = false;
+            sendBtn.textContent = '發送討論';
+        }
+    }
+}
+
+async function applyAssistantProposal(idx, opts = { glossary: true, replace: false }) {
+    const p = _assistantState.lastProposals[idx];
+    if (!p) return;
+    if (_assistantState.selectedProjectIds.length === 0) {
+        showToast('請先選擇要套用的專案卷數');
+        return;
+    }
+
+    const statusEl = document.getElementById(`assistantProposalStatus_${idx}`);
+    if (statusEl) statusEl.textContent = '正在套用...';
+
+    try {
+        const resp = await apiFetch('/api/assistant/apply-proposal', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                project_ids: _assistantState.selectedProjectIds,
+                source: p.source,
+                old_dst: p.old_dst,
+                new_dst: p.new_dst,
+                category: p.category,
+                apply_glossary: Boolean(opts.glossary),
+                apply_replacement: Boolean(opts.replace),
+                dry_run: false,
+            }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || `HTTP ${resp.status}`);
+        }
+
+        // Update in-memory glossary if loaded in workspace
+        if (opts.glossary && Array.isArray(state.glossary)) {
+            state.glossary.forEach(entry => {
+                if ((p.source && entry.src === p.source) || (!p.source && p.old_dst && entry.dst === p.old_dst)) {
+                    entry.dst = p.new_dst;
+                }
+            });
+            if (typeof updateTermCount === 'function') updateTermCount();
+        }
+
+        const gCount = (data.glossary_updated_projects || []).length;
+        const rSummary = data.replacement || {};
+        const rCount = Number(rSummary.total_replacements || 0);
+        const fCount = Number(rSummary.changed_files || 0);
+        const msg = opts.replace
+            ? `已套用：更新 ${gCount} 卷術語表、替換 ${fCount} 本譯文共 ${rCount} 處`
+            : `已更新 ${gCount} 卷術語表為「${p.new_dst}」`;
+        if (statusEl) {
+            statusEl.textContent = `✓ ${msg}`;
+            statusEl.className = 'assistant-proposal-status applied';
+        }
+        showToast(msg);
+    } catch (err) {
+        if (statusEl) statusEl.textContent = `✗ 套用失敗：${err.message}`;
+        showToast('套用建議失敗: ' + err.message);
+    }
+}
+
+function clearAssistantSession() {
+    _assistantState.history = [];
+    _assistantState.lastRelations = [];
+    _assistantState.lastEvolution = [];
+    _assistantState.lastProposals = [];
+    _assistantState.lastHints = [];
+    _renderAssistantMessages();
+    _renderRelationsGraph([]);
+    _renderTitleEvolution([]);
+    _renderRenameProposals([], []);
+}

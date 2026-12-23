@@ -16,6 +16,10 @@ from pathlib import Path
 from typing import Any, List, Dict, Tuple, Callable
 from quality_checker import QualityChecker
 from adaptive_chunker import AdaptiveChunker
+try:
+    from prefilter import is_translation_skippable
+except ImportError:
+    from quality.prefilter import is_translation_skippable
 from epub_quality_report import (  # noqa: F401 - re-exported for backward compatibility
     _strip_for_measure,
     _normalize_glossary_entries,
@@ -83,6 +87,8 @@ def _parse_retry_after(exc: Exception) -> float:
 
 
 def _is_retryable_exc(exc: Exception, status_code: int) -> bool:
+    if type(exc).__name__ == "AllKeysFailedError":
+        return False
     if status_code == 429 or (500 <= status_code < 600):
         return True
     msg = str(exc).lower()
@@ -375,6 +381,18 @@ class SmartTranslator:
                 pending_chunk = []
 
                 for p in chunk:
+                    if is_translation_skippable(p.get('text', '')):
+                        cached_results[p['index']] = {
+                            "index": p['index'],
+                            "text": p['text'],
+                            "original": p['text'],
+                            "confidence": 1.0,
+                            "prefiltered": True,
+                        }
+                        with self._stats_lock:
+                            self.stats["prefiltered_count"] = self.stats.get("prefiltered_count", 0) + 1
+                        continue
+
                     mem_item = memory_cached.get(p['index'])
                     if mem_item:
                         cached_results[p['index']] = {

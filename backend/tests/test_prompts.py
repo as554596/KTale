@@ -194,3 +194,69 @@ def test_index_html_serves_unified_prompt_form_without_legacy_inputs(auth_client
     assert 'id="promptFormSystem"' not in html
     assert 'id="promptFormUser"' not in html
     assert '系統內建預設提示詞（可一鍵複製編輯）' in html
+
+
+def test_custom_prompt_decides_categories_and_resolves_edits_cleanly(auth_client, temp_db):
+    from types import SimpleNamespace
+    import json
+    import app_state
+
+    # 1. Stage 1 extractor with custom_prompt must NOT force 男性人名/女性人名/性別不明
+    custom_cat_prompt = '分類只能使用：角色、技能、組織、地點。人名一律標成「角色」，不要分男女。'
+    extractor = GlossaryExtractor(api_key='sk-test', custom_prompt=custom_cat_prompt)
+    ext_sys = extractor.build_extract_system_prompt()
+    assert custom_cat_prompt in ext_sys
+    assert '必須標註性別' not in ext_sys
+    assert '男性人名/女性人名/性別不明' not in ext_sys
+    assert '完全依照上方使用者自定義提示詞定義的分類名稱' in ext_sys
+
+    # 2. Stage 2 reviewer with custom_prompt respects user categories & includes custom categories in Round 2
+    r2_calls = []
+
+    class FakeR2Completions:
+        def create(self, **kwargs):
+            r2_calls.append(kwargs)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='[]'))])
+
+    fake_r2_client = SimpleNamespace(chat=SimpleNamespace(completions=FakeR2Completions()))
+    reviewer = GlossaryReviewEngine(client=fake_r2_client, model='deepseek-chat', custom_prompt=custom_cat_prompt)
+    rev_sys_r1 = reviewer._build_system_prompt(round_num=1)
+    rev_sys_r2 = reviewer._build_system_prompt(round_num=2)
+    assert custom_cat_prompt in rev_sys_r1
+    assert '男性人名／女性人名' not in rev_sys_r1
+    assert '男性人名／女性人名' not in rev_sys_r2
+
+    reviewer.second_round_review(
+        [
+            {'src': '파이어볼', 'dst': '火球術', 'category': '技能'},
+            {'src': '노아', 'dst': '諾亞', 'category': '角色'},
+        ],
+        novel_background='bg',
+        batch_size=10,
+    )
+    assert len(r2_calls) == 1
+    assert '파이어볼' in r2_calls[0]['messages'][1]['content']
+
+    # 3. _resolve_prompt honors edited custom_prompt over stale prompt_id, and honors use_system_default=True
+    db.upsert_user('uid_prompt_tester', 'tester@example.com', 'Prompt Tester', 'password', db_path=temp_db)
+    saved_p = db.create_prompt(
+        user_uid='uid_prompt_tester',
+        name='預設翻譯',
+        category='translation',
+        content='已保存的原始提示詞',
+        is_default=True,
+        db_path=temp_db,
+    )
+    assert app_state._resolve_prompt({'prompt_id': saved_p['id'], 'custom_prompt': ''}, user_uid='uid_prompt_tester') == '已保存的原始提示詞'
+    assert app_state._resolve_prompt({'prompt_id': saved_p['id'], 'custom_prompt': '我臨時改過的內容'}, user_uid='uid_prompt_tester') == '我臨時改過的內容'
+    assert app_state._resolve_prompt({'use_system_default': True, 'custom_prompt': ''}, user_uid='uid_prompt_tester') == ''
+
+    # 4. Frontend prompt submission helper wired across stages
+    js_settings = (BACKEND_DIR.parent / 'frontend' / 'js' / 'settings_and_prompts.js').read_text(encoding='utf-8')
+    js_glossary = (BACKEND_DIR.parent / 'frontend' / 'js' / 'glossary_stage.js').read_text(encoding='utf-8')
+    js_translate = (BACKEND_DIR.parent / 'frontend' / 'js' / 'translate_stage.js').read_text(encoding='utf-8')
+    assert 'function getStagePromptSubmission' in js_settings
+    assert "getStagePromptSubmission('extract')" in js_glossary
+    assert "getStagePromptSubmission('review')" in js_glossary
+    assert "getStagePromptSubmission('translate')" in js_translate
+

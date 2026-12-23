@@ -51,10 +51,15 @@ async function extractGlossary() {
     });
 
     try {
-        const customPrompt = document.getElementById('extractPrompt').value;
+        const promptSub = typeof getStagePromptSubmission === 'function'
+            ? getStagePromptSubmission('extract')
+            : {
+                prompt_id: document.getElementById('extractPromptSelect')?.value || undefined,
+                custom_prompt: document.getElementById('extractPrompt').value,
+                use_system_default: false
+            };
         const inlineKey = getStageSessionKey('extract');
         const apiConfigId = inlineKey ? '' : (document.getElementById('extractApiConfigSelect')?.value || '');
-        const promptId = document.getElementById('extractPromptSelect')?.value || '';
         const stageUrl = document.getElementById('extractApiUrl')?.value.trim() || settings.extract_api_url;
         const stageModel = document.getElementById('extractApiModel')?.value.trim() || settings.extract_api_model;
         const concurrency = Math.max(1, parseInt(document.getElementById('extractMaxWorkers')?.value, 10) || 5);
@@ -73,10 +78,11 @@ async function extractGlossary() {
                 project_ids: _getUploadedProjectIds(),
                 files: state.files.map(f => f.path || f.fileId).filter(Boolean),
                 api_config_id: apiConfigId || undefined,
-                prompt_id: promptId || undefined,
+                prompt_id: promptSub.prompt_id,
                 base_url: stageUrl,
                 model: stageModel,
-                custom_prompt: customPrompt,
+                custom_prompt: promptSub.custom_prompt,
+                use_system_default: promptSub.use_system_default,
                 output_language: outputLanguage,
                 concurrency,
                 batch_size: batchSize,
@@ -524,10 +530,15 @@ async function reviewGlossary(options = {}) {
     });
 
     try {
-        const customPrompt = document.getElementById('reviewPrompt')?.value || '';
+        const promptSub = typeof getStagePromptSubmission === 'function'
+            ? getStagePromptSubmission('review')
+            : {
+                prompt_id: document.getElementById('reviewPromptSelect')?.value || undefined,
+                custom_prompt: document.getElementById('reviewPrompt')?.value || '',
+                use_system_default: false
+            };
         const inlineKey = getStageSessionKey('review');
         const apiConfigId = inlineKey ? '' : (document.getElementById('reviewApiConfigSelect')?.value || '');
-        const promptId = document.getElementById('reviewPromptSelect')?.value || '';
         const stageUrl = document.getElementById('reviewApiUrl')?.value.trim() || settings.review_api_url;
         const stageModel = document.getElementById('reviewApiModel')?.value.trim() || settings.review_api_model;
         const concurrency = Math.max(1, parseInt(document.getElementById('reviewMaxWorkers')?.value, 10) || 5);
@@ -546,10 +557,11 @@ async function reviewGlossary(options = {}) {
                 files: state.files.map(f => f.path || f.fileId).filter(Boolean),
                 glossary: state.glossary,
                 api_config_id: apiConfigId || undefined,
-                prompt_id: promptId || undefined,
+                prompt_id: promptSub.prompt_id,
                 base_url: stageUrl,
                 model: stageModel,
-                custom_prompt: customPrompt,
+                custom_prompt: promptSub.custom_prompt,
+                use_system_default: promptSub.use_system_default,
                 novel_background: settings.novel_background || '',
                 output_language: outputLanguage,
                 concurrency,

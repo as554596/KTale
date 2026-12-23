@@ -47,6 +47,7 @@ from app_state import (  # noqa: F401 - re-exported for backward compatibility a
     rate_limit,
     tasks,
 )
+from routes.assistant_bp import assistant_bp
 from routes.auth_bp import auth_bp
 from routes.glossary_bp import glossary_bp
 from routes.projects_bp import projects_bp
@@ -99,8 +100,10 @@ def _handle_api_payload_too_large(exc):
 
 @app.errorhandler(500)
 def _handle_api_internal_error(exc):
+    import traceback
+    traceback.print_exc()
     if _is_api_request():
-        return jsonify({'error': '伺服器內部錯誤', 'status': 500}), 500
+        return jsonify({'error': '伺服器內部錯誤', 'detail': str(exc), 'status': 500}), 500
     return make_response('Internal Server Error', 500)
 
 
@@ -171,6 +174,7 @@ app.register_blueprint(projects_bp)
 app.register_blueprint(glossary_bp)
 app.register_blueprint(translate_bp)
 app.register_blueprint(quality_bp)
+app.register_blueprint(assistant_bp)
 
 
 # ==================== Frontend Static Files ====================

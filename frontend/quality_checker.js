@@ -3522,3 +3522,204 @@ async function qcRunBatchReplace(dryRun) {
         if (applyBtn) applyBtn.disabled = false;
     }
 }
+
+// ==================== AI 校對助手 (Interactive Proofreading Assistant) ====================
+
+const qcAiAssistState = {
+    history: [],
+    busy: false,
+};
+
+function toggleQcAiAssistDrawer(forceState) {
+    const drawer = document.getElementById('qcAiAssistDrawer');
+    if (!drawer) return;
+    const isHidden = drawer.style.display === 'none' || !drawer.style.display;
+    const show = typeof forceState === 'boolean' ? forceState : isHidden;
+    drawer.style.display = show ? 'block' : 'none';
+    if (show) {
+        const scopeEl = document.getElementById('qcAiAssistScopeText');
+        if (scopeEl) {
+            const selCount = selectedIndices.size;
+            scopeEl.textContent = selCount > 0
+                ? `目前已勾選 ${selCount} 個段落（將納入上下文一併分析）`
+                : '尚未勾選段落，將自動分析目前篩選列表前 15 個問題段落';
+        }
+    }
+}
+
+function clearQcAiAssistHistory() {
+    qcAiAssistState.history = [];
+    const box = document.getElementById('qcAiAssistMessages');
+    if (box) {
+        box.innerHTML = '<div class="qc-ai-assist-empty">點擊上方快捷按鈕或輸入問題，AI 校對助手會檢查選中／問題段落並提供可一鍵套用的安全修訂建議。</div>';
+    }
+}
+
+function _renderQcAiAssistHistory() {
+    const box = document.getElementById('qcAiAssistMessages');
+    if (!box) return;
+    if (!qcAiAssistState.history.length) {
+        clearQcAiAssistHistory();
+        return;
+    }
+    box.innerHTML = qcAiAssistState.history.map(turn => {
+        const roleLabel = turn.role === 'user' ? '譯者' : 'AI 校對助手';
+        const bodyHtml = escapeHtml(turn.content || '').replace(/\n/g, '<br>');
+        const suggs = Array.isArray(turn.suggestions) ? turn.suggestions : [];
+        const suggHtml = suggs.length > 0
+            ? `<div class="qc-ai-assist-sugg-list">${suggs.map(s => {
+                const uid = _makeParaUid(s._taskId || taskId, s.index);
+                const liveSugg = aiSuggestionsMap.get(uid) || s;
+                const resolved = liveSugg.status === 'accepted'
+                    ? '<span style="color:var(--accent-primary);font-weight:600;">✓ 已套用</span>'
+                    : (liveSugg.status === 'dismissed'
+                        ? '<span style="color:var(--text-muted);">已略過</span>'
+                        : `<div style="display:flex;gap:6px;"><button type="button" class="btn btn-primary" style="padding:4px 10px;font-size:11.5px;" onclick="acceptAiSuggestion('${escapeHtml(uid)}').then(_renderQcAiAssistHistory)">套用建議修訂</button><button type="button" class="btn btn-secondary" style="padding:4px 10px;font-size:11.5px;" onclick="dismissAiSuggestion('${escapeHtml(uid)}').then(_renderQcAiAssistHistory)">略過</button></div>`);
+                return `
+                    <div class="qc-ai-assist-sugg-card">
+                        <div class="qc-ai-assist-sugg-head">
+                            <span>段落 #${Number(s.index) + 1} · ${escapeHtml(s.issue || '修訂')}</span>
+                            <span>${escapeHtml(s.reason || '')}</span>
+                        </div>
+                        <div class="qc-ai-assist-sugg-diff">
+                            <span class="old">${escapeHtml(s.original_dst || '')}</span>
+                            <span class="new">${escapeHtml(s.suggested_dst || '')}</span>
+                        </div>
+                        ${resolved}
+                    </div>
+                `;
+            }).join('')}</div>`
+            : '';
+        return `
+            <div class="qc-ai-assist-turn ${turn.role === 'user' ? 'user' : 'assistant'}">
+                <div class="qc-ai-assist-role">${roleLabel}</div>
+                <div>${bodyHtml}</div>
+                ${suggHtml}
+            </div>
+        `;
+    }).join('');
+    box.scrollTop = box.scrollHeight;
+}
+
+async function sendQcAiAssist(mode = 'chat') {
+    if (qcAiAssistState.busy) return;
+    toggleQcAiAssistDrawer(true);
+
+    const inputEl = document.getElementById('qcAiAssistInput');
+    const question = (inputEl ? inputEl.value : '').trim();
+    if (mode === 'chat' && !question) {
+        showToast('請輸入想討論的問題或修訂要求', 'warning');
+        return;
+    }
+
+    let targetUids = Array.from(selectedIndices);
+    if (targetUids.length === 0) {
+        targetUids = filteredParagraphs
+            .filter(p => !p.dismissed)
+            .slice(0, 15)
+            .map(p => p._uid || _makeParaUid(p._taskId || taskId, p.index));
+    }
+    if (targetUids.length === 0) {
+        targetUids = allParagraphs.slice(0, 12).map(p => p._uid || _makeParaUid(p._taskId || taskId, p.index));
+    }
+
+    const byOwner = new Map();
+    targetUids.forEach(uid => {
+        const p = _findParaByUid(uid);
+        if (!p) return;
+        const owner = p._taskId || taskId;
+        if (!byOwner.has(owner)) byOwner.set(owner, []);
+        byOwner.get(owner).push(p);
+    });
+    if (byOwner.size === 0 && taskId) {
+        byOwner.set(taskId, []);
+    }
+
+    const userText = question || ({
+        diagnose: '請診斷目前問題段落的異常與優先處理建議。',
+        discuss: '請針對選中段落討論修辭與稱謂修訂建議。',
+        unify: '請統一本頁選中／問題段落的人名與稱謂譯名。',
+    }[mode] || '請協助分析目前校對段落。');
+
+    qcAiAssistState.history.push({ role: 'user', content: userText });
+    if (mode === 'chat' && inputEl) inputEl.value = '';
+    _renderQcAiAssistHistory();
+
+    qcAiAssistState.busy = true;
+    const sendBtn = document.getElementById('qcAiAssistSendBtn');
+    if (sendBtn) {
+        sendBtn.disabled = true;
+        sendBtn.textContent = '分析中...';
+    }
+
+    const headers = _buildRetryHeaders();
+    const cfgPayload = _getQcLlmPayload();
+    const replies = [];
+    const allSuggs = [];
+
+    try {
+        for (const [ownerId, paras] of byOwner.entries()) {
+            const glossary = await fetchProjectGlossary(ownerId);
+            const overrides = {};
+            paras.forEach(p => {
+                overrides[String(p.index)] = p.text ?? p.translated_text ?? '';
+            });
+            const resp = await qcFetch(`${API_BASE}/quality-report/${encodeURIComponent(ownerId)}/ai-assist`, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({
+                    mode,
+                    question: userText,
+                    indices: paras.map(p => p.index),
+                    overrides,
+                    glossary,
+                    history: qcAiAssistState.history
+                        .slice(0, -1)
+                        .slice(-6)
+                        .map(h => ({ role: h.role, content: h.content })),
+                    ...cfgPayload,
+                }),
+            });
+            handleAuthRedirect(resp);
+            const data = await parseJsonResponse(resp);
+            if (!resp.ok || data.status !== 'success') {
+                const cls = _qcClassifyFailure(data.error, data.failure_type);
+                throw new Error(`${cls.label}：${data.error || 'AI 校對助手失敗'}`);
+            }
+            if (data.reply) replies.push(data.reply);
+            (data.suggestions || []).forEach(s => {
+                const uid = _makeParaUid(ownerId, s.index);
+                const fullSugg = { ...s, _taskId: ownerId };
+                aiSuggestionsMap.set(uid, fullSugg);
+                allSuggs.push(fullSugg);
+            });
+        }
+
+        qcAiAssistState.history.push({
+            role: 'assistant',
+            content: replies.join('\n\n') || '已完成分析，請檢視下方修訂建議。',
+            suggestions: allSuggs,
+        });
+        _updateFilterCounts();
+        _updateAiReviewBar();
+        renderParagraphs();
+        _renderQcAiAssistHistory();
+        if (allSuggs.length > 0) {
+            showToast(`AI 校對助手已產生 ${allSuggs.length} 筆可套用修訂建議`, 'success');
+        }
+    } catch (err) {
+        qcAiAssistState.history.push({
+            role: 'assistant',
+            content: `校對助手失敗：${err.message}`,
+            suggestions: [],
+        });
+        _renderQcAiAssistHistory();
+        showToast(`AI 校對助手失敗：${err.message}`, 'error');
+    } finally {
+        qcAiAssistState.busy = false;
+        if (sendBtn) {
+            sendBtn.disabled = false;
+            sendBtn.textContent = '詢問助手';
+        }
+    }
+}

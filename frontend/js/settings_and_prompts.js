@@ -857,6 +857,24 @@ function applySelectedPrompt(selectId, textareaId) {
     schedulePersistStageSelections();
 }
 
+function getStagePromptSubmission(stage) {
+    const selectEl = document.getElementById(`${stage}PromptSelect`);
+    const textareaEl = document.getElementById(`${stage}Prompt`);
+    const rawText = textareaEl ? textareaEl.value : '';
+    const trimmed = rawText.trim();
+    const selId = (selectEl && selectEl.value) ? String(selectEl.value).trim() : '';
+    if (selId) {
+        const matched = (state.prompts || []).find(p => String(p.id) === selId);
+        if (matched && getPromptUnifiedContent(matched).trim() === trimmed) {
+            return { prompt_id: selId, custom_prompt: rawText, use_system_default: false };
+        }
+    }
+    if (!trimmed && !selId) {
+        return { prompt_id: undefined, custom_prompt: '', use_system_default: true };
+    }
+    return { prompt_id: undefined, custom_prompt: rawText, use_system_default: false };
+}
+
 function resetPromptForm() {
     document.getElementById('editingPromptId').value = '';
     document.getElementById('promptFormName').value = '';
@@ -1041,6 +1059,20 @@ function showToast(message) {
 if (typeof document !== 'undefined') {
     document.addEventListener('DOMContentLoaded', () => {
         renderBuiltinPrompts();
+        ['extract', 'review', 'translate'].forEach(stage => {
+            const ta = document.getElementById(`${stage}Prompt`);
+            const sel = document.getElementById(`${stage}PromptSelect`);
+            if (!ta) return;
+            ta.addEventListener('input', () => {
+                if (sel && sel.value) {
+                    const matched = (state.prompts || []).find(p => String(p.id) === String(sel.value));
+                    if (!matched || getPromptUnifiedContent(matched).trim() !== ta.value.trim()) {
+                        sel.value = '';
+                    }
+                }
+                schedulePersistStageSelections();
+            });
+        });
     });
 }
 

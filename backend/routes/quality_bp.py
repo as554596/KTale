@@ -21,6 +21,7 @@ from app_state import (
     _resolve_existing_report_path,
     _resolve_llm_config,
     _resolve_prompt,
+    _resolve_server_upload_path,
     batch_rate_limit,
     rate_limit,
     tasks,
@@ -79,8 +80,9 @@ def _authorize_and_locate_report(task_id: str, user_uid=_UNSET, flask_response: 
         return None, _err_tuple({'status': 'error', 'error': '任務不存在'}, 404, flask_response)
 
     status = task['status'] if task else project['status']
-    file_path = (task.get('file_path') if task else None) or (project.get('meta', {}).get('file_path') if project else '')
-    result_file = (task.get('result_file') if task else None) or (project.get('meta', {}).get('result_file') if project else '')
+    proj_meta = (project.get('meta') or {}) if project else {}
+    file_path = _resolve_server_upload_path((task.get('file_path') if task else None) or proj_meta.get('file_path') or '')
+    result_file = _resolve_server_upload_path((task.get('result_file') if task else None) or proj_meta.get('result_file') or '')
     file_type = ((task.get('file_type') if task else None) or (project.get('file_type') if project else '') or '').lower()
     if not file_type and (result_file or file_path).lower().endswith('.epub'):
         file_type = 'epub'
@@ -121,7 +123,10 @@ def _format_quality_report_response(report: dict):
 
     def _norm_conf(p):
         raw = p.get('confidence', 1.0)
-        val = float(raw if raw is not None else 1.0)
+        try:
+            val = float(raw if raw not in (None, '') else 1.0)
+        except (TypeError, ValueError):
+            val = 1.0
         return val / 100.0 if val > 1.0 else val
 
     if mode == 'problems' or problems_only:
@@ -215,17 +220,29 @@ def get_quality_report(task_id):
         return jsonify({'status': 'error', 'error': '找不到源文件'}), 404
 
     if report_path:
-        with open(report_path, 'r', encoding='utf-8') as f:
-            report = json.load(f)
+        report = None
+        try:
+            with open(report_path, 'r', encoding='utf-8-sig') as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                report = loaded
+        except Exception as load_err:
+            print(f"[QualityReport] Failed reading {report_path}: {load_err}")
+            report = None
+
+    if report_path and isinstance(report, dict):
         resolved_type = report.get('file_type') or file_type
         report['file_type'] = resolved_type
 
-        ver = int(report.get('report_version') or 1)
+        try:
+            ver = int(report.get('report_version') or 1)
+        except (TypeError, ValueError):
+            ver = 1
         if ver < 3:
             old_dismissed = {
                 p.get('index'): bool(p.get('dismissed', False))
                 for p in (report.get('all_paragraphs') or report.get('items') or [])
-                if p.get('index') is not None
+                if isinstance(p, dict) and p.get('index') is not None
             }
             proj_glossary = []
             if user_uid and project:
@@ -254,7 +271,7 @@ def get_quality_report(task_id):
                     target_lang=tgt_lang,
                 )
             if upgraded is None:
-                from smart_translator import build_quality_report_v2
+                from quality.epub_quality_report import build_quality_report_v2
                 items = report.get('all_paragraphs') or report.get('items') or []
                 upgraded = build_quality_report_v2(
                     items,
@@ -275,7 +292,10 @@ def get_quality_report(task_id):
                 upgraded['summary'] = s
                 upgraded['low_quality_paragraphs'] = probs
                 upgraded['chapters'] = chs
-            _atomic_write_json(report_path, upgraded)
+            try:
+                _atomic_write_json(report_path, upgraded)
+            except OSError as write_err:
+                print(f"[QualityReport] Non-fatal cache writeback skipped ({report_path}): {write_err}")
             report = upgraded
         elif ver == 3 or (ver >= 4 and not report.get('english_leak_checked')):
             from quality.epub_quality_report import (
@@ -300,7 +320,10 @@ def get_quality_report(task_id):
             report['summary'] = s
             report['low_quality_paragraphs'] = probs
             report['chapters'] = chs
-            _atomic_write_json(report_path, report)
+            try:
+                _atomic_write_json(report_path, report)
+            except OSError as write_err:
+                print(f"[QualityReport] Non-fatal cache writeback skipped ({report_path}): {write_err}")
 
         return _format_quality_report_response(report)
 
@@ -319,7 +342,7 @@ def get_quality_report(task_id):
                 proj_glossary = db.to_translator_glossary(db.get_glossary(user_uid, task_id))
             elif task:
                 proj_glossary = (task.get('params') or {}).get('glossary') or []
-            proj_stats = (task.get('stats') if task else None) or (project.get('meta', {}).get('stats') if project else {})
+            proj_stats = (task.get('stats') if task else None) or ((project.get('meta') or {}).get('stats') if project else {})
             report = _maybe_generate_epub_report(
                 source_path=file_path,
                 output_path=candidate_out,
@@ -338,7 +361,7 @@ def get_quality_report(task_id):
     if user_uid:
         chunks = db.get_chunks(task_id, user_uid=user_uid)
         if chunks:
-            from smart_translator import build_quality_report_v2
+            from quality.epub_quality_report import build_quality_report_v2
             proj_glossary = db.to_translator_glossary(db.get_glossary(user_uid, task_id)) if project else []
             raw_items = [
                 {
@@ -352,7 +375,7 @@ def get_quality_report(task_id):
                 raw_items,
                 file_type=file_type,
                 output_file=result_file or '',
-                stats=(project or {}).get('meta', {}).get('stats', {}),
+                stats=((project.get('meta') or {}).get('stats', {}) if project else {}),
                 glossary=proj_glossary,
                 source_lang=(project or {}).get('source_lang', 'ko'),
                 target_lang=(project or {}).get('target_lang', 'zh'),
@@ -1590,6 +1613,272 @@ def apply_ai_review_suggestions(task_id):
         'action': action,
         'applied_count': len(edits) if action == 'accept' else len(indices),
         'updated_paragraphs': applied_items,
+    })
+
+
+@quality_bp.route('/api/quality-report/<task_id>/ai-assist', methods=['POST'])
+@rate_limit
+def ai_assist_quality_report(task_id):
+    """Interactive AI proofreading assistant over selected/problem paragraphs with gated edit proposals."""
+    from quality.quality_checker import (
+        ReviewItem,
+        ReviewProposal,
+        _strip_code_fences,
+        apply_fragment,
+        classify_failure_type,
+        gate_proposal,
+    )
+
+    data = request.get_json(silent=True) or {}
+    user_uid = g.current_user['uid'] if g.current_user else None
+
+    ctx, err = _authorize_and_locate_report(task_id, user_uid=user_uid, flask_response=True)
+    if err is not None:
+        return err
+
+    report_path = ctx['report_path']
+    if not report_path or not os.path.exists(report_path):
+        return jsonify({'status': 'error', 'error': '尚未生成質量報告'}), 404
+
+    api_key, base_url, model = _resolve_llm_config(data, user_uid=user_uid, role='translate')
+    if not api_key:
+        msg = 'API key required in guest mode' if not user_uid else '缺少必要參數或 API Key'
+        return jsonify({'status': 'error', 'error': msg}), 400
+
+    mode = str(data.get('mode') or 'chat').strip().lower()
+    if mode not in ('chat', 'diagnose', 'discuss', 'unify'):
+        mode = 'chat'
+
+    default_questions = {
+        'diagnose': '請診斷目前列出或選中段落的翻譯與質量異常原因，並指出該優先重譯、修辭還是微調術語。',
+        'discuss': '請針對目前選中的段落檢查語氣、信達雅與稱謂準確性，若可微調請提供精準修訂建議。',
+        'unify': '請檢查目前段落中的人名、稱謂、人稱代詞與專有名詞是否一致，並給出統一修訂建議。',
+    }
+    question = str(data.get('question') or data.get('message') or '').strip() or default_questions.get(mode, '')
+    if not question:
+        return jsonify({'status': 'error', 'error': '請輸入想詢問 AI 校對助手的內容'}), 400
+
+    output_language = normalize_output_language(data.get('output_language') or data.get('target_lang') or 'zh-HK')
+    glossary = data.get('glossary')
+    if glossary is None and user_uid and db.check_project_ownership(task_id, user_uid) == 'ok':
+        glossary = db.to_translator_glossary(db.get_glossary(user_uid, task_id))
+    glossary = list(glossary or [])
+
+    with _get_report_persist_lock(task_id):
+        with open(report_path, 'r', encoding='utf-8-sig') as f:
+            report = json.load(f)
+        all_items = list(report.get('all_paragraphs') or report.get('items') or [])
+        by_idx = {p.get('index'): p for p in all_items if p.get('index') is not None}
+
+    overrides = data.get('overrides') or {}
+    raw_indices = data.get('indices')
+    target_indices = []
+    if isinstance(raw_indices, list) and raw_indices:
+        seen = set()
+        for raw_i in raw_indices:
+            try:
+                idx = int(raw_i)
+            except (TypeError, ValueError):
+                continue
+            if idx in by_idx and idx not in seen:
+                seen.add(idx)
+                target_indices.append(idx)
+    if not target_indices:
+        target_indices = [
+            p['index'] for p in all_items
+            if p.get('index') is not None and not p.get('dismissed') and (p.get('issues') or float(p.get('confidence', 1.0)) < 0.8)
+        ][:15]
+    if not target_indices:
+        target_indices = [p['index'] for p in all_items[:12] if p.get('index') is not None]
+
+    target_indices = target_indices[:24]
+    pos_by_idx = {p.get('index'): pos for pos, p in enumerate(all_items) if p.get('index') is not None}
+
+    seg_lines = []
+    item_map = {}
+    for idx in target_indices:
+        p = by_idx.get(idx)
+        if not p:
+            continue
+        src = str(p.get('original') or p.get('source_text') or '')
+        dst = str(overrides.get(str(idx)) if str(idx) in overrides else (p.get('translated_text') or p.get('text') or ''))
+        item_map[idx] = ReviewItem(segment_id=str(idx), src=src, dst=dst)
+        issues = ', '.join(str(x) for x in (p.get('issues') or [])) or '無標記異常'
+        pos = pos_by_idx.get(idx)
+        prev_hint = ''
+        if pos is not None and pos > 0:
+            prev_p = all_items[pos - 1]
+            prev_hint = str(prev_p.get('translated_text') or prev_p.get('text') or '')[:120]
+        seg_lines.append(
+            f"[段落 #{idx}] 問題標記: {issues}\n"
+            + (f"上文譯文: {prev_hint}\n" if prev_hint else '')
+            + f"原文: {src}\n"
+            + f"目前譯文: {dst}"
+        )
+
+    glossary_lines = [
+        f"- {g.get('src') or g.get('source_term')} => {g.get('dst') or g.get('target_term')} ({g.get('category') or g.get('info') or ''})"
+        for g in glossary[:60]
+        if (g.get('src') or g.get('source_term')) and (g.get('dst') or g.get('target_term'))
+    ]
+
+    lang_label = {
+        'zh-HK': '繁體中文（香港書面語風格）',
+        'zh-TW': '繁體中文（台灣繁體風格）',
+        'zh-CN': '簡體中文',
+    }.get(output_language, '繁體中文（香港書面語風格）')
+
+    system_prompt = (
+        f'你是專業小說翻譯校對助手，請以{lang_label}協助譯者分析與修訂問題段落。\n'
+        '請僅輸出合法 JSON 物件，格式如下：\n'
+        '{\n'
+        '  "reply": "簡明精準的分析或回答（繁體中文）",\n'
+        '  "proposals": [\n'
+        '    {\n'
+        '      "segment_id": "段落數字ID",\n'
+        '      "old": "必須從目前譯文一字不差擷取的待修改片段；若整句重寫請填完整目前譯文或留空",\n'
+        '      "new": "修改後的譯文片段或整句",\n'
+        '      "issue": "style|glossary|name|omission|grammar|punct",\n'
+        '      "reason": "簡短修改理由"\n'
+        '    }\n'
+        '  ]\n'
+        '}\n'
+        '若僅需說明不需改字，proposals 請回傳 []；切勿捏造未提供的段落 ID。'
+    )
+    user_prompt = (
+        f"## 相關術語表\n" + ('\n'.join(glossary_lines) or '（無）') + "\n\n"
+        f"## 校對段落\n" + ('\n\n'.join(seg_lines) or '（無選定段落）') + "\n\n"
+        f"## 譯者提問\n{question}"
+    )
+
+    messages = [{'role': 'system', 'content': system_prompt}]
+    for turn in (data.get('history') or [])[-6:]:
+        if not isinstance(turn, dict):
+            continue
+        r = str(turn.get('role') or '').strip().lower()
+        c = str(turn.get('content') or '').strip()
+        if r in ('user', 'assistant') and c:
+            messages.append({'role': r, 'content': c[:1500]})
+    messages.append({'role': 'user', 'content': user_prompt})
+
+    try:
+        client = _build_openai_client(api_key, base_url, max_concurrency=1, timeout=75.0)
+        resp = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=0.25,
+            max_tokens=2000,
+        )
+        raw_content = str(resp.choices[0].message.content or '') if getattr(resp, 'choices', None) else ''
+        usage_obj = getattr(resp, 'usage', None)
+        usage = {
+            'prompt_tokens': int(getattr(usage_obj, 'prompt_tokens', 0) or 0) if usage_obj else 0,
+            'completion_tokens': int(getattr(usage_obj, 'completion_tokens', 0) or 0) if usage_obj else 0,
+            'total_tokens': int(getattr(usage_obj, 'total_tokens', 0) or 0) if usage_obj else 0,
+        }
+    except Exception as exc:
+        f_type, f_label = classify_failure_type('', str(exc))
+        return jsonify({
+            'status': 'error',
+            'error': str(exc),
+            'failure_type': f_type,
+            'failure_label': f_label,
+        }), 500
+
+    cleaned = _strip_code_fences(raw_content)
+    parsed = None
+    try:
+        parsed = json.loads(cleaned)
+    except Exception:
+        s_pos = cleaned.find('{')
+        e_pos = cleaned.rfind('}')
+        if s_pos != -1 and e_pos > s_pos:
+            try:
+                parsed = json.loads(cleaned[s_pos:e_pos + 1])
+            except Exception:
+                parsed = None
+
+    if not isinstance(parsed, dict):
+        return jsonify({
+            'status': 'success',
+            'reply': raw_content.strip(),
+            'suggestions': [],
+            'rejected': [],
+            'usage': usage,
+        })
+
+    reply_text = str(parsed.get('reply') or parsed.get('reply_markdown') or '').strip()
+    source_lang = (ctx.get('project') or {}).get('source_lang', 'ko')
+
+    suggestions = []
+    rejected = []
+    for raw_p in (parsed.get('proposals') or []):
+        if not isinstance(raw_p, dict):
+            continue
+        try:
+            seg_idx = int(str(raw_p.get('segment_id') if raw_p.get('segment_id') is not None else raw_p.get('index')))
+        except (TypeError, ValueError):
+            continue
+        item = item_map.get(seg_idx)
+        if not item:
+            continue
+        old_frag = str(raw_p.get('old') or '')
+        new_frag = str(raw_p.get('new') or '')
+        if not new_frag.strip():
+            continue
+        if not old_frag or old_frag == item.dst:
+            sugg_dst = new_frag
+        elif old_frag in item.dst:
+            sugg_dst = apply_fragment(item.dst, old_frag, new_frag)
+        else:
+            rejected.append({
+                'index': seg_idx,
+                'segment_id': str(seg_idx),
+                'original_dst': item.dst,
+                'suggested_dst': new_frag,
+                'reason': str(raw_p.get('reason') or ''),
+                'accepted': False,
+                'failed': ['fragment_not_found'],
+            })
+            continue
+
+        proposal = ReviewProposal(
+            segment_id=str(seg_idx),
+            dst=sugg_dst,
+            issue=str(raw_p.get('issue') or 'style'),
+            reason=str(raw_p.get('reason') or 'AI 校對助手修訂建議'),
+        )
+        gated = gate_proposal(
+            proposal,
+            item,
+            glossary=glossary,
+            source_lang=source_lang,
+            target_lang=output_language,
+        )
+        if gated is None:
+            continue
+        gated['index'] = seg_idx
+        if gated.get('accepted'):
+            suggestions.append(gated)
+        else:
+            rejected.append(gated)
+
+    if suggestions:
+        with _get_report_persist_lock(task_id):
+            with open(report_path, 'r', encoding='utf-8-sig') as f:
+                report = json.load(f)
+            ai_map = dict(report.get('ai_suggestions') or {})
+            for s in suggestions:
+                ai_map[str(s['index'])] = s
+            report['ai_suggestions'] = ai_map
+            _atomic_write_json(report_path, report)
+
+    return jsonify({
+        'status': 'success',
+        'reply': reply_text,
+        'suggestions': suggestions,
+        'rejected': rejected,
+        'usage': usage,
     })
 
 

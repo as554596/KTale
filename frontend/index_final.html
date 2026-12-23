@@ -41,6 +41,10 @@
                     <span class="nav-step">05</span>
                     <span>校對與匯出</span>
                 </div>
+                <div class="nav-item" onclick="navigateTo('assistant')">
+                    <span class="nav-step">AI</span>
+                    <span>閱讀與改名助手</span>
+                </div>
                 <div class="nav-item" onclick="navigateTo('prompts')">
                     <span class="nav-step">06</span>
                     <span>提示詞庫</span>
@@ -101,6 +105,7 @@
                 <span class="workflow-pill" data-step="glossary-extract" onclick="navigateTo('glossary-extract')">3. 術語表</span>
                 <span class="workflow-pill" data-step="translate" onclick="navigateTo('translate')">4. 即時進度</span>
                 <span class="workflow-pill" data-step="quality-check" onclick="navigateTo('quality-check')">5. 校對與匯出</span>
+                <span class="workflow-pill" data-step="assistant" onclick="navigateTo('assistant')">AI 閱讀助手</span>
             </div>
 
             <!-- Files & Saved Projects Page -->
@@ -770,6 +775,62 @@
             </div>
 
             <!-- Prompt Library Page -->
+            <!-- AI Reading, Character Relation Graph & Rename Assistant Page -->
+            <div class="page" id="page-assistant">
+                <div class="card">
+                    <div class="card-header-row">
+                        <div>
+                            <div class="card-title" style="margin:0;">AI 閱讀・角色關係與改名討論助手</div>
+                            <div class="card-subtitle" style="margin:4px 0 0;">跨卷梳理角色關係網、追蹤稱謂變化，並產出改名建議卡直接套用至術語表或 0 Token 全文替換</div>
+                        </div>
+                        <div style="display:flex;gap:8px;align-items:center;">
+                            <span class="badge badge-processing" id="assistantSelectedVolBadge">已選 0 卷</span>
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="clearAssistantSession()">清空對話</button>
+                        </div>
+                    </div>
+                    <div id="assistantScopePicker" class="assistant-scope-picker"></div>
+                    <div class="assistant-quick-actions">
+                        <button type="button" class="btn btn-primary btn-sm" onclick="sendAssistantPrompt('relations')">整理角色關係圖</button>
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="sendAssistantPrompt('evolution')">追蹤跨卷稱謂變化</button>
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="sendAssistantPrompt('rename_audit')">檢查不一致／產出改名建議卡</button>
+                    </div>
+                </div>
+
+                <div class="assistant-main-grid">
+                    <div class="card assistant-chat-card">
+                        <div class="card-title" style="margin-bottom:10px;">閱讀討論對話</div>
+                        <div class="assistant-chat-messages" id="assistantChatMessages">
+                            <div class="assistant-empty-hint">選擇上方單卷或多卷合集後，可點擊「整理角色關係圖」、「追蹤跨卷稱謂變化」或直接發問。</div>
+                        </div>
+                        <div class="assistant-chat-input-row">
+                            <textarea class="form-input" id="assistantChatInput" rows="2" placeholder="追問劇情、角色關係、前面幾卷稱謂變化，或直接要求「把某某改名為……」"></textarea>
+                            <button type="button" class="btn btn-primary" id="assistantSendBtn" onclick="sendAssistantPrompt('chat')">發送討論</button>
+                        </div>
+                    </div>
+
+                    <div class="card assistant-proposals-card">
+                        <div class="card-title" style="margin-bottom:10px;">改名建議卡（一鍵套用）</div>
+                        <div id="assistantProposalsPanel">
+                            <div class="assistant-sub-empty">尚無改名建議卡。您可以直接要求改名或點擊「檢查不一致／產出改名建議卡」。</div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-title" style="margin-bottom:10px;">角色關係圖</div>
+                    <div id="assistantRelationsPanel">
+                        <div class="assistant-sub-empty">尚無角色關係圖資料，點擊「整理角色關係圖」即可生成。</div>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-title" style="margin-bottom:10px;">角色跨卷稱謂演變</div>
+                    <div id="assistantEvolutionPanel">
+                        <div class="assistant-sub-empty">尚無跨卷稱謂變化資料，點擊「追蹤跨卷稱謂變化」即可整理。</div>
+                    </div>
+                </div>
+            </div>
+
             <div class="page" id="page-prompts">
                 <div class="card" id="promptEditorCard">
                     <div class="card-header-row">
@@ -1154,6 +1215,7 @@
     <script src="/js/projects_and_files.js"></script>
     <script src="/js/glossary_stage.js"></script>
     <script src="/js/translate_stage.js"></script>
+    <script src="/js/assistant.js"></script>
     <script src="/js/settings_and_prompts.js"></script>
 </body>
 </html>

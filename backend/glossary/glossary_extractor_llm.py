@@ -336,7 +336,23 @@ class GlossaryExtractor:
         effective_custom = str(effective_custom or "").strip()
 
         if effective_custom:
-            style_section = f"【術語提取風格與選詞指示（Style & Content Layer）】\n{effective_custom}"
+            style_section = f"【術語提取風格與分類規則（完全依此執行，優先於系統預設）】\n{effective_custom}"
+            protocol_section = f"""【強制輸出協議（不可覆蓋）】
+請嚴格返回 JSON 陣列格式的術語列表，每個術語包含：
+- src: 原文術語
+- dst: {effective_target_label}翻譯（人名／固定專有名詞保持一致譯法；若同一多義術語依不同語境存在 >1 個合理譯法，可用半形斜線 / 分隔列出，例如「公司內部/男子」或「魔法師/術士」，讓翻譯階段依前後文自行擇一）
+- info: 分類（**完全依照上方使用者自定義提示詞定義的分類名稱與規則填寫**，切勿擅自改成未指定的固定分類或強迫拆分性別）
+
+格式範例（`info` 值請完全依上方提示詞決定）：
+[
+  {{"src": "노아", "dst": "諾亞", "info": "<依上方提示詞填寫分類>"}},
+  {{"src": "드래곤 길드", "dst": "龍之公會", "info": "<依上方提示詞填寫分類>"}}
+]
+
+重要：
+- 嚴格遵守上方自定義提示詞對提取範圍與 `info` 分類名稱的定義
+- 若多義詞有超過一個譯法，可用 `/` 分隔寫在 `dst` 內；單義詞與固定人名保持單一譯名
+- 只返回合法的 JSON 陣列，不要 Markdown 表格或其他說明文字"""
         else:
             style_section = """提取規則：
 1. **人名**：所有角色名字（請判斷性別：男性人名/女性人名/性別不明）
@@ -350,14 +366,7 @@ class GlossaryExtractor:
 - 動詞（去、看、說等）
 - 形容詞（大、小、美麗等）
 - 代詞（我、你、他等）"""
-
-        return f"""請從使用者提供的{source_lang}文本中提取需要翻譯的術語，並提供{effective_target_label}翻譯。
-
-{guidance_section}
-
-{style_section}
-
-【強制輸出協議（不可覆蓋）】
+            protocol_section = f"""【強制輸出協議（不可覆蓋）】
 請嚴格返回 JSON 陣列格式的術語列表，每個術語包含：
 - src: 原文術語
 - dst: {effective_target_label}翻譯（人名保持音譯；若同一非人名術語依不同語境確實存在 >1 個合理譯法，請以半形斜線 / 分隔列出，例如「公司內部/男子」或「魔法師/術士」，讓翻譯階段依前後文自行擇一）
@@ -377,6 +386,14 @@ class GlossaryExtractor:
 - 如果完全無法判斷性別，標註為「性別不明」
 - 若多義詞有超過一個譯法，務必用 `/` 分隔寫在 `dst` 內；單義詞與人名保持單一譯名
 - 只返回合法的 JSON 陣列，不要 Markdown 表格或其他說明文字"""
+
+        return f"""請從使用者提供的{source_lang}文本中提取需要翻譯的術語，並提供{effective_target_label}翻譯。
+
+{guidance_section}
+
+{style_section}
+
+{protocol_section}"""
 
     def build_extract_user_prompt(self, text_chunk, known_terms=None):
         """Build dynamic per-batch user prompt containing optional known terms + chunk text."""
@@ -469,7 +486,8 @@ class GlossaryExtractor:
                     resp = getattr(e, "response", None)
                     code = getattr(resp, "status_code", None)
                 msg_l = str(e).lower()
-                is_retryable = (
+                is_all_keys_dead = type(e).__name__ == "AllKeysFailedError"
+                is_retryable = (not is_all_keys_dead) and (
                     (isinstance(code, int) and (code == 429 or 500 <= code < 600))
                     or any(tok in msg_l for tok in ("429", "rate limit", "too many requests", "timeout", "timed out", "connection", "502", "503", "504"))
                 )
@@ -642,7 +660,14 @@ def extract_glossary_with_llm(file_paths, api_key, base_url, model, callback=Non
                 nodes = parser.extract_text_from_epub(filepath)
                 print(f"Extracted {len(nodes)} nodes from EPUB")
 
-                chunks = [node['text'] for node in nodes if node['text'].strip()]
+                try:
+                    from prefilter import is_translation_skippable
+                except ImportError:
+                    from quality.prefilter import is_translation_skippable
+                chunks = [
+                    node['text'] for node in nodes
+                    if node['text'].strip() and not is_translation_skippable(node['text'])
+                ]
                 print(f"Got {len(chunks)} text chunks from nodes")
 
                 total_chars = sum(len(c) for c in chunks)
@@ -662,7 +687,14 @@ def extract_glossary_with_llm(file_paths, api_key, base_url, model, callback=Non
                 paragraphs = translator.extract_paragraphs(filepath)
                 print(f"Extracted {len(paragraphs)} paragraphs from TXT")
 
-                chunks = [p['text'] for p in paragraphs if p['text'].strip()]
+                try:
+                    from prefilter import is_translation_skippable
+                except ImportError:
+                    from quality.prefilter import is_translation_skippable
+                chunks = [
+                    p['text'] for p in paragraphs
+                    if p['text'].strip() and not is_translation_skippable(p['text'])
+                ]
                 print(f"Got {len(chunks)} text chunks")
 
                 all_text_chunks.extend(chunks)

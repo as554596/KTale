@@ -1268,3 +1268,142 @@ input, select, textarea, button {
         grid-template-columns: 1fr;
     }
 }
+
+/* AI Proofreading Assistant Drawer */
+.qc-ai-assist-drawer {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+    border-left: 4px solid var(--accent-primary);
+    border-radius: 8px;
+    padding: 14px 18px;
+    margin-bottom: 16px;
+}
+
+.qc-ai-assist-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    margin-bottom: 10px;
+}
+
+.qc-ai-assist-title {
+    font-family: var(--font-serif);
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--text-ink);
+}
+
+.qc-ai-assist-subtitle {
+    font-size: 12.5px;
+    color: var(--text-muted);
+    margin-top: 2px;
+}
+
+.qc-ai-assist-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+
+.qc-ai-assist-messages {
+    max-height: 300px;
+    overflow-y: auto;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+    border-radius: 6px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-bottom: 10px;
+}
+
+.qc-ai-assist-empty {
+    font-size: 13px;
+    color: var(--text-muted);
+    line-height: 1.55;
+}
+
+.qc-ai-assist-turn {
+    padding: 9px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--border-hairline);
+    font-size: 13px;
+    line-height: 1.6;
+}
+
+.qc-ai-assist-turn.user {
+    background: var(--accent-sage-bg);
+    border-color: var(--accent-primary);
+    align-self: flex-end;
+    max-width: 92%;
+}
+
+.qc-ai-assist-turn.assistant {
+    background: var(--bg-surface);
+    align-self: flex-start;
+    max-width: 98%;
+}
+
+.qc-ai-assist-role {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    margin-bottom: 3px;
+}
+
+.qc-ai-assist-sugg-list {
+    margin-top: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.qc-ai-assist-sugg-card {
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 12.5px;
+}
+
+.qc-ai-assist-sugg-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 4px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-muted);
+}
+
+.qc-ai-assist-sugg-diff {
+    margin-bottom: 6px;
+    line-height: 1.55;
+}
+
+.qc-ai-assist-sugg-diff .old {
+    color: var(--accent-danger);
+    text-decoration: line-through;
+    display: block;
+}
+
+.qc-ai-assist-sugg-diff .new {
+    color: var(--accent-primary);
+    font-weight: 600;
+    display: block;
+}
+
+.qc-ai-assist-input-row {
+    display: flex;
+    gap: 8px;
+    align-items: flex-end;
+}
+
+.qc-ai-assist-input-row textarea {
+    flex: 1;
+    resize: vertical;
+}

@@ -432,7 +432,11 @@ def compute_report_summary_and_chapters(items: List[Dict]) -> Tuple[Dict, List[D
             continue
 
         raw_conf = item.get("confidence", 1.0)
-        conf = round(raw_conf / 100.0, 2) if raw_conf and raw_conf > 1.0 else float(raw_conf if raw_conf is not None else 1.0)
+        try:
+            conf_num = float(raw_conf if raw_conf not in (None, "") else 1.0)
+        except (TypeError, ValueError):
+            conf_num = 1.0
+        conf = round(conf_num / 100.0, 2) if conf_num > 1.0 else conf_num
         issue_types = list(item.get("issue_types") or [])
         issues = list(item.get("issues") or [])
         src_text = item.get("source_text") if item.get("source_text") is not None else item.get("original", "")

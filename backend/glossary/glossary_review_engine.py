@@ -390,9 +390,10 @@ class GlossaryReviewEngine:
     def _build_system_prompt(self, output_language: Optional[str] = None, round_num: int = 1) -> str:
         """Build static per-job system prompt containing all rules & JSON protocol for Context Cache."""
         lang = normalize_output_language(output_language or self.output_language)
+        has_custom = bool(self.custom_prompt and str(self.custom_prompt).strip())
         custom_section = ""
-        if self.custom_prompt and str(self.custom_prompt).strip():
-            custom_section = f"\n\n額外校對指示（風格與內容層）：\n{str(self.custom_prompt).strip()}"
+        if has_custom:
+            custom_section = f"\n\n【使用者自定義校對與分類規則（最高優先，分類完全依此決定）】\n{str(self.custom_prompt).strip()}"
 
         if lang == 'simplified':
             base = (
@@ -426,21 +427,39 @@ class GlossaryReviewEngine:
             )
 
         if round_num == 1:
-            rules = (
-                "\n審查規則：\n"
-                "- 結合語境判斷是否為慣用語／俗語、角色性別（男性人名／女性人名／性別不明）與上下級關係。\n"
-                "- 同批已聚類相關職稱、姓氏、組織前綴，須確保譯名與英文縮寫空格 100% 統一。\n"
-                "- 血緣手足偵測（僅限兄弟姊妹）：僅當 `contexts` 明確出現血緣線索（`여동생`、`남동생`、`동생`、`친형`、`친오빠`、`친누나`、`친언니`、`쌍둥이` 等）時於 `sibling_note` 填寫精簡無括號中文（例：`有妹妹：姜潤`）；性別誤判時須同步修改 `category` 並設 action 為 `modify`。\n"
-                "- 權重等級（tier）：`S`（出現於背景設定）與 `A`（高頻詞 ≥5）屬核心設定，優先保留並嚴格統一；`C`（低頻詞 <5）僅在明顯誤譯或確屬普通詞彙時謹慎修訂或標記 `drop`。"
-            )
-            cat_hint = "建議分類（僅有變更時填寫）"
+            if has_custom:
+                rules = (
+                    "\n審查規則：\n"
+                    "- 分類（category）與校對原則**完全依照下方自定義提示詞決定**；若無要求修改分類，保留原有 `category` 不擅自改寫。\n"
+                    "- 同批已聚類相關職稱、姓氏、組織前綴，須確保譯名與英文縮寫空格 100% 統一。\n"
+                    "- 血緣手足偵測（僅限兄弟姊妹）：僅當 `contexts` 明確出現血緣線索（`여동생`、`남동생`、`동생`、`친형`、`친오빠`、`친누나`、`친언니`、`쌍둥이` 等）時於 `sibling_note` 填寫精簡無括號中文（例：`有妹妹：姜潤`）。\n"
+                    "- 權重等級（tier）：`S`（出現於背景設定）與 `A`（高頻詞 ≥5）屬核心設定，優先保留並嚴格統一；`C`（低頻詞 <5）僅在明顯誤譯或確屬普通詞彙時謹慎修訂或標記 `drop`。"
+                )
+                cat_hint = "建議分類（依自定義提示詞決定，無變更則留空或保留原值）"
+            else:
+                rules = (
+                    "\n審查規則：\n"
+                    "- 結合語境判斷是否為慣用語／俗語、角色性別（男性人名／女性人名／性別不明）與上下級關係。\n"
+                    "- 同批已聚類相關職稱、姓氏、組織前綴，須確保譯名與英文縮寫空格 100% 統一。\n"
+                    "- 血緣手足偵測（僅限兄弟姊妹）：僅當 `contexts` 明確出現血緣線索（`여동생`、`남동생`、`동생`、`친형`、`친오빠`、`친누나`、`친언니`、`쌍둥이` 等）時於 `sibling_note` 填寫精簡無括號中文（例：`有妹妹：姜潤`）；性別誤判時須同步修改 `category` 並設 action 為 `modify`。\n"
+                    "- 權重等級（tier）：`S`（出現於背景設定）與 `A`（高頻詞 ≥5）屬核心設定，優先保留並嚴格統一；`C`（低頻詞 <5）僅在明顯誤譯或確屬普通詞彙時謹慎修訂或標記 `drop`。"
+                )
+                cat_hint = "建議分類（僅有變更時填寫）"
         else:
-            rules = (
-                "\n一致性審查規則（第 2 輪）：\n"
-                "- 性別判斷必須明確標註（男性人名／女性人名）；相似發音或家族成員保持譯名風格一致。\n"
-                "- 僅當 `contexts` 明確提及血緣兄弟姊妹時填寫無括號 `sibling_note`。"
-            )
-            cat_hint = "建議分類（必須包含性別）"
+            if has_custom:
+                rules = (
+                    "\n一致性審查規則（第 2 輪）：\n"
+                    "- 分類（category）完全依照自定義提示詞決定，不強制改為固定性別分類；相似發音或家族成員保持譯名風格一致。\n"
+                    "- 僅當 `contexts` 明確提及血緣兄弟姊妹時填寫無括號 `sibling_note`。"
+                )
+                cat_hint = "建議分類（依自定義提示詞決定，無變更則留空或保留原值）"
+            else:
+                rules = (
+                    "\n一致性審查規則（第 2 輪）：\n"
+                    "- 性別判斷必須明確標註（男性人名／女性人名）；相似發音或家族成員保持譯名風格一致。\n"
+                    "- 僅當 `contexts` 明確提及血緣兄弟姊妹時填寫無括號 `sibling_note`。"
+                )
+                cat_hint = "建議分類（必須包含性別）"
 
         protocol = (
             "\n\n【強制輸出協議（不可覆蓋）】\n"
@@ -672,11 +691,12 @@ class GlossaryReviewEngine:
             r'人名|男性|女性|性別|角色|人物|組織|團體|機構|公司|品牌|場所|地名|地點|地區|稱號|職稱|職業|專有名詞|神祇|傳說|인물|조직|장소|지명'
         )
 
+        has_custom = bool(self.custom_prompt and str(self.custom_prompt).strip())
         entities = []
         other_terms = []
         for t in glossary:
             cat = str(t.get('category') or t.get('info') or '').strip()
-            if t.get('review_action') != 'drop' and named_entity_re.search(cat):
+            if t.get('review_action') != 'drop' and (has_custom or named_entity_re.search(cat)):
                 entities.append(t)
             else:
                 other_terms.append(t)
@@ -873,7 +893,8 @@ class GlossaryReviewEngine:
                 raise ValueError("Empty or unparseable review response")
             except Exception as e:
                 last_err = e
-                is_retryable = self._is_retryable_review_exc(e) or isinstance(e, ValueError)
+                is_all_keys_dead = type(e).__name__ == 'AllKeysFailedError'
+                is_retryable = (not is_all_keys_dead) and (self._is_retryable_review_exc(e) or isinstance(e, ValueError))
                 if is_retryable and attempt < max_retries:
                     wait_s = min(30.0, (2 ** attempt) * 0.5 + random.uniform(0.05, 0.5))
                     deadline = time.monotonic() + wait_s

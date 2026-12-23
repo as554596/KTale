@@ -805,7 +805,10 @@ def review_glossary():
             source_files = [saved_path]
 
     api_key, base_url, model = _resolve_llm_config(data, user_uid=user_uid, role='review')
-    custom_prompt = _resolve_prompt(data, user_uid=user_uid, category='glossary')
+    custom_prompt = (
+        _resolve_prompt(data, user_uid=user_uid, category='quality')
+        or _resolve_prompt(data, user_uid=user_uid, category='glossary')
+    )
     novel_background = data.get('novel_background', '')
     output_language = normalize_output_language(data.get('output_language', 'zh-HK'))
     concurrency = _parse_pos_int(data.get('concurrency', data.get('max_workers')), 1)
