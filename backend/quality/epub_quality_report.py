@@ -10,7 +10,7 @@ import unicodedata
 import defusedxml.ElementTree as ET
 import zipfile
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 from bs4 import BeautifulSoup, Comment, Doctype, NavigableString, ProcessingInstruction
 
