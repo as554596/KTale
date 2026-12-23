@@ -7,7 +7,8 @@ Never deletes, drops, or merges away any Korean source entry.
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+import threading
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 try:
     from traditional_converter import (
@@ -832,6 +833,8 @@ def unify_related_names(
     chunk_size: int = 30,
     concurrency: int = 1,
     batch_size: Optional[int] = None,
+    progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     """
     Cluster related terms locally and run one-shot AI verification & unification per <=chunk_size clusters.
@@ -869,6 +872,21 @@ def unify_related_names(
         workers = 1
 
     cluster_chunks = [clusters[start:start + batch_limit] for start in range(0, len(clusters), batch_limit)]
+    total_clusters = len(clusters)
+    total_batches = len(cluster_chunks)
+
+    if progress_callback:
+        try:
+            progress_callback({
+                'current_clusters': 0,
+                'total_clusters': total_clusters,
+                'current_batches': 0,
+                'total_batches': total_batches,
+                'percent': 0,
+                'message': f'開始分析 {total_clusters} 組關聯詞群（共 {total_batches} 批）...',
+            })
+        except Exception:
+            pass
 
     def _run_chunk(chunk):
         payload = [
@@ -931,15 +949,46 @@ def unify_related_names(
         return _parse_proposals_json(raw_content)
 
     chunk_parsed_lists: List[List[Dict[str, Any]]] = [[] for _ in cluster_chunks]
+    done_clusters = 0
+    done_batches = 0
+    prog_lock = threading.Lock()
+
+    def _report_batch_done(batch_len: int) -> None:
+        nonlocal done_clusters, done_batches
+        if not progress_callback:
+            return
+        with prog_lock:
+            done_clusters = min(total_clusters, done_clusters + batch_len)
+            done_batches = min(total_batches, done_batches + 1)
+            pct = int(round((done_clusters / max(1, total_clusters)) * 100))
+            snapshot = {
+                'current_clusters': done_clusters,
+                'total_clusters': total_clusters,
+                'current_batches': done_batches,
+                'total_batches': total_batches,
+                'percent': pct,
+                'message': f'已檢查關聯詞群 {done_clusters} / {total_clusters} 組（第 {done_batches} / {total_batches} 批）...',
+            }
+        try:
+            progress_callback(snapshot)
+        except Exception:
+            pass
+
     if workers > 1 and len(cluster_chunks) > 1:
         with ThreadPoolExecutor(max_workers=min(workers, len(cluster_chunks))) as pool:
-            futs = {pool.submit(_run_chunk, ch): idx for idx, ch in enumerate(cluster_chunks)}
+            futs = {pool.submit(_run_chunk, ch): (idx, len(ch)) for idx, ch in enumerate(cluster_chunks)}
             for fut in as_completed(futs):
-                idx = futs[fut]
+                idx, ch_len = futs[fut]
+                if should_stop and should_stop():
+                    continue
                 chunk_parsed_lists[idx] = fut.result()
+                _report_batch_done(ch_len)
     else:
         for idx, ch in enumerate(cluster_chunks):
+            if should_stop and should_stop():
+                break
             chunk_parsed_lists[idx] = _run_chunk(ch)
+            _report_batch_done(len(ch))
 
     all_proposals: List[Dict[str, Any]] = []
     seen_proposed_sources: Set[str] = set()

@@ -489,6 +489,36 @@ function handleGlossaryJsonUpload(event) {
 
 
 
+function getReviewUnifyMode() {
+    const sel = document.getElementById('reviewUnifyModeSelect');
+    const saved = localStorage.getItem('ktale_review_unify_mode');
+    const raw = (sel && sel.value) || saved || 'review';
+    return ['review', 'auto', 'off'].includes(raw) ? raw : 'review';
+}
+
+function syncReviewUnifyModeUI() {
+    const sel = document.getElementById('reviewUnifyModeSelect');
+    const mode = getReviewUnifyMode();
+    if (sel && sel.value !== mode) sel.value = mode;
+    const btn = document.getElementById('btnReview');
+    const span = btn ? btn.querySelector('span') : null;
+    if (span && (!state.stoppedTasks || !state.stoppedTasks.review)) {
+        if (mode === 'auto') span.textContent = '開始批次校對（自動統一關聯譯名）';
+        else if (mode === 'review') span.textContent = '開始批次校對（檢視關聯譯名建議）';
+        else span.textContent = '開始批次校對';
+    }
+}
+
+function onReviewUnifyModeChange(val) {
+    const mode = ['review', 'auto', 'off'].includes(val) ? val : 'review';
+    localStorage.setItem('ktale_review_unify_mode', mode);
+    syncReviewUnifyModeUI();
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    syncReviewUnifyModeUI();
+});
+
 async function reviewGlossary(options = {}) {
     const onlyNew = Boolean(options && options.onlyNew);
     const settings = loadSettings();
@@ -566,7 +596,9 @@ async function reviewGlossary(options = {}) {
                 output_language: outputLanguage,
                 concurrency,
                 batch_size: batchSize,
-                only_new: onlyNew
+                only_new: onlyNew,
+                unify_mode: getReviewUnifyMode(),
+                auto_unify: getReviewUnifyMode() !== 'off'
             })
         });
 
@@ -677,6 +709,15 @@ async function pollReviewProgress(taskId, totalTerms) {
 
                     setGlossaryDirty(false);
                     syncGlossaryReviewState({ showResult: true });
+                    const revProposals = Array.isArray(reviewResult.unify_proposals) ? reviewResult.unify_proposals : [];
+                    if (revProposals.length > 0) {
+                        _unifyProposalsState = {
+                            clusterCount: reviewResult.unify_cluster_count || revProposals.length,
+                            proposals: revProposals,
+                            selectedIndices: new Set(revProposals.map((_, i) => i))
+                        };
+                        renderUnifyProposalsPanel();
+                    }
                     if (typeof updateStageFailurePanel === 'function') {
                         updateStageFailurePanel('review', { failedCount: failCnt, errorLogs: errLogs, taskId, askPrompt: failCnt > 0 });
                     }
@@ -1649,6 +1690,52 @@ function renderUnifyProposalsPanel() {
     `;
 }
 
+let _activeUnifyTaskId = null;
+let _unifyStopRequested = false;
+
+function _updateUnifyProgressUI({ percent = 0, current = 0, total = 0, message = '分析關聯譯名中...' } = {}) {
+    const box = document.getElementById('unifyProgress');
+    const bar = document.getElementById('unifyBar');
+    const pctEl = document.getElementById('unifyPercent');
+    const statusEl = document.getElementById('unifyStatus');
+    const metaEl = document.getElementById('unifyClusterMeta');
+    if (box) box.classList.remove('hidden');
+    const clamped = Math.max(0, Math.min(100, Number(percent) || 0));
+    if (bar) bar.style.width = `${clamped}%`;
+    if (pctEl) pctEl.textContent = `${clamped}%`;
+    if (statusEl) statusEl.textContent = message;
+    if (metaEl) metaEl.textContent = total > 0 ? `${current} / ${total} 組` : '準備中';
+}
+
+async function stopUnifyRelatedNames() {
+    _unifyStopRequested = true;
+    const stopBtn = document.getElementById('btnStopUnify');
+    if (stopBtn) stopBtn.disabled = true;
+    if (_activeUnifyTaskId) {
+        try {
+            await apiFetch(`/api/tasks/${encodeURIComponent(_activeUnifyTaskId)}/stop`, { method: 'POST' });
+        } catch (e) {
+            // ignore
+        }
+    }
+    showToast('正在停止關聯譯名分析...');
+}
+
+function _applyUnifyProposalsList(proposals) {
+    if (!Array.isArray(proposals) || proposals.length === 0) return 0;
+    let applied = 0;
+    proposals.forEach(prop => {
+        if (_applyProposalToGlossary(prop)) {
+            applied += 1;
+        }
+    });
+    if (applied > 0) {
+        setGlossaryDirty(true);
+        syncGlossaryReviewState({ showResult: true });
+    }
+    return applied;
+}
+
 async function runUnifyRelatedNames() {
     if (state.glossary.length < 2) {
         showToast('至少需要 2 個術語才能執行關聯譯名統一');
@@ -1661,11 +1748,19 @@ async function runUnifyRelatedNames() {
     }
 
     const btn = document.getElementById('btnUnifyNames');
+    const stopBtn = document.getElementById('btnStopUnify');
+    const progBox = document.getElementById('unifyProgress');
     const origText = btn ? btn.textContent : '統一關聯譯名';
+    const autoApply = Boolean(document.getElementById('unifyAutoApplyToggle')?.checked);
+    _unifyStopRequested = false;
+    _activeUnifyTaskId = null;
+
     if (btn) {
         btn.disabled = true;
         btn.textContent = '分析關聯譯名中...';
     }
+    if (stopBtn) stopBtn.disabled = false;
+    _updateUnifyProgressUI({ percent: 0, current: 0, total: 0, message: '正在分群並準備分析關聯譯名...' });
 
     try {
         const settings = loadSettings();
@@ -1684,6 +1779,7 @@ async function runUnifyRelatedNames() {
             headers: { 'Content-Type': 'application/json' },
             byokRole: 'review',
             body: JSON.stringify({
+                async: true,
                 glossary: state.glossary,
                 project_id: state.currentProjectId,
                 files: state.files.map(f => f.path || f.fileId).filter(Boolean),
@@ -1695,22 +1791,71 @@ async function runUnifyRelatedNames() {
                 concurrency
             })
         });
-        const data = await response.json();
-        if (!response.ok || !data.success) {
-            throw new Error(data.error || '統一關聯譯名分析失敗');
+        const startData = await response.json();
+        if (!response.ok || !startData.success) {
+            throw new Error(startData.error || '統一關聯譯名分析失敗');
         }
 
-        const proposals = Array.isArray(data.proposals) ? data.proposals : [];
-        _unifyProposalsState = {
-            clusterCount: data.cluster_count || 0,
-            proposals,
-            selectedIndices: new Set(proposals.map((_, i) => i))
-        };
-        renderUnifyProposalsPanel();
-        showToast(data.message || (proposals.length ? `找到 ${proposals.length} 筆可統一建議` : '所有關聯譯名皆已一致'));
+        let finalData = startData;
+        if (startData.status === 'processing' && startData.task_id) {
+            _activeUnifyTaskId = startData.task_id;
+            finalData = await new Promise((resolve, reject) => {
+                const timer = setInterval(async () => {
+                    try {
+                        const prResp = await apiFetch(`/api/progress/${encodeURIComponent(_activeUnifyTaskId)}`);
+                        const prData = await prResp.json();
+                        const p = prData.progress || {};
+                        if (prData.status === 'processing' || prData.status === 'running' || prData.status === 'stopping') {
+                            _updateUnifyProgressUI({
+                                percent: p.percent || 0,
+                                current: p.current || 0,
+                                total: p.total || 0,
+                                message: prData.status === 'stopping' ? '正在停止關聯譯名分析...' : (p.message || '分析關聯譯名中...')
+                            });
+                        } else if (prData.status === 'completed' || prData.status === 'stopped') {
+                            clearInterval(timer);
+                            resolve(prData.result || { cluster_count: p.total || 0, proposals: [], message: prData.status === 'stopped' ? '已停止關聯譯名分析' : '' });
+                        } else if (prData.status === 'error') {
+                            clearInterval(timer);
+                            reject(new Error(prData.error || '統一關聯譯名分析失敗'));
+                        }
+                    } catch (pollErr) {
+                        clearInterval(timer);
+                        reject(pollErr);
+                    }
+                }, 600);
+            });
+        }
+
+        const clusterCount = finalData.cluster_count || 0;
+        const proposals = Array.isArray(finalData.proposals) ? finalData.proposals : [];
+        _updateUnifyProgressUI({
+            percent: 100,
+            current: clusterCount,
+            total: clusterCount,
+            message: finalData.message || (proposals.length ? `分析完成：找到 ${proposals.length} 筆可統一建議` : '分析完成：所有關聯譯名皆已一致')
+        });
+
+        if (autoApply && proposals.length > 0 && !_unifyStopRequested) {
+            const appliedCount = _applyUnifyProposalsList(proposals);
+            closeUnifyProposalsPanel();
+            showToast(`已自動套用 ${appliedCount} 筆關聯譯名統一建議`);
+        } else {
+            _unifyProposalsState = {
+                clusterCount,
+                proposals,
+                selectedIndices: new Set(proposals.map((_, i) => i))
+            };
+            renderUnifyProposalsPanel();
+            showToast(finalData.message || (proposals.length ? `找到 ${proposals.length} 筆可統一建議，請檢視後套用` : '所有關聯譯名皆已一致'));
+        }
+        setTimeout(() => { if (progBox) progBox.classList.add('hidden'); }, 1800);
     } catch (error) {
+        if (progBox) progBox.classList.add('hidden');
         showToast('統一關聯譯名失敗: ' + error.message);
     } finally {
+        _activeUnifyTaskId = null;
+        if (stopBtn) stopBtn.disabled = false;
         if (btn) {
             btn.textContent = origText;
             btn.disabled = state.glossary.length < 2 || !hasAnyKeyForRole('review');

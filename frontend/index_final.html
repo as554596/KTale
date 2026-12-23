@@ -493,6 +493,15 @@
                         </div>
                     </div>
 
+                    <div class="form-group">
+                        <label class="form-label" for="reviewUnifyModeSelect">校對後關聯譯名統一方式</label>
+                        <select class="form-select" id="reviewUnifyModeSelect" onchange="onReviewUnifyModeChange(this.value)">
+                            <option value="review">列出建議供我手動確認（套用 / 略過）</option>
+                            <option value="auto">自動套用 AI 統一建議</option>
+                            <option value="off">僅校對詞條，不執行關聯譯名統一</option>
+                        </select>
+                    </div>
+
                     <div class="stage-action-row">
                         <button type="button" class="btn btn-primary hidden" id="btnResumeReview" onclick="resumeStageTask('review')">
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
@@ -548,9 +557,13 @@
                             <div class="card-title" style="margin:0;">校對與術語工作台 <span class="mono" id="reviewCountMeta" style="font-size:13px;color:var(--text-muted);font-weight:400;"></span></div>
                         </div>
                         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-                            <div style="display:inline-flex;align-items:center;gap:6px;">
+                            <div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
                                 <label for="unifyBatchSize" style="font-size:12px;color:var(--text-muted);white-space:nowrap;">詞群批次</label>
                                 <input type="number" class="form-input mono" id="unifyBatchSize" value="30" min="1" style="width:68px;padding:4px 8px;font-size:12px;" title="統一關聯譯名每批處理的關聯詞群數">
+                                <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--text-secondary);cursor:pointer;white-space:nowrap;" title="勾選後會直接自動套用所有關聯譯名建議；取消勾選則先列出建議供逐條套用或略過">
+                                    <input type="checkbox" id="unifyAutoApplyToggle">
+                                    <span>自動套用</span>
+                                </label>
                                 <button type="button" class="btn btn-secondary btn-sm" id="btnUnifyNames" onclick="runUnifyRelatedNames()" disabled>統一關聯譯名</button>
                             </div>
                             <button type="button" class="btn btn-secondary btn-sm hidden" id="btnApplyAllDrops" onclick="applyAllSuggestedDrops()">套用全部建議移除 (<span id="reviewDropCount">0</span>)</button>
@@ -565,6 +578,19 @@
                     </div>
 
                     <div class="glossary-summary-bar hidden" id="reviewSummaryBar"></div>
+                    <div class="hidden" id="unifyProgress" style="margin-bottom:14px;padding:12px 14px;background:var(--bg-canvas);border:1px solid var(--border-hairline);border-radius:6px;">
+                        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:6px;">
+                            <span id="unifyStatus" style="font-size:13px;font-weight:500;color:var(--text-ink);">正在分析關聯譯名...</span>
+                            <div style="display:flex;align-items:center;gap:8px;">
+                                <span class="mono" id="unifyClusterMeta" style="font-size:12px;color:var(--text-muted);">0 / 0 組</span>
+                                <span class="mono" id="unifyPercent" style="font-size:13px;font-weight:600;color:var(--accent-primary);">0%</span>
+                                <button type="button" class="btn btn-stop btn-sm" id="btnStopUnify" onclick="stopUnifyRelatedNames()">停止</button>
+                            </div>
+                        </div>
+                        <div class="progress">
+                            <div class="progress-bar" id="unifyBar" style="width:0%;"></div>
+                        </div>
+                    </div>
                     <div class="glossary-unify-panel hidden" id="unifyProposalsPanel"></div>
 
                     <div class="glossary-add-row">

@@ -508,4 +508,80 @@ def test_unify_clusters_regardless_of_category_and_workbench_bulk_category_ui(cl
     assert 'function renameGlossaryCategory' in gs_js
 
 
+def test_unify_progress_callback_and_review_mode_ui(client_db, monkeypatch):
+    import json as _json
+    import time as _time
+    from types import SimpleNamespace
+    import routes.glossary_bp as glossary_bp
+
+    events = []
+    fake_cli = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                create=lambda **kw: SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content=_json.dumps({
+                        'proposals': [{
+                            'cluster_id': 1,
+                            'source': '강현',
+                            'current_translation': '強賢',
+                            'suggested_translation': '姜賢',
+                            'canonical_source': '이강현',
+                            'reason': '與全名 이강현 一致',
+                        }]
+                    }, ensure_ascii=False)))]
+                )
+            )
+        )
+    )
+    res = unify_related_names(
+        [
+            {'src': '이강현', 'dst': '李姜賢', 'info': '人名'},
+            {'src': '강현', 'dst': '強賢', 'info': '人名'},
+        ],
+        client=fake_cli,
+        chunk_size=1,
+        progress_callback=lambda prog: events.append(prog),
+    )
+    assert len(events) >= 2
+    assert events[-1]['percent'] == 100
+    assert events[-1]['current_clusters'] == 1
+    assert res['proposals'][0]['suggested_translation'] == '姜賢'
+
+    # Test async progress endpoint + UI hooks
+    client, _ = client_db
+    monkeypatch.setattr(glossary_bp, '_build_openai_client', lambda *a, **kw: fake_cli)
+    r_async = client.post(
+        '/api/glossary/unify-names',
+        headers={'Authorization': 'Bearer token-unify-1', 'X-User-API-Key': 'sk-test'},
+        json={
+            'async': True,
+            'glossary': [
+                {'src': '이강현', 'dst': '李姜賢', 'info': '人名'},
+                {'src': '강현', 'dst': '強賢', 'info': '人名'},
+            ],
+        },
+    )
+    assert r_async.status_code == 200
+    adata = r_async.get_json()
+    assert adata['status'] == 'processing'
+    tid = adata['task_id']
+
+    final_prog = None
+    for _ in range(30):
+        pr = client.get(f'/api/progress/{tid}', headers={'Authorization': 'Bearer token-unify-1'}).get_json()
+        if pr.get('status') == 'completed':
+            final_prog = pr
+            break
+        _time.sleep(0.05)
+    assert final_prog is not None
+    assert final_prog['progress']['percent'] == 100
+    assert final_prog['result']['proposals'][0]['suggested_translation'] == '姜賢'
+
+    html = client.get('/').get_data(as_text=True)
+    assert 'id="reviewUnifyModeSelect"' in html
+    assert 'id="unifyAutoApplyToggle"' in html
+    assert 'id="unifyProgress"' in html
+
+
+
 

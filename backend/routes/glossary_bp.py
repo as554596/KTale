@@ -476,6 +476,7 @@ def _start_review_task(
     only_new=False,
     locked_indices=None,
     auto_unify=True,
+    unify_mode=None,
 ):
     """Launch or resume a glossary review task preserving batch checkpoints."""
     existing = tasks.get(task_id) if resume else None
@@ -504,6 +505,10 @@ def _start_review_task(
     prev_done = len(checkpoint.get('reviewed_indices', []))
     prev_total = checkpoint.get('total') or len(glossary)
 
+    norm_unify_mode = str(unify_mode or '').strip().lower()
+    if norm_unify_mode not in ('auto', 'review', 'off'):
+        norm_unify_mode = 'auto' if auto_unify else 'off'
+
     tasks[task_id] = {
         'stage': 'review',
         'user_uid': user_uid,
@@ -530,7 +535,8 @@ def _start_review_task(
             'source_files': list(source_files or []),
             'only_new': bool(only_new),
             'locked_indices': initial_locked,
-            'auto_unify': bool(auto_unify),
+            'auto_unify': norm_unify_mode != 'off',
+            'unify_mode': norm_unify_mode,
         },
         'checkpoint': checkpoint,
     }
@@ -625,34 +631,55 @@ def _start_review_task(
                             orig_locked['contexts'] = final_glossary[li]['contexts']
                         final_glossary[li] = orig_locked
 
-            # Automatically run related-term unification (names, titles, orgs, places) unless cancelled or disabled
-            if auto_unify and not cancel_event.is_set() and len(final_glossary) >= 2:
+            unify_proposals = []
+            unify_cluster_count = 0
+            # Run related-term unification (auto-apply OR return proposals for user review) unless cancelled or disabled
+            if norm_unify_mode != 'off' and not cancel_event.is_set() and len(final_glossary) >= 2:
                 try:
                     try:
                         from name_unifier import unify_related_names
                     except ImportError:
                         from glossary.name_unifier import unify_related_names
 
+                    def _unify_prog_cb(uprog):
+                        u_pct = int(uprog.get('percent') or 0)
+                        overall_pct = min(99, 88 + int(round(u_pct * 0.11)))
+                        tasks[task_id]['progress'] = {
+                            'current': len(enriched_glossary),
+                            'total': len(enriched_glossary),
+                            'percent': overall_pct,
+                            'message': uprog.get('message') or '正在分析關聯譯名（人名／稱謂／組織／地名）...',
+                        }
+
                     tasks[task_id]['progress'] = {
                         'current': len(enriched_glossary),
                         'total': len(enriched_glossary),
-                        'percent': 95,
-                        'message': '正在自動統一關聯譯名（人名／稱謂／組織／地名）...',
+                        'percent': 88,
+                        'message': '正在分析關聯譯名（人名／稱謂／組織／地名）...',
                     }
-                    unify_res = unify_related_names(
-                        final_glossary,
-                        client,
-                        model=model,
-                        output_language=norm_lang,
-                        concurrency=concurrency,
-                        batch_size=max(20, batch_size),
-                    )
-                    proposals_by_src = {
-                        str(p.get('source') or '').strip(): p
-                        for p in (unify_res.get('proposals') or [])
-                        if str(p.get('source') or '').strip() and str(p.get('suggested_translation') or '').strip()
+                    unify_sig = inspect.signature(unify_related_names).parameters
+                    unify_kw = {
+                        'model': model,
+                        'output_language': norm_lang,
+                        'concurrency': concurrency,
+                        'batch_size': max(20, batch_size),
                     }
-                    if proposals_by_src:
+                    if 'progress_callback' in unify_sig:
+                        unify_kw['progress_callback'] = _unify_prog_cb
+                    if 'should_stop' in unify_sig:
+                        unify_kw['should_stop'] = cancel_event.is_set
+
+                    unify_res = unify_related_names(final_glossary, client, **unify_kw)
+                    unify_cluster_count = int(unify_res.get('cluster_count') or 0)
+                    raw_props = list(unify_res.get('proposals') or [])
+                    if norm_unify_mode == 'review':
+                        unify_proposals = raw_props
+                    elif norm_unify_mode == 'auto' and raw_props:
+                        proposals_by_src = {
+                            str(p.get('source') or '').strip(): p
+                            for p in raw_props
+                            if str(p.get('source') or '').strip() and str(p.get('suggested_translation') or '').strip()
+                        }
                         for entry in final_glossary:
                             if bool(entry.get('approved')) and not bool(entry.get('is_new')):
                                 continue
@@ -745,6 +772,9 @@ def _start_review_task(
                 'kept_count': kept_count,
                 'modified_count': modified_count,
                 'drop_suggested_count': drop_suggested_count,
+                'unify_cluster_count': unify_cluster_count,
+                'unify_proposals': unify_proposals,
+                'unify_mode': norm_unify_mode,
                 'failed_count': failed_count,
                 'error_logs': error_logs,
             }
@@ -840,6 +870,7 @@ def review_glossary():
         only_new=bool(data.get('only_new', False)),
         locked_indices=data.get('locked_indices') or None,
         auto_unify=bool(data.get('auto_unify', True)),
+        unify_mode=data.get('unify_mode'),
     )
 
     return jsonify({'status': 'success', 'task_id': task_id})
@@ -1051,7 +1082,9 @@ def unify_glossary_names_route():
         err = 'API key required in guest mode' if not user_uid else '缺少必要參數或 API Key'
         return jsonify({'success': False, 'status': 'error', 'error': err}), 400
 
-    try:
+    async_mode = bool(data.get('async', False))
+
+    def _prepare_and_run(progress_cb=None, should_stop=None):
         try:
             from name_unifier import find_related_name_clusters, unify_related_names
         except ImportError:
@@ -1059,14 +1092,13 @@ def unify_glossary_names_route():
 
         clusters_preview = find_related_name_clusters(glossary)
         if not clusters_preview:
-            return jsonify({
+            return {
                 'success': True,
                 'cluster_count': 0,
                 'proposals': [],
                 'message': '未偵測到需要檢查的關聯詞群或撞名衝突',
-            })
+            }
 
-        # Enrich missing contexts (up to 5) for clustered terms when a saved project or file path is provided
         enriched_glossary = list(glossary)
         clustered_sources = {
             e['src']
@@ -1086,6 +1118,13 @@ def unify_glossary_names_route():
                 if fp and os.path.exists(fp):
                     file_paths = [fp]
             if file_paths:
+                if progress_cb:
+                    progress_cb({
+                        'current_clusters': 0,
+                        'total_clusters': len(clusters_preview),
+                        'percent': 5,
+                        'message': f'已偵測 {len(clusters_preview)} 組關聯詞群，正在補充原文語境...',
+                    })
                 ctx_enriched = _enrich_glossary_contexts(needs_ctx, file_paths)
                 by_src = {(t.get('src') or t.get('source') or '').strip(): t for t in ctx_enriched}
                 merged_list = []
@@ -1099,7 +1138,11 @@ def unify_glossary_names_route():
                         merged_list.append(t)
                 enriched_glossary = merged_list
 
-        client = _build_openai_client(api_key, base_url)
+        client = (
+            _build_openai_client(api_key, base_url, max_concurrency=concurrency)
+            if concurrency > 1
+            else _build_openai_client(api_key, base_url)
+        )
         unify_params = inspect.signature(unify_related_names).parameters
         unify_kwargs = {
             'client': client,
@@ -1109,13 +1152,72 @@ def unify_glossary_names_route():
         }
         if 'concurrency' in unify_params:
             unify_kwargs['concurrency'] = concurrency
+        if 'progress_callback' in unify_params and progress_cb is not None:
+            unify_kwargs['progress_callback'] = progress_cb
+        if 'should_stop' in unify_params and should_stop is not None:
+            unify_kwargs['should_stop'] = should_stop
         result = unify_related_names(enriched_glossary, **unify_kwargs)
-        return jsonify({
+        return {
             'success': True,
             'cluster_count': result['cluster_count'],
             'proposals': result['proposals'],
             'message': result['message'],
-        })
+        }
+
+    if async_mode:
+        unify_task_id = data.get('task_id') or f'unify_{int(time.time() * 1000)}'
+        cancel_event = threading.Event()
+        tasks[unify_task_id] = {
+            'stage': 'unify',
+            'user_uid': user_uid,
+            'project_id': project_id,
+            'status': 'processing',
+            'cancel_event': cancel_event,
+            'progress': {
+                'current': 0,
+                'total': 0,
+                'percent': 0,
+                'message': '正在分群並準備分析關聯譯名...',
+            },
+            'result': None,
+            'error': None,
+        }
+
+        def _bg_unify():
+            try:
+                def _cb(prog):
+                    tasks[unify_task_id]['progress'] = {
+                        'current': int(prog.get('current_clusters') or 0),
+                        'total': int(prog.get('total_clusters') or 0),
+                        'current_batches': int(prog.get('current_batches') or 0),
+                        'total_batches': int(prog.get('total_batches') or 0),
+                        'percent': int(prog.get('percent') or 0),
+                        'message': prog.get('message') or '正在分析關聯譯名...',
+                    }
+
+                res = _prepare_and_run(progress_cb=_cb, should_stop=cancel_event.is_set)
+                if cancel_event.is_set():
+                    tasks[unify_task_id]['status'] = 'stopped'
+                    tasks[unify_task_id]['result'] = res
+                    return
+                tasks[unify_task_id]['status'] = 'completed'
+                tasks[unify_task_id]['result'] = res
+                tasks[unify_task_id]['progress'] = {
+                    'current': int(res.get('cluster_count') or 0),
+                    'total': int(res.get('cluster_count') or 0),
+                    'percent': 100,
+                    'message': res.get('message') or '關聯譯名分析完成',
+                }
+            except Exception as exc:
+                tasks[unify_task_id]['status'] = 'error'
+                tasks[unify_task_id]['error'] = str(exc)
+
+        t = threading.Thread(target=_bg_unify, daemon=True)
+        t.start()
+        return jsonify({'success': True, 'status': 'processing', 'task_id': unify_task_id})
+
+    try:
+        return jsonify(_prepare_and_run())
     except Exception as e:
         return jsonify({'success': False, 'status': 'error', 'error': str(e)}), 500
 
