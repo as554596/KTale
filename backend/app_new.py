@@ -101,9 +101,14 @@ def _handle_api_payload_too_large(exc):
 @app.errorhandler(500)
 def _handle_api_internal_error(exc):
     import traceback
-    traceback.print_exc()
+    orig = getattr(exc, 'original_exception', None) or exc
+    traceback.print_exception(type(orig), orig, getattr(orig, '__traceback__', None))
     if _is_api_request():
-        return jsonify({'error': '伺服器內部錯誤', 'detail': str(exc), 'status': 500}), 500
+        return jsonify({
+            'error': '伺服器內部錯誤',
+            'detail': f'{type(orig).__name__}: {orig}',
+            'status': 500,
+        }), 500
     return make_response('Internal Server Error', 500)
 
 

@@ -106,6 +106,7 @@ def test_api_internal_error_returns_json_500(client, monkeypatch):
     body = resp.get_json()
     assert body["status"] == 500
     assert body["error"]
+    assert "RuntimeError: boom" in body["detail"]
 
 
 def test_quality_report_valid_json_and_error_responses(client, tmp_path):
