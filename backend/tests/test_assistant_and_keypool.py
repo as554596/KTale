@@ -396,3 +396,11 @@ def test_quality_ai_assist_endpoint_and_gate(tmp_path, monkeypatch):
     saved_rep = json.loads(report_file.read_text(encoding='utf-8'))
     assert '0' in saved_rep['ai_suggestions']
     app_state.tasks.pop(task_id, None)
+
+
+def test_build_openai_client_accepts_optional_timeout():
+    cli = app_state._build_openai_client('sk-single-test', 'https://api.deepseek.com', timeout=90.0)
+    assert cli is not None
+    pool = app_state._build_openai_client('sk-a\nsk-b', 'https://api.deepseek.com', max_concurrency=1, timeout=75.0)
+    assert isinstance(pool, RotatingOpenAIClient)
+    assert pool.total_keys == 2

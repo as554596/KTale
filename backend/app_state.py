@@ -410,8 +410,10 @@ class RotatingAsyncOpenAIClient:
                 pass
 
 
-def _build_single_sync_client(openai_mod, key: str, normalized_url: str, http_client):
+def _build_single_sync_client(openai_mod, key: str, normalized_url: str, http_client, timeout: float = None):
     kwargs = {'api_key': key, 'base_url': normalized_url, 'http_client': http_client}
+    if timeout is not None:
+        kwargs['timeout'] = timeout
     if _is_openrouter_url(normalized_url):
         kwargs['default_headers'] = _openrouter_headers()
     try:
@@ -432,14 +434,14 @@ def _build_single_async_client(openai_mod, key: str, normalized_url: str, http_c
         return openai_mod.AsyncOpenAI(**kwargs)
 
 
-def _build_openai_client(api_key: str, base_url: str, max_concurrency: int = 10):
+def _build_openai_client(api_key: str, base_url: str, max_concurrency: int = 10, timeout: float = None):
     import openai
     normalized = _normalize_base_url(base_url) or 'https://api.deepseek.com'
     http_client = _get_shared_http_client(max_concurrency)
     keys = parse_api_keys(api_key)
     if len(keys) <= 1:
-        return _build_single_sync_client(openai, keys[0] if keys else api_key, normalized, http_client)
-    clients = [_build_single_sync_client(openai, k, normalized, http_client) for k in keys]
+        return _build_single_sync_client(openai, keys[0] if keys else api_key, normalized, http_client, timeout=timeout)
+    clients = [_build_single_sync_client(openai, k, normalized, http_client, timeout=timeout) for k in keys]
     return RotatingOpenAIClient(clients, base_url=normalized)
 
 
