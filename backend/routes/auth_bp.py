@@ -64,27 +64,47 @@ def api_configs_collection():
         return jsonify({'status': 'success', 'configs': db.list_api_configs(user_uid)})
 
     data = request.get_json(silent=True) or {}
+    source_config_id = (data.get('source_config_id') or '').strip()
+    src_cfg = None
+    if source_config_id:
+        ownership = db.check_api_config_ownership(source_config_id, user_uid)
+        if ownership == 'not_found':
+            return jsonify({'status': 'error', 'error': '來源配置不存在'}), 404
+        if ownership == 'forbidden':
+            return jsonify({'status': 'error', 'error': '無權存取來源 API 配置'}), 403
+        src_cfg = db.get_api_config(source_config_id, user_uid, include_encrypted=True)
+        if not src_cfg:
+            return jsonify({'status': 'error', 'error': '來源配置不存在'}), 404
+
     label = (data.get('label') or '').strip()
-    provider = (data.get('provider') or 'deepseek').strip()
-    base_url = _normalize_base_url(data.get('base_url') or 'https://api.deepseek.com')
+    provider = (data.get('provider') or (src_cfg.get('provider') if src_cfg else None) or 'deepseek').strip()
+    raw_base_url = (data.get('base_url') or (src_cfg.get('base_url') if src_cfg else None) or 'https://api.deepseek.com')
+    base_url = _normalize_base_url(raw_base_url)
     model_name = (data.get('model_name') or data.get('model') or 'deepseek-chat').strip()
     raw_key = (data.get('api_key') or '').strip()
     is_default = bool(data.get('is_default', False))
 
     if not label:
         return jsonify({'status': 'error', 'error': '請輸入 API 配置名稱'}), 400
-    if not raw_key:
+    if not raw_key and not src_cfg:
         return jsonify({'status': 'error', 'error': '請輸入 API Key'}), 400
     if not (base_url.startswith('http://') or base_url.startswith('https://')):
         return jsonify({'status': 'error', 'error': 'API URL 必須以 http:// 或 https:// 開頭'}), 400
 
-    from app_state import parse_api_keys
-    keys = parse_api_keys(raw_key)
-    norm_raw = '\n'.join(keys) if keys else raw_key
-    encrypted = crypto.encrypt_secret(norm_raw)
-    first_k = keys[0] if keys else raw_key
-    tail = first_k[-4:] if len(first_k) >= 4 else first_k
-    last4 = f"{tail} (+{len(keys) - 1}輪詢)" if len(keys) > 1 else tail
+    if raw_key:
+        from app_state import parse_api_keys
+        keys = parse_api_keys(raw_key)
+        norm_raw = '\n'.join(keys) if keys else raw_key
+        encrypted = crypto.encrypt_secret(norm_raw)
+        first_k = keys[0] if keys else raw_key
+        tail = first_k[-4:] if len(first_k) >= 4 else first_k
+        last4 = f"{tail} (+{len(keys) - 1}輪詢)" if len(keys) > 1 else tail
+    else:
+        encrypted = src_cfg.get('api_key_encrypted') or ''
+        last4 = src_cfg.get('key_last4') or ''
+        if not encrypted:
+            return jsonify({'status': 'error', 'error': '來源配置未包含已保存金鑰，請輸入 API Key'}), 400
+
     created = db.create_api_config(
         user_uid=user_uid,
         label=label,

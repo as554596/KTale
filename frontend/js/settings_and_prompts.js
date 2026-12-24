@@ -211,25 +211,314 @@ function renderApiConfigs() {
     if (!container) return;
 
     if (!state.apiConfigs.length) {
-        container.innerHTML = '<div style="font-size:13px;color:var(--text-muted);line-height:1.5;">尚未保存加密配置 — 在下方任一階段輸入金鑰後點「儲存至我的配置」即可加密保存（後端 Fernet 加密，介面僅顯示末四碼）。</div>';
+        container.innerHTML = '<div style="font-size:13px;color:var(--text-muted);line-height:1.5;">尚未保存加密配置 — 點擊上方「＋ 新增加密配置」，或在下方任一階段輸入金鑰後點「儲存至我的配置」即可加密保存（後端 Fernet 加密，介面僅顯示末四碼）。</div>';
         return;
     }
 
-    container.innerHTML = state.apiConfigs.map(cfg => `
-        <div class="saved-config-row">
-            <div class="saved-config-info">
-                <strong>${escapeHtml(cfg.label)}</strong>
-                <span>· ${escapeHtml(cfg.provider)}</span>
-                <span class="mono">· ${escapeHtml(cfg.masked_key || '無金鑰')}</span>
-                ${cfg.is_default ? '<span class="badge badge-completed">預設</span>' : ''}
+    container.innerHTML = state.apiConfigs.map(cfg => {
+        const safeId = escapeHtml(cfg.id);
+        const safeUrl = escapeHtml(cfg.base_url || '');
+        const safeModel = escapeHtml(cfg.model_name || '');
+        const cachedModels = state.modelCache[_normalizeUrlKey(cfg.base_url)] || [];
+        return `
+        <div class="saved-config-row" data-config-id="${safeId}">
+            <div class="saved-config-main">
+                <div class="saved-config-info">
+                    <strong>${escapeHtml(cfg.label)}</strong>
+                    ${cfg.is_default ? '<span class="badge badge-completed">預設</span>' : ''}
+                    ${safeModel ? `<span class="saved-config-meta" title="模型">${safeModel}</span>` : ''}
+                    ${safeUrl ? `<span class="saved-config-meta" title="端點 URL">${safeUrl}</span>` : ''}
+                    <span class="mono" style="font-size:12px;color:var(--text-muted);">${escapeHtml(cfg.masked_key || '無金鑰')}</span>
+                </div>
+                <div class="saved-config-actions">
+                    <button type="button" class="btn btn-primary btn-sm" onclick="applySavedConfigToAllStages('${safeId}')">套用全部</button>
+                    <button type="button" class="btn btn-secondary btn-sm" onclick="toggleSavedConfigInlineForm('${safeId}', 'clone')">同金鑰新增模型</button>
+                    <button type="button" class="btn btn-secondary btn-sm" onclick="toggleSavedConfigInlineForm('${safeId}', 'edit')">編輯</button>
+                    ${!cfg.is_default ? `<button type="button" class="btn btn-secondary btn-sm" onclick="setDefaultApiConfig('${safeId}')">設為預設</button>` : ''}
+                    <button type="button" class="btn btn-danger-outline btn-sm" onclick="deleteApiConfig('${safeId}')">刪除</button>
+                </div>
             </div>
-            <div class="saved-config-actions">
-                <button type="button" class="btn btn-primary btn-sm" onclick="applySavedConfigToAllStages('${escapeHtml(cfg.id)}')">套用全部</button>
-                ${!cfg.is_default ? `<button type="button" class="btn btn-secondary btn-sm" onclick="setDefaultApiConfig('${escapeHtml(cfg.id)}')">設為預設</button>` : ''}
-                <button type="button" class="btn btn-danger-outline btn-sm" onclick="deleteApiConfig('${escapeHtml(cfg.id)}')">刪除</button>
+            <div class="saved-config-inline-form hidden" id="cloneConfigForm_${safeId}">
+                <div style="width:100%;font-size:12px;color:var(--text-muted);">
+                    沿用金鑰 <span class="mono">${escapeHtml(cfg.masked_key || '')}</span> 與端點 <span class="mono">${safeUrl}</span>，只需選擇或輸入新模型即可另存為新配置：
+                </div>
+                <input type="text" class="form-input" id="cloneConfigModel_${safeId}" value="${safeModel}" placeholder="輸入新模型 ID（例如 deepseek-reasoner）" oninput="onCloneConfigModelInput('${safeId}')">
+                <button type="button" class="btn btn-secondary btn-sm" id="cloneFetchModelsBtn_${safeId}" onclick="fetchModelsForSavedConfig('${safeId}')">取得模型</button>
+                <select class="form-select ${cachedModels.length ? '' : 'hidden'}" id="cloneConfigModelSelect_${safeId}" style="max-width:260px;padding:6px 10px;font-size:13px;" onchange="selectCloneConfigModel('${safeId}', this.value)">
+                    <option value="">選擇已取得模型...</option>
+                    ${cachedModels.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.id)}</option>`).join('')}
+                </select>
+                <input type="text" class="form-input" id="cloneConfigLabel_${safeId}" placeholder="新配置名稱（留空自動以模型命名）" oninput="this.dataset.userEdited='1'">
+                <button type="button" class="btn btn-primary btn-sm" onclick="submitCloneApiConfig('${safeId}')">儲存為新配置</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="toggleSavedConfigInlineForm('${safeId}', 'clone', false)">取消</button>
+            </div>
+            <div class="saved-config-inline-form hidden" id="editConfigForm_${safeId}">
+                <input type="text" class="form-input" id="editConfigLabel_${safeId}" value="${escapeHtml(cfg.label)}" placeholder="配置名稱">
+                <input type="text" class="form-input" id="editConfigUrl_${safeId}" value="${safeUrl}" placeholder="端點 URL">
+                <input type="text" class="form-input" id="editConfigModel_${safeId}" value="${safeModel}" placeholder="模型 ID">
+                <input type="password" class="form-input" id="editConfigKey_${safeId}" placeholder="新 API 金鑰（留空保留原金鑰）" autocomplete="off">
+                <button type="button" class="btn btn-primary btn-sm" onclick="submitEditApiConfig('${safeId}')">儲存修改</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="toggleSavedConfigInlineForm('${safeId}', 'edit', false)">取消</button>
             </div>
         </div>
-    `).join('');
+        `;
+    }).join('');
+}
+
+function toggleNewApiConfigPanel(forceOpen = null) {
+    if (!state.authStatus.authenticated) {
+        openAuthModal('login', '請先登入以加密儲存 API 配置');
+        return;
+    }
+    const panel = document.getElementById('newApiConfigPanel');
+    if (!panel) return;
+    const shouldOpen = forceOpen !== null ? forceOpen : panel.classList.contains('hidden');
+    panel.classList.toggle('hidden', !shouldOpen);
+    if (shouldOpen) {
+        const defBox = document.getElementById('newConfigDefault');
+        if (defBox) defBox.checked = state.apiConfigs.length === 0;
+        document.getElementById('newConfigLabel')?.focus();
+    }
+}
+
+function onNewConfigProviderChange(preset) {
+    const urlEl = document.getElementById('newConfigUrl');
+    if (!urlEl) return;
+    if (PROVIDER_PRESETS[preset]) {
+        urlEl.value = PROVIDER_PRESETS[preset];
+    } else {
+        const currentNorm = _normalizeUrlKey(urlEl.value).toLowerCase();
+        const isKnownPreset = Object.values(PROVIDER_PRESETS).some(u => u.toLowerCase() === currentNorm);
+        if (isKnownPreset) urlEl.value = '';
+        urlEl.focus();
+    }
+}
+
+async function createNewApiConfigFromPanel() {
+    if (!state.authStatus.authenticated) {
+        openAuthModal('login', '請先登入以加密儲存 API 配置');
+        return;
+    }
+    const provider = document.getElementById('newConfigProvider')?.value || 'deepseek';
+    const baseUrl = _normalizeUrlKey(document.getElementById('newConfigUrl')?.value) || 'https://api.deepseek.com';
+    const modelName = document.getElementById('newConfigModel')?.value.trim() || 'deepseek-chat';
+    const rawKey = document.getElementById('newConfigKey')?.value.trim() || '';
+    const label = document.getElementById('newConfigLabel')?.value.trim() || `${provider} - ${modelName}`;
+    const isDefault = Boolean(document.getElementById('newConfigDefault')?.checked);
+
+    if (!rawKey) {
+        showToast('請輸入 API 金鑰');
+        document.getElementById('newConfigKey')?.focus();
+        return;
+    }
+
+    try {
+        const response = await apiFetch('/api/api-configs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                label,
+                provider: _detectProviderPreset(baseUrl) !== 'custom' ? _detectProviderPreset(baseUrl) : provider,
+                base_url: baseUrl,
+                model_name: modelName,
+                api_key: rawKey,
+                is_default: isDefault
+            })
+        });
+        const data = await response.json();
+        if (!response.ok || data.status !== 'success') {
+            throw new Error(data.error || '建立失敗');
+        }
+        const keyEl = document.getElementById('newConfigKey');
+        const labelEl = document.getElementById('newConfigLabel');
+        if (keyEl) keyEl.value = '';
+        if (labelEl) labelEl.value = '';
+        toggleNewApiConfigPanel(false);
+        await loadApiConfigs();
+        showToast(`已加密保存「${data.config?.label || label}」`);
+    } catch (e) {
+        showToast('建立失敗: ' + e.message);
+    }
+}
+
+function toggleSavedConfigInlineForm(configId, mode, forceOpen = null) {
+    const cloneForm = document.getElementById(`cloneConfigForm_${configId}`);
+    const editForm = document.getElementById(`editConfigForm_${configId}`);
+    const targetForm = mode === 'clone' ? cloneForm : editForm;
+    const otherForm = mode === 'clone' ? editForm : cloneForm;
+    if (!targetForm) return;
+    if (otherForm) otherForm.classList.add('hidden');
+    const shouldOpen = forceOpen !== null ? forceOpen : targetForm.classList.contains('hidden');
+    targetForm.classList.toggle('hidden', !shouldOpen);
+    if (shouldOpen) {
+        if (mode === 'clone') {
+            const cfg = state.apiConfigs.find(c => c.id === configId);
+            const labelEl = document.getElementById(`cloneConfigLabel_${configId}`);
+            if (labelEl && cfg && !labelEl.value.trim()) {
+                labelEl.placeholder = `${cfg.provider || 'custom'} - 新模型名稱`;
+            }
+            document.getElementById(`cloneConfigModel_${configId}`)?.focus();
+        } else {
+            document.getElementById(`editConfigModel_${configId}`)?.focus();
+        }
+    }
+}
+
+function onCloneConfigModelInput(configId) {
+    const cfg = state.apiConfigs.find(c => c.id === configId);
+    const model = document.getElementById(`cloneConfigModel_${configId}`)?.value.trim() || '';
+    const labelEl = document.getElementById(`cloneConfigLabel_${configId}`);
+    if (labelEl && cfg && !labelEl.dataset.userEdited) {
+        labelEl.value = model ? `${cfg.provider || 'custom'} - ${model}` : '';
+    }
+}
+
+function selectCloneConfigModel(configId, modelId) {
+    if (!modelId) return;
+    const modelInput = document.getElementById(`cloneConfigModel_${configId}`);
+    if (modelInput) modelInput.value = modelId;
+    onCloneConfigModelInput(configId);
+}
+
+async function fetchModelsForSavedConfig(configId) {
+    const cfg = state.apiConfigs.find(c => c.id === configId);
+    if (!cfg) return;
+    const btn = document.getElementById(`cloneFetchModelsBtn_${configId}`);
+    const selectEl = document.getElementById(`cloneConfigModelSelect_${configId}`);
+    const baseUrl = _normalizeUrlKey(cfg.base_url);
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = '取得中...';
+    }
+    try {
+        const response = await apiFetch('/api/models/list', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ base_url: baseUrl, api_config_id: cfg.id })
+        });
+        const data = await response.json();
+        if (!response.ok || data.status !== 'success') {
+            throw new Error(data.error || `取得失敗 (${response.status})`);
+        }
+        const models = data.models || [];
+        const resolvedBase = _normalizeUrlKey(data.base_url || baseUrl);
+        state.modelCache[resolvedBase] = models;
+        if (resolvedBase !== baseUrl) state.modelCache[baseUrl] = models;
+        if (selectEl) {
+            selectEl.innerHTML = '<option value="">選擇已取得模型...</option>' +
+                models.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.id)}</option>`).join('');
+            selectEl.classList.remove('hidden');
+        }
+        showToast(`已載入 ${models.length} 個可用模型`);
+    } catch (e) {
+        showToast('取得模型失敗: ' + e.message);
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = '取得模型';
+        }
+    }
+}
+
+async function submitCloneApiConfig(configId) {
+    const cfg = state.apiConfigs.find(c => c.id === configId);
+    if (!cfg) return;
+    const modelName = document.getElementById(`cloneConfigModel_${configId}`)?.value.trim() || '';
+    if (!modelName) {
+        showToast('請輸入或選擇新模型 ID');
+        document.getElementById(`cloneConfigModel_${configId}`)?.focus();
+        return;
+    }
+    const rawLabel = document.getElementById(`cloneConfigLabel_${configId}`)?.value.trim() || '';
+    const label = rawLabel || `${cfg.provider || 'custom'} - ${modelName}`;
+    try {
+        const response = await apiFetch('/api/api-configs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                source_config_id: cfg.id,
+                label,
+                provider: cfg.provider,
+                base_url: cfg.base_url,
+                model_name: modelName,
+                is_default: false
+            })
+        });
+        const data = await response.json();
+        if (!response.ok || data.status !== 'success') {
+            throw new Error(data.error || '儲存失敗');
+        }
+        await loadApiConfigs();
+        showToast(`已沿用金鑰並新增配置「${data.config?.label || label}」`);
+    } catch (e) {
+        showToast('新增配置失敗: ' + e.message);
+    }
+}
+
+async function submitEditApiConfig(configId) {
+    const label = document.getElementById(`editConfigLabel_${configId}`)?.value.trim() || '';
+    const baseUrl = _normalizeUrlKey(document.getElementById(`editConfigUrl_${configId}`)?.value);
+    const modelName = document.getElementById(`editConfigModel_${configId}`)?.value.trim() || '';
+    const newKey = document.getElementById(`editConfigKey_${configId}`)?.value.trim() || '';
+    if (!label) {
+        showToast('請輸入配置名稱');
+        return;
+    }
+    if (!baseUrl) {
+        showToast('請輸入端點 URL');
+        return;
+    }
+    const payload = {
+        label,
+        provider: _detectProviderPreset(baseUrl),
+        base_url: baseUrl,
+        model_name: modelName || 'deepseek-chat'
+    };
+    if (newKey) payload.api_key = newKey;
+    try {
+        const response = await apiFetch(`/api/api-configs/${encodeURIComponent(configId)}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        const data = await response.json();
+        if (!response.ok || data.status !== 'success') {
+            throw new Error(data.error || '更新失敗');
+        }
+        await loadApiConfigs();
+        ['extract', 'review', 'translate'].forEach(stage => {
+            const sel = document.getElementById(`${stage}SettingsApiConfigSelect`)?.value;
+            if (sel === configId) _syncStageProfileSelection(stage, configId);
+        });
+        showToast(`已更新配置「${label}」`);
+    } catch (e) {
+        showToast('更新失敗: ' + e.message);
+    }
+}
+
+function switchSettingsStageTab(tab) {
+    const valid = ['extract', 'review', 'translate', 'all'].includes(tab) ? tab : 'extract';
+    state.settingsStageTab = valid;
+    document.querySelectorAll('#settingsStageTabs .settings-stage-tab').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.stageTab === valid);
+    });
+    document.querySelectorAll('#apiEndpointsAndModelsCard .stage-provider-card[data-settings-stage]').forEach(card => {
+        const st = card.dataset.settingsStage;
+        const visible = valid === 'all' || st === valid;
+        card.classList.toggle('stage-tab-hidden', !visible);
+    });
+}
+
+function updateSettingsStageTabPills() {
+    ['extract', 'review', 'translate'].forEach(stage => {
+        const pill = document.getElementById(`${stage}TabModelPill`);
+        if (!pill) return;
+        const model = document.getElementById(`${stage}ApiModel`)?.value.trim() || '';
+        const cfgId = document.getElementById(`${stage}SettingsApiConfigSelect`)?.value || document.getElementById(`${stage}ApiConfigSelect`)?.value || '';
+        const inlineKey = typeof getStageSessionKey === 'function' ? getStageSessionKey(stage) : '';
+        const prefix = (!inlineKey && cfgId) ? '' : (inlineKey ? '手動 · ' : '');
+        pill.textContent = model ? `${prefix}${model}` : '';
+    });
 }
 
 function applySavedConfigToAllStages(configId) {
@@ -315,6 +604,7 @@ function populateApiConfigSelectors(preferSettings = false) {
             }
         });
         updateKeyStatusBadge();
+        updateSettingsStageTabPills();
         if (typeof renderAssistantApiSelector === 'function') {
             renderAssistantApiSelector();
         }
@@ -462,6 +752,7 @@ function _syncStageProfileSelection(stage, configId) {
     onStageUrlInput(stage);
     updateStageKeyNote(stage);
     updateKeyStatusBadge();
+    updateSettingsStageTabPills();
 }
 
 function onStageApiConfigChange(stage, configId) {

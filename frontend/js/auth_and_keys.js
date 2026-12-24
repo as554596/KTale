@@ -493,21 +493,25 @@ function updateStageKeyNote(stage) {
     }
 
     if (selectedCfg && selectedCfg.masked_key) {
+        if (saveLink) saveLink.textContent = '同金鑰另存 / 更新配置';
         if (keyInput) {
             keyInput.placeholder = `已套用已保存金鑰（${selectedCfg.masked_key}），留空即可使用`;
         }
         if (noteEl) {
             noteEl.classList.add('saved-active');
-            noteEl.textContent = `已套用加密配置「${selectedCfg.label}」（${selectedCfg.masked_key}），留空即使用已保存金鑰。`;
+            noteEl.textContent = `已套用加密配置「${selectedCfg.label}」（${selectedCfg.masked_key}），留空即使用已保存金鑰。可直接改模型後點「同金鑰另存 / 更新配置」。`;
         }
+        if (typeof updateSettingsStageTabPills === 'function') updateSettingsStageTabPills();
         return;
     }
 
+    if (saveLink) saveLink.textContent = '儲存至我的配置';
     if (keyInput) keyInput.placeholder = '貼上 API Key（例如 sk-...）';
     if (noteEl) {
         noteEl.classList.remove('saved-active');
         noteEl.textContent = '僅暫存於目前分頁 sessionStorage，不會寫入資料庫。';
     }
+    if (typeof updateSettingsStageTabPills === 'function') updateSettingsStageTabPills();
 }
 
 function updateAllStageKeyNotes() {
@@ -523,6 +527,9 @@ function clearStageTestStatus(stage) {
 
 function onStageModelInput(stage) {
     clearStageTestStatus(stage);
+    if (typeof updateSettingsStageTabPills === 'function') {
+        updateSettingsStageTabPills();
+    }
 }
 
 function loadStageKeysIntoInputs() {
@@ -569,7 +576,9 @@ function applyStageKeyToAll(sourceStage) {
     const srcUrl = document.getElementById(`${sourceStage}ApiUrl`)?.value.trim() || '';
     const srcModel = document.getElementById(`${sourceStage}ApiModel`)?.value.trim() || '';
     const srcSearch = document.getElementById(`${sourceStage}ModelSearch`)?.value || '';
-    const srcConfigId = document.getElementById(`${sourceStage}ApiConfigSelect`)?.value || '';
+    const srcConfigId = document.getElementById(`${sourceStage}SettingsApiConfigSelect`)?.value
+        || document.getElementById(`${sourceStage}ApiConfigSelect`)?.value
+        || '';
     const srcUrlNorm = _normalizeUrlKey(srcUrl);
 
     if (srcUrlNorm && !state.modelCache[srcUrlNorm]) {
@@ -581,18 +590,20 @@ function applyStageKeyToAll(sourceStage) {
         }
     }
 
+    const useSavedCfg = Boolean(!srcKey && srcConfigId && state.authStatus.authenticated);
     ['extract', 'review', 'translate'].forEach(stage => {
         const pageCfg = document.getElementById(`${stage}ApiConfigSelect`);
         const settingsCfg = document.getElementById(`${stage}SettingsApiConfigSelect`);
         if (state.authStatus.authenticated) {
-            if (pageCfg) pageCfg.value = srcConfigId;
-            if (settingsCfg) settingsCfg.value = srcConfigId;
+            const targetCfgVal = useSavedCfg ? srcConfigId : '';
+            if (pageCfg) pageCfg.value = targetCfgVal;
+            if (settingsCfg) settingsCfg.value = targetCfgVal;
         }
 
         const keyInput = document.getElementById(`${stage}ApiKey`);
         if (keyInput) {
-            keyInput.value = srcKey;
-            setStageSessionKey(stage, srcKey);
+            keyInput.value = useSavedCfg ? '' : srcKey;
+            setStageSessionKey(stage, useSavedCfg ? '' : srcKey);
         }
 
         const presetEl = document.getElementById(`${stage}ProviderPreset`);
@@ -620,9 +631,13 @@ function applyStageKeyToAll(sourceStage) {
     });
 
     updateKeyStatusBadge();
+    if (typeof updateSettingsStageTabPills === 'function') updateSettingsStageTabPills();
     updateUI();
     schedulePersistStageSelections();
-    showToast('已將服務商、端點、金鑰與模型套用至全部階段');
+    const cfgLabel = useSavedCfg ? (state.apiConfigs.find(c => c.id === srcConfigId)?.label || '') : '';
+    showToast(useSavedCfg && cfgLabel
+        ? `已將已保存配置「${cfgLabel}」與目前端點/模型套用至全部階段`
+        : '已將服務商、端點、金鑰與模型套用至全部階段');
 }
 
 function toggleStageSaveBar(stage, forceOpen = null) {
@@ -635,8 +650,12 @@ function toggleStageSaveBar(stage, forceOpen = null) {
     const shouldOpen = forceOpen !== null ? forceOpen : bar.classList.contains('hidden');
     if (shouldOpen) {
         const apiKey = document.getElementById(`${stage}ApiKey`)?.value.trim() || '';
-        if (!apiKey) {
-            showToast('請先在該階段輸入 API 金鑰');
+        const selectedId = document.getElementById(`${stage}SettingsApiConfigSelect`)?.value
+            || document.getElementById(`${stage}ApiConfigSelect`)?.value
+            || '';
+        const selectedCfg = selectedId ? state.apiConfigs.find(c => c.id === selectedId) : null;
+        if (!apiKey && !selectedCfg) {
+            showToast('請先輸入 API 金鑰，或先選擇一個已保存加密配置');
             document.getElementById(`${stage}ApiKey`)?.focus();
             return;
         }
@@ -644,8 +663,10 @@ function toggleStageSaveBar(stage, forceOpen = null) {
         const model = document.getElementById(`${stage}ApiModel`)?.value.trim() || 'deepseek-chat';
         const labelInput = document.getElementById(`${stage}SaveLabel`);
         const defCheckbox = document.getElementById(`${stage}SaveDefault`);
+        const updateBtn = document.getElementById(`${stage}UpdateExistingBtn`);
         if (labelInput) labelInput.value = `${provider} - ${model}`;
         if (defCheckbox) defCheckbox.checked = state.apiConfigs.length === 0;
+        if (updateBtn) updateBtn.classList.toggle('hidden', !selectedCfg);
         bar.classList.remove('hidden');
         labelInput?.focus();
     } else {
@@ -653,35 +674,80 @@ function toggleStageSaveBar(stage, forceOpen = null) {
     }
 }
 
-async function submitStageInlineConfig(stage) {
+async function submitStageInlineConfig(stage, updateExisting = false) {
     if (!state.authStatus.authenticated) {
         openAuthModal('login', '請先登入以加密儲存 API 配置');
         return;
     }
     const apiKey = document.getElementById(`${stage}ApiKey`)?.value.trim() || '';
+    const selectedId = document.getElementById(`${stage}SettingsApiConfigSelect`)?.value
+        || document.getElementById(`${stage}ApiConfigSelect`)?.value
+        || '';
+    const selectedCfg = selectedId ? state.apiConfigs.find(c => c.id === selectedId) : null;
     const baseUrl = _normalizeUrlKey(document.getElementById(`${stage}ApiUrl`)?.value) || 'https://api.deepseek.com';
     const provider = document.getElementById(`${stage}ProviderPreset`)?.value || _detectProviderPreset(baseUrl);
     const modelName = document.getElementById(`${stage}ApiModel`)?.value.trim() || 'deepseek-chat';
     const label = document.getElementById(`${stage}SaveLabel`)?.value.trim() || `${provider} - ${modelName}`;
     const isDefault = Boolean(document.getElementById(`${stage}SaveDefault`)?.checked);
 
-    if (!apiKey) {
-        showToast('請先在該階段輸入 API 金鑰');
-        return;
-    }
-
-    try {
-        const response = await apiFetch('/api/api-configs', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
+    if (updateExisting && selectedCfg) {
+        try {
+            const payload = {
                 label,
                 provider,
                 base_url: baseUrl,
                 model_name: modelName,
-                api_key: apiKey,
                 is_default: isDefault
-            })
+            };
+            if (apiKey) payload.api_key = apiKey;
+            const response = await apiFetch(`/api/api-configs/${encodeURIComponent(selectedCfg.id)}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            const data = await response.json();
+            if (!response.ok || data.status !== 'success') {
+                throw new Error(data.error || '更新失敗');
+            }
+            const keyInput = document.getElementById(`${stage}ApiKey`);
+            if (keyInput) keyInput.value = '';
+            setStageSessionKey(stage, '');
+            toggleStageSaveBar(stage, false);
+            await loadApiConfigs();
+            _syncStageProfileSelection(stage, selectedCfg.id);
+            updateStageKeyNote(stage);
+            updateKeyStatusBadge();
+            updateUI();
+            schedulePersistStageSelections();
+            showToast(`已更新配置「${label}」`);
+        } catch (e) {
+            showToast('更新失敗: ' + e.message);
+        }
+        return;
+    }
+
+    if (!apiKey && !selectedCfg) {
+        showToast('請先在該階段輸入 API 金鑰，或先選擇一個已保存配置');
+        return;
+    }
+
+    try {
+        const payload = {
+            label,
+            provider,
+            base_url: baseUrl,
+            model_name: modelName,
+            is_default: isDefault
+        };
+        if (apiKey) {
+            payload.api_key = apiKey;
+        } else if (selectedCfg) {
+            payload.source_config_id = selectedCfg.id;
+        }
+        const response = await apiFetch('/api/api-configs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
         });
         const data = await response.json();
         if (!response.ok || data.status !== 'success') {
@@ -701,7 +767,7 @@ async function submitStageInlineConfig(stage) {
         updateKeyStatusBadge();
         updateUI();
         schedulePersistStageSelections();
-        showToast('已加密保存並套用配置');
+        showToast(apiKey ? '已加密保存並套用配置' : `已沿用金鑰並另存新配置「${label}」`);
     } catch (e) {
         showToast('保存失敗: ' + e.message);
     }
@@ -773,6 +839,9 @@ async function testModelConnection(stage) {
 
 function openAccessModal(role = 'translate') {
     navigateTo('settings');
+    if (typeof switchSettingsStageTab === 'function') {
+        switchSettingsStageTab(role);
+    }
     setTimeout(() => {
         const card = document.getElementById('apiEndpointsAndModelsCard');
         const keyInput = document.getElementById(`${role}ApiKey`) || document.getElementById('translateApiKey');

@@ -1025,12 +1025,70 @@
                             登入後可將 API 金鑰加密保存並跨裝置使用。
                         </div>
                         <div class="hidden" id="savedConfigsAuthBlock">
-                            <div class="saved-configs-strip-title">已保存加密配置</div>
+                            <div class="saved-configs-header">
+                                <div class="saved-configs-strip-title">已保存加密配置（點「同金鑰新增模型」免重貼 Key）</div>
+                                <button type="button" class="btn btn-primary btn-sm" id="btnToggleNewApiConfig" onclick="toggleNewApiConfigPanel()">＋ 新增加密配置</button>
+                            </div>
+                            <div class="saved-config-create-panel hidden" id="newApiConfigPanel">
+                                <div class="grid grid-2" style="gap:10px;">
+                                    <div class="form-group" style="margin-bottom:0;">
+                                        <label class="form-label" for="newConfigLabel">配置名稱</label>
+                                        <input type="text" class="form-input" id="newConfigLabel" placeholder="例如：Volces DeepSeek Flash">
+                                    </div>
+                                    <div class="form-group" style="margin-bottom:0;">
+                                        <label class="form-label" for="newConfigProvider">服務商預設</label>
+                                        <select class="form-select" id="newConfigProvider" onchange="onNewConfigProviderChange(this.value)">
+                                            <option value="deepseek">DeepSeek</option>
+                                            <option value="openrouter">OpenRouter</option>
+                                            <option value="deepinfra">DeepInfra</option>
+                                            <option value="custom">自訂端點 (Custom URL)</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group" style="margin-bottom:0;">
+                                        <label class="form-label" for="newConfigUrl">端點 URL</label>
+                                        <input type="text" class="form-input" id="newConfigUrl" value="https://api.deepseek.com" placeholder="https://...">
+                                    </div>
+                                    <div class="form-group" style="margin-bottom:0;">
+                                        <label class="form-label" for="newConfigModel">模型 ID</label>
+                                        <input type="text" class="form-input" id="newConfigModel" value="deepseek-chat" placeholder="例如：deepseek-chat">
+                                    </div>
+                                </div>
+                                <div class="form-group" style="margin-top:10px;margin-bottom:8px;">
+                                    <label class="form-label" for="newConfigKey">API 金鑰（支援一行一個 Key 自動輪詢）</label>
+                                    <textarea class="form-input api-key-textarea api-key-masked" id="newConfigKey" rows="2" placeholder="貼上 API Key（加密儲存於資料庫）" autocomplete="off" spellcheck="false"></textarea>
+                                </div>
+                                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                                    <label class="stage-save-default" style="margin:0;">
+                                        <input type="checkbox" id="newConfigDefault">
+                                        <span>設為預設</span>
+                                    </label>
+                                    <div style="display:flex;gap:8px;">
+                                        <button type="button" class="btn btn-primary btn-sm" onclick="createNewApiConfigFromPanel()">加密保存</button>
+                                        <button type="button" class="btn btn-secondary btn-sm" onclick="toggleNewApiConfigPanel(false)">取消</button>
+                                    </div>
+                                </div>
+                            </div>
                             <div id="savedApiConfigsList"></div>
                         </div>
                     </div>
 
-                    <div class="stage-provider-card">
+                    <div class="settings-stage-tabs" id="settingsStageTabs" role="tablist">
+                        <button type="button" class="settings-stage-tab active" data-stage-tab="extract" onclick="switchSettingsStageTab('extract')">
+                            <span>階段 1：術語提取</span>
+                            <span class="settings-stage-tab-pill" id="extractTabModelPill"></span>
+                        </button>
+                        <button type="button" class="settings-stage-tab" data-stage-tab="review" onclick="switchSettingsStageTab('review')">
+                            <span>階段 2：術語校對</span>
+                            <span class="settings-stage-tab-pill" id="reviewTabModelPill"></span>
+                        </button>
+                        <button type="button" class="settings-stage-tab" data-stage-tab="translate" onclick="switchSettingsStageTab('translate')">
+                            <span>階段 3：正文翻譯</span>
+                            <span class="settings-stage-tab-pill" id="translateTabModelPill"></span>
+                        </button>
+                        <button type="button" class="settings-stage-tab" data-stage-tab="all" onclick="switchSettingsStageTab('all')">全部展開</button>
+                    </div>
+
+                    <div class="stage-provider-card" data-settings-stage="extract">
                         <div class="stage-provider-header">
                             <span class="stage-provider-title">階段 1：術語提取</span>
                             <div class="stage-config-wrap">
@@ -1073,7 +1131,8 @@
                                     <input type="checkbox" id="extractSaveDefault">
                                     <span>設為預設</span>
                                 </label>
-                                <button type="button" class="btn btn-primary btn-sm" onclick="submitStageInlineConfig('extract')">加密保存</button>
+                                <button type="button" class="btn btn-primary btn-sm" onclick="submitStageInlineConfig('extract')">另存為新配置</button>
+                                <button type="button" class="btn btn-secondary btn-sm hidden" id="extractUpdateExistingBtn" onclick="submitStageInlineConfig('extract', true)">覆寫更新目前配置</button>
                                 <button type="button" class="btn btn-secondary btn-sm" onclick="toggleStageSaveBar('extract', false)">取消</button>
                             </div>
                             <div class="stage-key-note" id="extractKeyNote">僅暫存於目前分頁 sessionStorage，不會寫入資料庫。</div>
@@ -1094,7 +1153,7 @@
                         </div>
                     </div>
 
-                    <div class="stage-provider-card">
+                    <div class="stage-provider-card stage-tab-hidden" data-settings-stage="review">
                         <div class="stage-provider-header">
                             <span class="stage-provider-title">階段 2：術語校對</span>
                             <div class="stage-config-wrap">
@@ -1137,7 +1196,8 @@
                                     <input type="checkbox" id="reviewSaveDefault">
                                     <span>設為預設</span>
                                 </label>
-                                <button type="button" class="btn btn-primary btn-sm" onclick="submitStageInlineConfig('review')">加密保存</button>
+                                <button type="button" class="btn btn-primary btn-sm" onclick="submitStageInlineConfig('review')">另存為新配置</button>
+                                <button type="button" class="btn btn-secondary btn-sm hidden" id="reviewUpdateExistingBtn" onclick="submitStageInlineConfig('review', true)">覆寫更新目前配置</button>
                                 <button type="button" class="btn btn-secondary btn-sm" onclick="toggleStageSaveBar('review', false)">取消</button>
                             </div>
                             <div class="stage-key-note" id="reviewKeyNote">僅暫存於目前分頁 sessionStorage，不會寫入資料庫。</div>
@@ -1158,7 +1218,7 @@
                         </div>
                     </div>
 
-                    <div class="stage-provider-card" style="margin-bottom:0;">
+                    <div class="stage-provider-card stage-tab-hidden" data-settings-stage="translate" style="margin-bottom:0;">
                         <div class="stage-provider-header">
                             <span class="stage-provider-title">階段 3：正文翻譯</span>
                             <div class="stage-config-wrap">
@@ -1201,7 +1261,8 @@
                                     <input type="checkbox" id="translateSaveDefault">
                                     <span>設為預設</span>
                                 </label>
-                                <button type="button" class="btn btn-primary btn-sm" onclick="submitStageInlineConfig('translate')">加密保存</button>
+                                <button type="button" class="btn btn-primary btn-sm" onclick="submitStageInlineConfig('translate')">另存為新配置</button>
+                                <button type="button" class="btn btn-secondary btn-sm hidden" id="translateUpdateExistingBtn" onclick="submitStageInlineConfig('translate', true)">覆寫更新目前配置</button>
                                 <button type="button" class="btn btn-secondary btn-sm" onclick="toggleStageSaveBar('translate', false)">取消</button>
                             </div>
                             <div class="stage-key-note" id="translateKeyNote">僅暫存於目前分頁 sessionStorage，不會寫入資料庫。</div>

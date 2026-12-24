@@ -307,6 +307,36 @@ def test_encrypted_api_configs_and_saved_prompts_with_isolation(client, mock_fir
     assert upd_cfg.get_json()['config']['label'] == 'Updated DeepSeek'
     assert upd_cfg.get_json()['config']['masked_key'] == '****4321'
 
+    # Clone existing config with a different model without re-sending raw api_key
+    clone_cfg = client.post(
+        '/api/api-configs',
+        headers=headers_a,
+        json={
+            'label': 'DeepSeek Reasoner Clone',
+            'source_config_id': cfg_id,
+            'model_name': 'deepseek-reasoner',
+            'is_default': False,
+        },
+    )
+    assert clone_cfg.status_code == 201
+    clone_data = clone_cfg.get_json()['config']
+    clone_id = clone_data['id']
+    assert clone_data['model_name'] == 'deepseek-reasoner'
+    assert clone_data['base_url'] == 'https://api.deepseek.com'
+    assert clone_data['masked_key'] == '****4321'
+    with app_new.app.test_request_context('/api/translate', json={'api_config_id': clone_id}):
+        c_key, c_url, c_model = app_new._resolve_llm_config({'api_config_id': clone_id}, user_uid='uid_alice_001')
+        assert c_key == secret_key
+        assert c_url == 'https://api.deepseek.com'
+        assert c_model == 'deepseek-reasoner'
+    # Cross-user clone must be forbidden
+    assert client.post(
+        '/api/api-configs',
+        headers=headers_b,
+        json={'label': 'Steal Key', 'source_config_id': cfg_id, 'model_name': 'gpt-4o'},
+    ).status_code == 403
+    assert client.delete(f'/api/api-configs/{clone_id}', headers=headers_a).status_code == 200
+
     create_prm = client.post(
         '/api/prompts',
         headers=headers_a,
