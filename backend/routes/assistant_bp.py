@@ -1,6 +1,8 @@
 """API blueprint for AI Reading, Character Relation Graph & Rename Discussion Assistant."""
 import json
 import os
+import threading
+import uuid
 import zipfile
 
 from flask import Blueprint, g, jsonify, request
@@ -12,9 +14,11 @@ from app_state import (
     _resolve_llm_config,
     _resolve_server_upload_path,
     rate_limit,
+    tasks,
 )
 from language.traditional_converter import normalize_output_language
 from quality.batch_replacement import ReplacementRule, apply_rules as apply_text_rules, replace_file, summarize_results
+from quality.full_book_reviewer import run_full_book_review_agent
 from quality.reading_assistant import gather_series_context, run_reading_assistant, validate_proposal_replacement_text
 
 assistant_bp = Blueprint('assistant_bp', __name__)
@@ -442,4 +446,288 @@ def assistant_apply_proposal():
         'dry_run': dry_run,
         'glossary_updated_projects': glossary_updated,
         'replacement': replacement_summary,
+    })
+
+
+_FULL_REVIEW_LOCK = threading.Lock()
+
+
+def _authorize_full_review_job(job_id: str, user_uid):
+    mem_task = tasks.get(job_id)
+    if mem_task and mem_task.get('type') == 'assistant_full_review':
+        owner = mem_task.get('user_uid')
+        if owner and owner != user_uid:
+            return None, None, (jsonify({'status': 'error', 'error': '無權存取此全書校對任務'}), 403)
+        return mem_task, mem_task.get('snapshot'), None
+
+    if user_uid:
+        rec = db.get_assistant_review_job(job_id, user_uid)
+        if rec:
+            return None, rec, None
+    return None, None, (jsonify({'status': 'error', 'error': '找不到該全書校對任務'}), 404)
+
+
+@assistant_bp.route('/api/assistant/full-review/list', methods=['GET'])
+def assistant_full_review_list():
+    """List saved full-book AI proofreading jobs scoped to selected project_ids."""
+    user_uid = g.current_user['uid'] if g.current_user else None
+    if not user_uid:
+        return jsonify({'status': 'success', 'jobs': []})
+
+    raw_pids = str(request.args.get('project_ids') or '').strip()
+    project_ids = [p.strip() for p in raw_pids.split(',') if p.strip()] if raw_pids else None
+    limit = request.args.get('limit', 20, type=int)
+    jobs = db.list_assistant_review_jobs(user_uid, project_ids=project_ids, limit=limit)
+    latest = db.get_assistant_review_job(jobs[0]['id'], user_uid) if (
+        jobs and str(request.args.get('include_latest') or '').strip() in ('1', 'true', 'yes')
+    ) else None
+    return jsonify({
+        'status': 'success',
+        'jobs': jobs,
+        'latest_job': latest,
+    })
+
+
+@assistant_bp.route('/api/assistant/full-review/start', methods=['POST'])
+@rate_limit
+def assistant_full_review_start():
+    """Start (or resume) a background whole-book AI proofreading agent job."""
+    data = request.get_json(silent=True) or {}
+    user_uid = g.current_user['uid'] if g.current_user else None
+
+    project_ids = data.get('project_ids')
+    if not project_ids and data.get('project_id'):
+        project_ids = [data.get('project_id')]
+    clean_ids, err_resp = _check_owned_projects(project_ids, user_uid)
+    if err_resp is not None:
+        return err_resp
+
+    api_key, base_url, model = _resolve_llm_config(data, user_uid=user_uid, role='review')
+    if not api_key:
+        msg = 'API key required in guest mode' if not user_uid else '缺少 API Key 或設定'
+        return jsonify({'status': 'error', 'error': msg}), 400
+
+    resume_job_id = str(data.get('resume_job_id') or '').strip()
+    existing_job = None
+    if resume_job_id:
+        _, existing_job, j_err = _authorize_full_review_job(resume_job_id, user_uid)
+        if j_err is not None:
+            return j_err
+        job_id = resume_job_id
+    else:
+        job_id = str(uuid.uuid4())
+
+    output_language = normalize_output_language(data.get('output_language') or 'zh-HK')
+    focus = str(data.get('focus') or '').strip()
+    issues_filter = data.get('issues') if isinstance(data.get('issues'), list) else None
+    batch_size = int(data.get('batch_size') or 20)
+    concurrency = int(data.get('concurrency') or 4)
+    stop_event = threading.Event()
+
+    init_snapshot = existing_job or {
+        'id': job_id,
+        'title': '全書 AI 校對',
+        'project_ids': clean_ids,
+        'status': 'running',
+        'survey': {},
+        'progress': {
+            'phase': 'loading',
+            'total_paragraphs': 0,
+            'reviewed_paragraphs': 0,
+            'total_batches': 0,
+            'completed_batches': 0,
+            'failed_batches': 0,
+            'suggested_count': 0,
+            'rejected_count': 0,
+            'total_tokens': 0,
+        },
+        'reviewed_keys': [],
+        'suggestions': [],
+        'errors': [],
+    }
+    init_snapshot['status'] = 'running'
+
+    tasks[job_id] = {
+        'id': job_id,
+        'type': 'assistant_full_review',
+        'user_uid': user_uid,
+        'status': 'running',
+        'stop_event': stop_event,
+        'snapshot': init_snapshot,
+    }
+
+    def _on_update(snap):
+        with _FULL_REVIEW_LOCK:
+            if job_id in tasks:
+                tasks[job_id]['snapshot'] = snap
+                tasks[job_id]['status'] = snap.get('status', 'running')
+
+    def _worker():
+        try:
+            snap = run_full_book_review_agent(
+                job_id=job_id,
+                user_uid=user_uid,
+                project_ids=clean_ids,
+                api_key=api_key,
+                base_url=base_url,
+                model=model,
+                output_language=output_language,
+                focus=focus,
+                issues_filter=issues_filter,
+                batch_size=batch_size,
+                concurrency=concurrency,
+                stop_event=stop_event,
+                on_update=_on_update,
+                existing_job=existing_job,
+            )
+            _on_update(snap)
+        except Exception as exc:
+            with _FULL_REVIEW_LOCK:
+                cur_snap = dict((tasks.get(job_id) or {}).get('snapshot') or init_snapshot)
+                errs = list(cur_snap.get('errors') or [])
+                errs.append(str(exc))
+                cur_snap['errors'] = errs[-30:]
+                cur_snap['status'] = 'error'
+                prog = dict(cur_snap.get('progress') or {})
+                prog['phase'] = 'error'
+                cur_snap['progress'] = prog
+                if user_uid:
+                    db.save_assistant_review_job(
+                        user_uid=user_uid,
+                        project_ids=clean_ids,
+                        title=cur_snap.get('title') or '全書 AI 校對',
+                        status='error',
+                        progress=prog,
+                        errors=cur_snap['errors'],
+                        job_id=job_id,
+                    )
+                if job_id in tasks:
+                    tasks[job_id]['snapshot'] = cur_snap
+                    tasks[job_id]['status'] = 'error'
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    return jsonify({
+        'status': 'success',
+        'job_id': job_id,
+        'job': init_snapshot,
+    })
+
+
+@assistant_bp.route('/api/assistant/full-review/<job_id>', methods=['GET', 'DELETE'])
+def assistant_full_review_item(job_id):
+    """Fetch live or saved full-book review job state, or delete it."""
+    user_uid = g.current_user['uid'] if g.current_user else None
+
+    if request.method == 'DELETE':
+        mem_task = tasks.get(job_id)
+        if mem_task and mem_task.get('type') == 'assistant_full_review':
+            if mem_task.get('user_uid') and mem_task.get('user_uid') != user_uid:
+                return jsonify({'status': 'error', 'error': '無權刪除此任務'}), 403
+            if mem_task.get('stop_event'):
+                mem_task['stop_event'].set()
+            tasks.pop(job_id, None)
+        if user_uid:
+            db.delete_assistant_review_job(job_id, user_uid)
+        return jsonify({'status': 'success', 'deleted_id': job_id})
+
+    _, snap, err = _authorize_full_review_job(job_id, user_uid)
+    if err is not None:
+        return err
+    return jsonify({'status': 'success', 'job': snap})
+
+
+@assistant_bp.route('/api/assistant/full-review/<job_id>/stop', methods=['POST'])
+def assistant_full_review_stop(job_id):
+    """Signal a running full-book review job to stop gracefully and keep partial results."""
+    user_uid = g.current_user['uid'] if g.current_user else None
+    mem_task, snap, err = _authorize_full_review_job(job_id, user_uid)
+    if err is not None:
+        return err
+    if mem_task and mem_task.get('stop_event'):
+        mem_task['stop_event'].set()
+    return jsonify({'status': 'success', 'job': snap})
+
+
+@assistant_bp.route('/api/assistant/full-review/<job_id>/resolve', methods=['POST'])
+def assistant_full_review_resolve(job_id):
+    """Accept, dismiss, or undo suggestions from a full-book review job and persist edits to EPUB/TXT."""
+    from routes.quality_bp import _authorize_and_locate_report, _persist_quality_edits, _rescan_task_report
+
+    data = request.get_json(silent=True) or {}
+    user_uid = g.current_user['uid'] if g.current_user else None
+    mem_task, snap, err = _authorize_full_review_job(job_id, user_uid)
+    if err is not None:
+        return err
+
+    action = str(data.get('action') or 'accept').strip().lower()
+    if action not in ('accept', 'dismiss', 'undo'):
+        return jsonify({'status': 'error', 'error': '不支援的操作類型'}), 400
+
+    target_ids = {str(x).strip() for x in (data.get('suggestion_ids') or []) if str(x).strip()}
+    if not target_ids:
+        return jsonify({'status': 'error', 'error': '請先選擇至少一筆校對建議'}), 400
+
+    edited_text = data.get('edited_text')
+    suggestions = list((snap or {}).get('suggestions') or [])
+    edits_by_pid = {}
+    resolved_count = 0
+
+    for idx_i, sg in enumerate(suggestions):
+        if str(sg.get('id') or '') not in target_ids:
+            continue
+        pid = str(sg.get('project_id') or '')
+        para_idx = sg.get('index')
+        if action == 'dismiss':
+            sg = {**sg, 'status': 'dismissed'}
+            suggestions[idx_i] = sg
+            resolved_count += 1
+        elif action == 'accept':
+            new_text = str(edited_text) if (edited_text is not None and len(target_ids) == 1) else str(sg.get('suggested_dst') or '')
+            if pid and para_idx is not None and new_text:
+                edits_by_pid.setdefault(pid, []).append({'index': int(para_idx), 'text': new_text})
+                sg = {**sg, 'suggested_dst': new_text, 'status': 'accepted'}
+                suggestions[idx_i] = sg
+                resolved_count += 1
+        elif action == 'undo':
+            orig_text = str(sg.get('original_dst') or '')
+            if pid and para_idx is not None and orig_text:
+                edits_by_pid.setdefault(pid, []).append({'index': int(para_idx), 'text': orig_text})
+                sg = {**sg, 'status': 'pending'}
+                suggestions[idx_i] = sg
+                resolved_count += 1
+
+    # Persist edits per volume to EPUB/TXT + SQLite chunks + quality report
+    for pid, ed_list in edits_by_pid.items():
+        ctx, ctx_err = _authorize_and_locate_report(pid, user_uid=user_uid, flask_response=False)
+        if ctx_err is not None or not ctx:
+            return jsonify({'status': 'error', 'error': f'找不到書卷或無權修改: {pid}'}), 404
+        if not ctx.get('report_path') or not os.path.exists(ctx['report_path']):
+            _, rescan_err = _rescan_task_report(ctx, pid)
+            if rescan_err:
+                return jsonify({'status': 'error', 'error': f'建立校對報告失敗: {rescan_err}'}), 500
+        _, persist_err = _persist_quality_edits(pid, ed_list, user_uid=user_uid, flask_response=False)
+        if persist_err is not None:
+            return jsonify(persist_err[0]), persist_err[1]
+
+    with _FULL_REVIEW_LOCK:
+        snap['suggestions'] = suggestions
+        if mem_task:
+            mem_task['snapshot'] = snap
+        if user_uid:
+            db.save_assistant_review_job(
+                user_uid=user_uid,
+                project_ids=snap.get('project_ids') or [],
+                title=snap.get('title') or '全書 AI 校對',
+                status=snap.get('status') or 'completed',
+                suggestions=suggestions,
+                job_id=job_id,
+            )
+
+    return jsonify({
+        'status': 'success',
+        'action': action,
+        'resolved_count': resolved_count,
+        'updated_volumes': sorted(edits_by_pid.keys()),
+        'suggestions': suggestions,
     })

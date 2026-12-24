@@ -367,6 +367,7 @@ function renderAssistantWorkspace(skipHistoryFetch = false) {
     _renderAssistantHistoryBar();
     if (!skipHistoryFetch) {
         refreshAssistantHistory(true);
+        refreshAssistantFullReviewForSelection();
     }
 }
 
@@ -687,35 +688,119 @@ function _renderRelationsGraph(relations) {
         return;
     }
 
-    // Build deterministic SVG radial graph using KTale warm editorial palette (NO blue)
+    // Build deterministic force-directed graph using KTale warm editorial palette (NO blue)
     const nodes = [];
     const seen = new Set();
+    const degree = {};
     relations.forEach(r => {
+        if (r.from) degree[r.from] = (degree[r.from] || 0) + 1;
+        if (r.to) degree[r.to] = (degree[r.to] || 0) + 1;
         if (r.from && !seen.has(r.from)) { seen.add(r.from); nodes.push(r.from); }
         if (r.to && !seen.has(r.to)) { seen.add(r.to); nodes.push(r.to); }
     });
     const maxNodes = nodes.slice(0, 14);
-    const width = 820;
-    const height = maxNodes.length > 8 ? 460 : 410;
-    const cx = width / 2;
-    const cy = height / 2;
-    const rx = 255;
-    const ry = maxNodes.length > 8 ? 148 : 126;
+    const maxSet = new Set(maxNodes);
     const pos = {};
     maxNodes.forEach((name, idx) => {
         const angle = (2 * Math.PI * idx) / Math.max(1, maxNodes.length) - Math.PI / 2;
-        const label = String(name).length > 12 ? String(name).slice(0, 11) + '…' : String(name);
-        const boxW = Math.max(78, Math.round(_assistantMeasureTextPx(label, 12.5, 7.5) + 22));
-        const x = Math.round(cx + rx * Math.cos(angle));
-        const y = Math.round(cy + ry * Math.sin(angle));
-        pos[name] = { x, y, boxW, boxH: 34, label, full: String(name) };
+        const label = String(name).length > 14 ? String(name).slice(0, 13) + '…' : String(name);
+        const boxW = Math.max(82, Math.round(_assistantMeasureTextPx(label, 12.5, 7.5) + 22));
+        pos[name] = {
+            x: 340 * Math.cos(angle),
+            y: 230 * Math.sin(angle),
+            boxW,
+            boxH: 34,
+            label,
+            full: String(name),
+            deg: degree[name] || 1,
+        };
+    });
+
+    // Deterministic force-directed relaxation so connected nodes stay well spaced and disconnected clusters separate cleanly
+    const activeEdges = relations.filter(r => maxSet.has(r.from) && maxSet.has(r.to) && r.from !== r.to);
+    const idealLen = maxNodes.length <= 5 ? 210 : 250;
+    for (let iter = 0; iter < 110; iter++) {
+        const forces = {};
+        maxNodes.forEach(n => { forces[n] = { fx: 0, fy: 0 }; });
+
+        // Pairwise rectangle-aware repulsion
+        for (let i = 0; i < maxNodes.length; i++) {
+            for (let j = i + 1; j < maxNodes.length; j++) {
+                const n1 = maxNodes[i];
+                const n2 = maxNodes[j];
+                const a = pos[n1];
+                const b = pos[n2];
+                let dx = b.x - a.x;
+                let dy = b.y - a.y;
+                if (dx === 0 && dy === 0) {
+                    dx = 1 + (i % 3);
+                    dy = 1 + (j % 3);
+                }
+                const dist = Math.hypot(dx, dy) || 1;
+                const rep = 22000 / (dist * dist + 180);
+                let fx = (dx / dist) * rep;
+                let fy = (dy / dist) * rep;
+
+                // Extra separation if bounding boxes are close
+                const minSepX = (a.boxW + b.boxW) / 2 + 85;
+                const minSepY = 92;
+                if (Math.abs(dx) < minSepX && Math.abs(dy) < minSepY) {
+                    const push = 14;
+                    fx += (dx >= 0 ? 1 : -1) * push;
+                    fy += (dy >= 0 ? 1 : -1) * (push * 0.85);
+                }
+                forces[n1].fx -= fx;
+                forces[n1].fy -= fy;
+                forces[n2].fx += fx;
+                forces[n2].fy += fy;
+            }
+        }
+
+        // Edge spring attraction toward idealLen
+        activeEdges.forEach(e => {
+            const a = pos[e.from];
+            const b = pos[e.to];
+            const dx = b.x - a.x;
+            const dy = b.y - a.y;
+            const dist = Math.hypot(dx, dy) || 1;
+            const f = (dist - idealLen) * 0.065;
+            const fx = (dx / dist) * f;
+            const fy = (dy / dist) * f;
+            forces[e.from].fx += fx;
+            forces[e.from].fy += fy;
+            forces[e.to].fx -= fx;
+            forces[e.to].fy -= fy;
+        });
+
+        // Gentle centering pull to keep disconnected groups cohesive
+        maxNodes.forEach(n => {
+            forces[n].fx -= pos[n].x * 0.025;
+            forces[n].fy -= pos[n].y * 0.025;
+            const stepCap = 24;
+            const mag = Math.hypot(forces[n].fx, forces[n].fy) || 1;
+            const scale = mag > stepCap ? stepCap / mag : 1;
+            pos[n].x += forces[n].fx * scale;
+            pos[n].y += forces[n].fy * scale;
+        });
+    }
+
+    // Round positions & seed collision list with every node box
+    const _overlaps = (boxA, boxB) => !(boxA.x2 < boxB.x1 || boxA.x1 > boxB.x2 || boxA.y2 < boxB.y1 || boxA.y1 > boxB.y2);
+    const placedBoxes = [];
+    maxNodes.forEach(name => {
+        const p = pos[name];
+        p.x = Math.round(p.x);
+        p.y = Math.round(p.y);
+        placedBoxes.push({
+            x1: p.x - p.boxW / 2 - 8,
+            y1: p.y - p.boxH / 2 - 8,
+            x2: p.x + p.boxW / 2 + 8,
+            y2: p.y + p.boxH / 2 + 8,
+        });
     });
 
     const pairGroups = new Map();
-    relations.forEach((r, idx) => {
-        const p1 = pos[r.from];
-        const p2 = pos[r.to];
-        if (!p1 || !p2) return;
+    activeEdges.forEach((r, idx) => {
         const pairKey = [r.from, r.to].sort().join('|||');
         if (!pairGroups.has(pairKey)) pairGroups.set(pairKey, []);
         pairGroups.get(pairKey).push({ r, idx });
@@ -723,6 +808,17 @@ function _renderRelationsGraph(relations) {
 
     const linesSvgParts = [];
     const edgeLabelsSvgParts = [];
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    const _expandBounds = (x1, y1, x2, y2) => {
+        if (x1 < minX) minX = x1;
+        if (y1 < minY) minY = y1;
+        if (x2 > maxX) maxX = x2;
+        if (y2 > maxY) maxY = y2;
+    };
+    maxNodes.forEach(n => {
+        const p = pos[n];
+        _expandBounds(p.x - p.boxW / 2, p.y - p.boxH / 2, p.x + p.boxW / 2, p.y + p.boxH / 2);
+    });
 
     pairGroups.forEach((group, pairKey) => {
         const count = group.length;
@@ -738,54 +834,97 @@ function _renderRelationsGraph(relations) {
         group.forEach(({ r }, gIdx) => {
             const p1 = pos[r.from];
             const p2 = pos[r.to];
-            const offset = count === 1 ? 0 : (gIdx - (count - 1) / 2) * 58;
+            const baseOffset = count === 1 ? 0 : (gIdx - (count - 1) / 2) * 54;
 
             const startPt = _assistantClipLineToBoxEdge(p2.x, p2.y, p1.x, p1.y, p1.boxW, p1.boxH, 2);
             const endPt = _assistantClipLineToBoxEdge(p1.x, p1.y, p2.x, p2.y, p2.boxW, p2.boxH, 5);
-            const mx = (startPt.x + endPt.x) / 2;
-            const my = (startPt.y + endPt.y) / 2;
-
-            const ctrlX = Math.round(mx + nx * offset * 2);
-            const ctrlY = Math.round(my + ny * offset * 2);
             const rawRel = String(r.relation || '').trim();
             if (!rawRel) return;
             const lines = _assistantWrapRelationLines(rawRel, 148);
             const maxLineW = Math.max(...lines.map(ln => _assistantMeasureTextPx(ln, 11, 6.8)));
             const pillW = Math.max(58, Math.round(maxLineW + 18));
             const pillH = lines.length > 1 ? 34 : 22;
-            const padX = Math.ceil(pillW / 2) + 8;
-            const padY = Math.ceil(pillH / 2) + 8;
-            const midX = Math.max(padX, Math.min(width - padX, Math.round(mx + nx * offset)));
-            const midY = Math.max(padY, Math.min(height - padY, Math.round(my + ny * offset)));
 
-            const textEl = lines.length > 1
-                ? `<text x="${midX}" y="${midY - 3}" text-anchor="middle" font-size="10.5" fill="#524D45">${escapeHtml(lines[0])}</text>`
-                  + `<text x="${midX}" y="${midY + 11}" text-anchor="middle" font-size="10.5" fill="#524D45">${escapeHtml(lines[1])}</text>`
-                : `<text x="${midX}" y="${midY + 4}" text-anchor="middle" font-size="10.8" fill="#524D45">${escapeHtml(lines[0])}</text>`;
+            // Search along curve parameter t and perpendicular normal offset for a spot overlapping ZERO nodes or other labels
+            let chosenX = Math.round((startPt.x + endPt.x) / 2 + nx * baseOffset);
+            let chosenY = Math.round((startPt.y + endPt.y) / 2 + ny * baseOffset);
+            let chosenBox = null;
+            const tCands = [0.5, 0.42, 0.58, 0.34, 0.66];
+            const offDeltas = [0, 28, -28, 56, -56, 84, -84, 114, -114];
+            let foundSpot = false;
+            for (const od of offDeltas) {
+                if (foundSpot) break;
+                const off = baseOffset + od;
+                for (const t of tCands) {
+                    const bx = startPt.x + (endPt.x - startPt.x) * t + nx * off;
+                    const by = startPt.y + (endPt.y - startPt.y) * t + ny * off;
+                    const cand = {
+                        x1: Math.round(bx - pillW / 2 - 4),
+                        y1: Math.round(by - pillH / 2 - 4),
+                        x2: Math.round(bx + pillW / 2 + 4),
+                        y2: Math.round(by + pillH / 2 + 4),
+                    };
+                    if (!placedBoxes.some(pbx => _overlaps(cand, pbx))) {
+                        chosenX = Math.round(bx);
+                        chosenY = Math.round(by);
+                        chosenBox = cand;
+                        foundSpot = true;
+                        break;
+                    }
+                }
+            }
+            if (!chosenBox) {
+                chosenBox = {
+                    x1: chosenX - Math.round(pillW / 2) - 4,
+                    y1: chosenY - Math.round(pillH / 2) - 4,
+                    x2: chosenX + Math.round(pillW / 2) + 4,
+                    y2: chosenY + Math.round(pillH / 2) + 4,
+                };
+            }
+            placedBoxes.push(chosenBox);
+            _expandBounds(chosenBox.x1, chosenBox.y1, chosenBox.x2, chosenBox.y2);
 
-            if (offset === 0) {
+            // Make quadratic Bezier pass directly through (chosenX, chosenY) at t=0.5
+            const straightMidX = (startPt.x + endPt.x) / 2;
+            const straightMidY = (startPt.y + endPt.y) / 2;
+            const distFromLine = Math.hypot(chosenX - straightMidX, chosenY - straightMidY);
+            if (distFromLine < 4) {
                 linesSvgParts.push(
                     `<line x1="${startPt.x}" y1="${startPt.y}" x2="${endPt.x}" y2="${endPt.y}" stroke="#C9BFA9" stroke-width="1.6" marker-end="url(#assistantRelArrow)" />`
                 );
             } else {
+                const ctrlX = Math.round(2 * chosenX - straightMidX);
+                const ctrlY = Math.round(2 * chosenY - straightMidY);
+                _expandBounds(ctrlX, ctrlY, ctrlX, ctrlY);
                 linesSvgParts.push(
                     `<path d="M ${startPt.x} ${startPt.y} Q ${ctrlX} ${ctrlY} ${endPt.x} ${endPt.y}" fill="none" stroke="#C9BFA9" stroke-width="1.6" marker-end="url(#assistantRelArrow)" />`
                 );
             }
 
+            const textEl = lines.length > 1
+                ? `<text x="${chosenX}" y="${chosenY - 3}" text-anchor="middle" font-size="10.5" fill="#524D45">${escapeHtml(lines[0])}</text>`
+                  + `<text x="${chosenX}" y="${chosenY + 11}" text-anchor="middle" font-size="10.5" fill="#524D45">${escapeHtml(lines[1])}</text>`
+                : `<text x="${chosenX}" y="${chosenY + 4}" text-anchor="middle" font-size="10.8" fill="#524D45">${escapeHtml(lines[0])}</text>`;
+
             edgeLabelsSvgParts.push(`
                 <g>
                     <title>${escapeHtml(`${r.from} → ${r.to}：${rawRel}`)}</title>
-                    <rect x="${midX - pillW / 2}" y="${midY - pillH / 2}" width="${pillW}" height="${pillH}" rx="5" fill="#FFFDF9" stroke="#DDD6CA" stroke-width="1.1" />
+                    <rect x="${chosenX - pillW / 2}" y="${chosenY - pillH / 2}" width="${pillW}" height="${pillH}" rx="5" fill="#FFFDF9" stroke="#DDD6CA" stroke-width="1.1" />
                     ${textEl}
                 </g>
             `);
         });
     });
 
-    const nodesSvg = maxNodes.map((name, idx) => {
+    // Highlight highest-degree hub node
+    let primaryName = maxNodes[0];
+    maxNodes.forEach(n => {
+        if ((pos[n].deg || 0) > (pos[primaryName].deg || 0)) primaryName = n;
+    });
+
+    const nodesSvg = maxNodes.map(name => {
         const p = pos[name];
-        const isPrimary = idx === 0;
+        const isPrimary = name === primaryName;
         const fill = isPrimary ? '#2F5241' : '#EFE6D8';
         const textFill = isPrimary ? '#FFFDF9' : '#1F1D1A';
         const stroke = isPrimary ? '#244133' : '#C9BFA9';
@@ -807,6 +946,13 @@ function _renderRelationsGraph(relations) {
     `;
     const edgesSvg = defsSvg + linesSvgParts.join('') + edgeLabelsSvgParts.join('');
 
+    if (!Number.isFinite(minX)) { minX = -320; minY = -200; maxX = 320; maxY = 200; }
+    const pad = 34;
+    const vbX = Math.round(minX - pad);
+    const vbY = Math.round(minY - pad);
+    const vbW = Math.max(520, Math.round((maxX - minX) + pad * 2));
+    const vbH = Math.max(260, Math.round((maxY - minY) + pad * 2));
+
     const rowsHtml = relations.map(r => `
         <tr>
             <td><strong>${escapeHtml(r.from)}</strong></td>
@@ -818,7 +964,7 @@ function _renderRelationsGraph(relations) {
 
     container.innerHTML = `
         <div class="assistant-svg-wrap">
-            <svg viewBox="0 0 ${width} ${height}" class="assistant-rel-svg" role="img" aria-label="角色關係圖">
+            <svg viewBox="${vbX} ${vbY} ${vbW} ${vbH}" class="assistant-rel-svg" role="img" aria-label="角色關係圖">
                 ${edgesSvg}
                 ${nodesSvg}
             </svg>
@@ -1066,4 +1212,400 @@ async function applyAssistantProposal(idx, opts = { glossary: true, replace: fal
 
 function clearAssistantSession() {
     startNewAssistantSession();
+}
+
+// ==================== AI 全書校對 Agent ====================
+
+const ASSISTANT_REVIEW_PREFS_KEY = 'ktale_assistant_review_prefs';
+
+const _assistantReviewState = {
+    jobId: null,
+    job: null,
+    pollTimer: null,
+    issueFilter: 'all',
+    statusFilter: 'pending',
+    scopeKeyLoaded: null,
+};
+
+const _FULL_REVIEW_ISSUE_LABELS = {
+    name: '人名',
+    gender: '性別',
+    pronoun: '代詞',
+    omission: '漏譯',
+    mistranslation: '誤譯',
+    address: '稱謂',
+    style: '語氣',
+    residue: '殘留',
+    other: '其他',
+};
+
+function _loadAssistantReviewPrefs() {
+    try {
+        const raw = localStorage.getItem(ASSISTANT_REVIEW_PREFS_KEY);
+        const prefs = raw ? JSON.parse(raw) : {};
+        const cEl = document.getElementById('assistantReviewConcurrency');
+        const bEl = document.getElementById('assistantReviewBatchSize');
+        if (cEl && prefs.concurrency) cEl.value = prefs.concurrency;
+        if (bEl && prefs.batchSize) bEl.value = prefs.batchSize;
+    } catch (_) { /* ignore */ }
+}
+
+function saveAssistantReviewPrefs() {
+    try {
+        const cVal = Math.max(1, Math.min(20, parseInt(document.getElementById('assistantReviewConcurrency')?.value, 10) || 4));
+        const bVal = Math.max(5, Math.min(40, parseInt(document.getElementById('assistantReviewBatchSize')?.value, 10) || 20));
+        localStorage.setItem(ASSISTANT_REVIEW_PREFS_KEY, JSON.stringify({ concurrency: cVal, batchSize: bVal }));
+    } catch (_) { /* ignore */ }
+}
+
+function _stopFullReviewPolling() {
+    if (_assistantReviewState.pollTimer) {
+        clearTimeout(_assistantReviewState.pollTimer);
+        _assistantReviewState.pollTimer = null;
+    }
+}
+
+async function refreshAssistantFullReviewForSelection() {
+    _loadAssistantReviewPrefs();
+    const pids = _assistantState.selectedProjectIds || [];
+    const curScope = _assistantScopeKey(pids);
+    if (!curScope) {
+        _stopFullReviewPolling();
+        _assistantReviewState.jobId = null;
+        _assistantReviewState.job = null;
+        _assistantReviewState.scopeKeyLoaded = null;
+        _renderAssistantFullReview();
+        return;
+    }
+    if (_assistantReviewState.scopeKeyLoaded === curScope && _assistantReviewState.job) {
+        _renderAssistantFullReview();
+        return;
+    }
+    _stopFullReviewPolling();
+    _assistantReviewState.scopeKeyLoaded = curScope;
+    _assistantReviewState.jobId = null;
+    _assistantReviewState.job = null;
+
+    if (!_assistantIsAuthenticated()) {
+        _renderAssistantFullReview();
+        return;
+    }
+    try {
+        const resp = await apiFetch(`/api/assistant/full-review/list?project_ids=${encodeURIComponent(pids.join(','))}&include_latest=1`, { method: 'GET' });
+        const data = await resp.json();
+        if (resp.ok && data.status === 'success' && data.latest_job) {
+            _assistantReviewState.job = data.latest_job;
+            _assistantReviewState.jobId = data.latest_job.id;
+            if (data.latest_job.status === 'running') {
+                _scheduleFullReviewPoll(data.latest_job.id);
+            }
+        }
+    } catch (err) {
+        console.warn('Failed to load full-book review job:', err);
+    }
+    _renderAssistantFullReview();
+}
+
+function _scheduleFullReviewPoll(jobId) {
+    _stopFullReviewPolling();
+    _assistantReviewState.pollTimer = setTimeout(async () => {
+        try {
+            const resp = await apiFetch(`/api/assistant/full-review/${encodeURIComponent(jobId)}`, { method: 'GET' });
+            const data = await resp.json();
+            if (resp.ok && data.status === 'success' && data.job) {
+                _assistantReviewState.job = data.job;
+                _renderAssistantFullReview();
+                if (data.job.status === 'running') {
+                    _scheduleFullReviewPoll(jobId);
+                    return;
+                }
+                if (data.job.status === 'completed') {
+                    const count = (data.job.suggestions || []).length;
+                    showToast(`AI 全書校對完成：共發現 ${count} 條待審建議`);
+                } else if (data.job.status === 'stopped') {
+                    showToast('AI 全書校對已暫停，可隨時點「繼續上次校對」接續掃描');
+                }
+            }
+        } catch (err) {
+            console.warn('Full review poll error:', err);
+            _scheduleFullReviewPoll(jobId);
+        }
+    }, 1800);
+}
+
+async function startAssistantFullReview(resume = false) {
+    const pids = _assistantState.selectedProjectIds || [];
+    if (pids.length === 0) {
+        showToast('請先勾選至少一本書或合集分卷');
+        return;
+    }
+    saveAssistantReviewPrefs();
+    const focus = document.getElementById('assistantReviewFocusInput')?.value.trim() || '';
+    const concurrency = Math.max(1, Math.min(20, parseInt(document.getElementById('assistantReviewConcurrency')?.value, 10) || 4));
+    const batchSize = Math.max(5, Math.min(40, parseInt(document.getElementById('assistantReviewBatchSize')?.value, 10) || 20));
+
+    const llm = _assistantGetLlmPayload();
+    const reqRole = llm.role;
+    delete llm.role;
+
+    const resumeJobId = (resume && _assistantReviewState.job && _assistantReviewState.job.id)
+        ? _assistantReviewState.job.id
+        : undefined;
+
+    try {
+        const resp = await apiFetch('/api/assistant/full-review/start', {
+            method: 'POST',
+            byokRole: reqRole,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                project_ids: pids,
+                focus,
+                concurrency,
+                batch_size: batchSize,
+                resume_job_id: resumeJobId,
+                ...llm,
+            }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || `HTTP ${resp.status}`);
+        }
+        _assistantReviewState.jobId = data.job_id;
+        _assistantReviewState.job = data.job;
+        _assistantReviewState.scopeKeyLoaded = _assistantScopeKey(pids);
+        _assistantReviewState.issueFilter = 'all';
+        _assistantReviewState.statusFilter = 'pending';
+        _renderAssistantFullReview();
+        _scheduleFullReviewPoll(data.job_id);
+    } catch (err) {
+        showToast('啟動全書校對失敗: ' + err.message);
+    }
+}
+
+async function stopAssistantFullReview() {
+    const jobId = _assistantReviewState.jobId;
+    if (!jobId) return;
+    try {
+        const resp = await apiFetch(`/api/assistant/full-review/${encodeURIComponent(jobId)}/stop`, { method: 'POST' });
+        const data = await resp.json();
+        if (resp.ok && data.status === 'success' && data.job) {
+            _assistantReviewState.job = data.job;
+            _renderAssistantFullReview();
+        }
+        showToast('正在停止並保存已完成進度...');
+    } catch (err) {
+        showToast('停止失敗: ' + err.message);
+    }
+}
+
+function setAssistantFullReviewFilter(kind, value) {
+    if (kind === 'issue') _assistantReviewState.issueFilter = value;
+    if (kind === 'status') _assistantReviewState.statusFilter = value;
+    _renderAssistantFullReview();
+}
+
+async function resolveAssistantFullReview(action, suggestionIds, editedTextareaId = null) {
+    const jobId = _assistantReviewState.jobId;
+    if (!jobId || !Array.isArray(suggestionIds) || suggestionIds.length === 0) return;
+    const editedText = editedTextareaId
+        ? (document.getElementById(editedTextareaId)?.value ?? undefined)
+        : undefined;
+
+    try {
+        const resp = await apiFetch(`/api/assistant/full-review/${encodeURIComponent(jobId)}/resolve`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                action,
+                suggestion_ids: suggestionIds,
+                edited_text: editedText,
+            }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || `HTTP ${resp.status}`);
+        }
+        if (_assistantReviewState.job) {
+            _assistantReviewState.job.suggestions = data.suggestions || [];
+        }
+        _renderAssistantFullReview();
+        const label = action === 'accept' ? '已寫回書檔' : (action === 'undo' ? '已復原為原譯' : '已略過');
+        showToast(`${label}（${data.resolved_count || suggestionIds.length} 條）`);
+    } catch (err) {
+        showToast('套用全書校對修訂失敗: ' + err.message);
+    }
+}
+
+function _renderAssistantFullReview() {
+    const startBtn = document.getElementById('btnStartFullReview');
+    const resumeBtn = document.getElementById('btnResumeFullReview');
+    const stopBtn = document.getElementById('btnStopFullReview');
+    const progEl = document.getElementById('assistantFullReviewProgress');
+    const surveyEl = document.getElementById('assistantFullReviewSurvey');
+    const resEl = document.getElementById('assistantFullReviewResults');
+    if (!resEl) return;
+
+    const job = _assistantReviewState.job;
+    const isRunning = Boolean(job && job.status === 'running');
+    const canResume = Boolean(job && job.status === 'stopped');
+
+    if (startBtn) {
+        startBtn.disabled = isRunning;
+        startBtn.textContent = isRunning ? '校對進行中...' : '啟動 AI 全書校對';
+    }
+    if (resumeBtn) resumeBtn.classList.toggle('hidden', !canResume || isRunning);
+    if (stopBtn) stopBtn.classList.toggle('hidden', !isRunning);
+
+    if (!job) {
+        if (progEl) progEl.classList.add('hidden');
+        if (surveyEl) surveyEl.classList.add('hidden');
+        resEl.innerHTML = '<div class="assistant-sub-empty">點擊「啟動 AI 全書校對」後，AI 將先建立全書人物帳本，再從頭到尾逐段掃描所有已選書卷。</div>';
+        return;
+    }
+
+    const prog = job.progress || {};
+    const totalParas = Number(prog.total_paragraphs || 0);
+    const doneParas = Number(prog.reviewed_paragraphs || 0);
+    const pct = totalParas > 0 ? Math.min(100, Math.round((doneParas / totalParas) * 100)) : (job.status === 'completed' ? 100 : 0);
+    const phaseMap = {
+        loading: '正在載入書卷段落…',
+        surveying: '步驟 1/2：全書人物／性別／視角普查中…',
+        reviewing: '步驟 2/2：全書逐段 AI 審校中…',
+        completed: '全書掃描完成',
+        stopped: '已暫停（可接續掃描）',
+        error: '校對異常中止',
+    };
+    const phaseText = phaseMap[prog.phase || job.status] || job.status;
+    const errList = Array.isArray(job.errors) ? job.errors : [];
+
+    if (progEl) {
+        progEl.classList.remove('hidden');
+        progEl.innerHTML = `
+            <div class="assistant-fullrev-progress-head">
+                <strong>${escapeHtml(phaseText)}</strong>
+                <span>已掃描 ${doneParas} / ${totalParas} 段（${pct}%）· 批數 ${prog.completed_batches || 0}/${prog.total_batches || 0} · 建議 ${prog.suggested_count || 0} 條 · 耗用 ${prog.total_tokens || 0} Tokens</span>
+            </div>
+            <div class="assistant-fullrev-bar-track"><div class="assistant-fullrev-bar-fill" style="width:${pct}%;"></div></div>
+            ${errList.length > 0 ? `<div style="margin-top:8px;font-size:12px;color:var(--accent-danger);">失敗批次（${errList.length}）：${escapeHtml(errList.slice(0, 3).join(' | '))}</div>` : ''}
+        `;
+    }
+
+    const survey = job.survey || {};
+    const castPeople = Array.isArray(survey.people) ? survey.people : [];
+    if (surveyEl) {
+        if (castPeople.length > 0 || survey.narration) {
+            surveyEl.classList.remove('hidden');
+            const peopleBadges = castPeople.slice(0, 18).map(p => (
+                `<span class="badge" style="background:var(--bg-surface);border:1px solid var(--border-hairline);color:var(--text-ink);">${escapeHtml(p.name)}（${escapeHtml(p.gender || '未知')}）</span>`
+            )).join(' ');
+            surveyEl.innerHTML = `
+                <details>
+                    <summary style="cursor:pointer;font-weight:600;">全書人物基準帳本（已辨識 ${castPeople.length} 位主要人物）</summary>
+                    ${survey.narration ? `<div style="margin-top:6px;color:var(--text-muted);">敘事視角：${escapeHtml(survey.narration)}</div>` : ''}
+                    <div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px;">${peopleBadges}</div>
+                </details>
+            `;
+        } else {
+            surveyEl.classList.add('hidden');
+        }
+    }
+
+    const allSuggestions = Array.isArray(job.suggestions) ? job.suggestions : [];
+    if (allSuggestions.length === 0) {
+        resEl.innerHTML = isRunning
+            ? '<div class="assistant-sub-empty">正在掃描全書段落，發現可改進之處會即時列出…</div>'
+            : '<div class="assistant-sub-empty">本次掃描未發現需修訂的問題段落（或建議皆未通過證據安全檢查）。</div>';
+        return;
+    }
+
+    const pendingCount = allSuggestions.filter(s => (s.status || 'pending') === 'pending').length;
+    const acceptedCount = allSuggestions.filter(s => s.status === 'accepted').length;
+    const dismissedCount = allSuggestions.filter(s => s.status === 'dismissed').length;
+
+    const statusScoped = allSuggestions.filter(s => {
+        const st = s.status || 'pending';
+        return _assistantReviewState.statusFilter === 'all' || st === _assistantReviewState.statusFilter;
+    });
+
+    const issueCounts = {};
+    statusScoped.forEach(s => {
+        const iss = s.issue || 'other';
+        issueCounts[iss] = (issueCounts[iss] || 0) + 1;
+    });
+
+    const visible = statusScoped.filter(s => _assistantReviewState.issueFilter === 'all' || (s.issue || 'other') === _assistantReviewState.issueFilter);
+    const pendingVisibleIds = visible.filter(s => (s.status || 'pending') === 'pending').map(s => s.id);
+
+    const statusPills = [
+        ['pending', `待處理 (${pendingCount})`],
+        ['accepted', `已套用 (${acceptedCount})`],
+        ['dismissed', `已略過 (${dismissedCount})`],
+        ['all', `全部 (${allSuggestions.length})`],
+    ].map(([val, lbl]) => (
+        `<button type="button" class="glossary-pill ${_assistantReviewState.statusFilter === val ? 'active' : ''}" onclick="setAssistantFullReviewFilter('status', '${val}')">${lbl}</button>`
+    )).join('');
+
+    const issuePills = [
+        `<button type="button" class="glossary-pill ${_assistantReviewState.issueFilter === 'all' ? 'active' : ''}" onclick="setAssistantFullReviewFilter('issue', 'all')">全部分類 (${statusScoped.length})</button>`,
+        ...Object.keys(issueCounts).map(k => (
+            `<button type="button" class="glossary-pill ${_assistantReviewState.issueFilter === k ? 'active' : ''}" onclick="setAssistantFullReviewFilter('issue', '${escapeHtml(k)}')">${escapeHtml(_FULL_REVIEW_ISSUE_LABELS[k] || k)} (${issueCounts[k]})</button>`
+        )),
+    ].join('');
+
+    const bulkActions = pendingVisibleIds.length > 0
+        ? `<div style="display:flex;gap:8px;flex-wrap:wrap;">
+             <button type="button" class="btn btn-secondary btn-sm" onclick='resolveAssistantFullReview("dismiss", ${JSON.stringify(pendingVisibleIds)})'>全部略過 (${pendingVisibleIds.length})</button>
+             <button type="button" class="btn btn-primary btn-sm" onclick='resolveAssistantFullReview("accept", ${JSON.stringify(pendingVisibleIds)})'>一鍵套用並寫回書檔 (${pendingVisibleIds.length})</button>
+           </div>`
+        : '';
+
+    const cardsHtml = visible.length === 0
+        ? '<div class="assistant-sub-empty">此篩選條件下目前沒有建議卡。</div>'
+        : visible.map(sg => {
+            const st = sg.status || 'pending';
+            const issueLabel = _FULL_REVIEW_ISSUE_LABELS[sg.issue || 'other'] || sg.issue || '其他';
+            const taId = `fullRevEdit_${sg.id}`;
+            const actionBtns = st === 'accepted'
+                ? `<button type="button" class="btn btn-secondary btn-sm" onclick="resolveAssistantFullReview('undo', ['${escapeHtml(sg.id)}'])">復原為原譯</button>`
+                : st === 'dismissed'
+                    ? `<button type="button" class="btn btn-secondary btn-sm" onclick="resolveAssistantFullReview('accept', ['${escapeHtml(sg.id)}'], '${taId}')">仍套用此修改</button>`
+                    : `<button type="button" class="btn btn-secondary btn-sm" onclick="resolveAssistantFullReview('dismiss', ['${escapeHtml(sg.id)}'])">略過</button>
+                       <button type="button" class="btn btn-primary btn-sm" onclick="resolveAssistantFullReview('accept', ['${escapeHtml(sg.id)}'], '${taId}')">接受並寫回書檔</button>`;
+
+            return `
+                <div class="assistant-fullrev-card ${st}">
+                    <div class="assistant-fullrev-card-head">
+                        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                            <span class="badge badge-processing">${escapeHtml(sg.volume_label || '本書')} #${sg.index}</span>
+                            <span class="badge" style="background:var(--bg-surface);border:1px solid var(--border-hairline);color:var(--accent-warning);">${escapeHtml(issueLabel)}</span>
+                            ${sg.term && sg.term_to ? `<span style="font-size:12px;color:var(--text-muted);">${escapeHtml(sg.term)} → ${escapeHtml(sg.term_to)}</span>` : ''}
+                        </div>
+                        <div style="display:flex;gap:6px;flex-wrap:wrap;">${actionBtns}</div>
+                    </div>
+                    ${sg.src ? `<div class="assistant-fullrev-src">${escapeHtml(sg.src)}</div>` : ''}
+                    <div class="assistant-fullrev-diff">
+                        <div class="assistant-fullrev-box">
+                            <div class="assistant-fullrev-box-label">原譯文</div>
+                            <div>${escapeHtml(sg.original_dst || '')}</div>
+                        </div>
+                        <div class="assistant-fullrev-box">
+                            <div class="assistant-fullrev-box-label">AI 建議修訂（可微調後套用）</div>
+                            <textarea class="form-input" id="${taId}" rows="2" style="padding:6px 8px;font-size:13px;" ${st === 'accepted' ? 'disabled' : ''}>${escapeHtml(sg.suggested_dst || '')}</textarea>
+                        </div>
+                    </div>
+                    ${sg.reason ? `<div class="assistant-fullrev-reason">依據：${escapeHtml(sg.reason)}</div>` : ''}
+                </div>
+            `;
+        }).join('');
+
+    resEl.innerHTML = `
+        <div class="assistant-fullrev-filterbar">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">${statusPills}</div>
+            ${bulkActions}
+        </div>
+        <div class="assistant-fullrev-filterbar">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">${issuePills}</div>
+        </div>
+        ${cardsHtml}
+    `;
 }

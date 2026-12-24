@@ -854,6 +854,7 @@
                         <button type="button" class="btn btn-primary btn-sm" onclick="sendAssistantPrompt('relations')">整理角色關係圖</button>
                         <button type="button" class="btn btn-secondary btn-sm" onclick="sendAssistantPrompt('evolution')">追蹤跨卷稱謂變化</button>
                         <button type="button" class="btn btn-secondary btn-sm" onclick="sendAssistantPrompt('rename_audit')">檢查不一致／產出改名建議卡</button>
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="document.getElementById('assistantFullReviewCard')?.scrollIntoView({behavior:'smooth', block:'start'})">全書校對 Agent ↓</button>
                     </div>
                 </div>
 
@@ -874,6 +875,36 @@
                         <div id="assistantProposalsPanel">
                             <div class="assistant-sub-empty">尚無改名建議卡。您可以直接要求改名或點擊「檢查不一致／產出改名建議卡」。</div>
                         </div>
+                    </div>
+                </div>
+
+                <div class="card" id="assistantFullReviewCard">
+                    <div class="card-header-row">
+                        <div>
+                            <div class="card-title" style="margin:0;">AI 全書校對 Agent（逐段掃描）</div>
+                            <div class="card-subtitle" style="margin:4px 0 0;">先進行全書人物／性別／視角普查，再併發逐段審校 100% 段落並產出含證據的待審修訂卡（支援中斷續查，確認後直接寫回 EPUB / TXT）</div>
+                        </div>
+                    </div>
+
+                    <div class="assistant-fullrev-controls">
+                        <input type="text" class="form-input assistant-fullrev-focus" id="assistantReviewFocusInput" placeholder="選填：本次重點（例如：只看人名與代詞性別、檢查敬語口吻；留空則全面校對）">
+                        <label class="assistant-fullrev-num">
+                            <span>並發</span>
+                            <input type="number" class="form-input" id="assistantReviewConcurrency" min="1" max="20" value="4" onchange="saveAssistantReviewPrefs()">
+                        </label>
+                        <label class="assistant-fullrev-num">
+                            <span>每批段數</span>
+                            <input type="number" class="form-input" id="assistantReviewBatchSize" min="5" max="40" value="20" onchange="saveAssistantReviewPrefs()">
+                        </label>
+                        <button type="button" class="btn btn-primary btn-sm" id="btnStartFullReview" onclick="startAssistantFullReview(false)">啟動 AI 全書校對</button>
+                        <button type="button" class="btn btn-secondary btn-sm hidden" id="btnResumeFullReview" onclick="startAssistantFullReview(true)">繼續上次校對</button>
+                        <button type="button" class="btn btn-danger-outline btn-sm hidden" id="btnStopFullReview" onclick="stopAssistantFullReview()">停止</button>
+                    </div>
+
+                    <div id="assistantFullReviewProgress" class="assistant-fullrev-progress hidden"></div>
+                    <div id="assistantFullReviewSurvey" class="assistant-fullrev-survey hidden"></div>
+                    <div id="assistantFullReviewResults" class="assistant-fullrev-results">
+                        <div class="assistant-sub-empty">點擊「啟動 AI 全書校對」後，AI 將先建立全書人物帳本，再從頭到尾逐段掃描所有已選書卷。</div>
                     </div>
                 </div>
 

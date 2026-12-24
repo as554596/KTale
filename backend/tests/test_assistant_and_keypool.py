@@ -656,3 +656,123 @@ def test_assistant_blocks_commentary_and_slash_proposals_from_file_replacement(t
         )
         assert resp.status_code == 400
         assert '已攔截全文替換' in resp.get_json()['error']
+
+
+def test_assistant_full_book_review_agent_survey_resolve_and_undo(tmp_path, monkeypatch):
+    import time
+
+    test_db = str(tmp_path / 'ktale_fullrev.db')
+    db.init_db(test_db)
+    monkeypatch.setenv('DB_PATH', test_db)
+
+    outputs_dir = tmp_path / 'outputs'
+    outputs_dir.mkdir()
+    monkeypatch.setattr(app_state, 'OUTPUT_FOLDER', str(outputs_dir))
+
+    uid = 'user-fullrev-1'
+    pid = 'fullrev-vol-1'
+    db.upsert_user(uid, email='fullrev@example.com')
+
+    out_file = outputs_dir / 'fullrev1.zh.txt'
+    out_file.write_text('卡伊走進大廳。\n他說著拔出了劍。\n', encoding='utf-8')
+    report_file = outputs_dir / 'fullrev1.zh_quality_report.json'
+    report_file.write_text(
+        json.dumps(
+            {
+                'report_version': '2',
+                'file_type': 'txt',
+                'output_file': str(out_file),
+                'all_paragraphs': [
+                    {'index': 0, 'original': '카이가 홀에 들어섰다.', 'text': '卡伊走進大廳。', 'translated_text': '卡伊走進大廳。'},
+                    {'index': 1, 'original': '그녀가 말하며 검을 뽑았다.', 'text': '他說著拔出了劍。', 'translated_text': '他說著拔出了劍。'},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding='utf-8',
+    )
+
+    db.create_project(
+        uid,
+        'fullrev1.txt',
+        'txt',
+        project_id=pid,
+        meta={'original_filename': 'FullRevBook.txt', 'result_file': str(out_file)},
+    )
+    db.upsert_chunk(pid, 0, 0, '카이가 홀에 들어섰다.', '卡伊走進大廳。', status='completed', user_uid=uid)
+    db.upsert_chunk(pid, 0, 1, '그녀가 말하며 검을 뽑았다.', '他說著拔出了劍。', status='completed', user_uid=uid)
+    db.save_glossary(uid, pid, [{'src': '카이', 'dst': '卡伊', 'category': '人名', 'frequency': 10}], replace=True)
+
+    monkeypatch.setattr(app_new.auth, 'is_auth_enabled', lambda: True)
+    monkeypatch.setattr(app_new.auth, 'verify_request_token', lambda req, **kwargs: {'uid': uid, 'email': 'fullrev@example.com'})
+
+    class _FakeFullRevClient:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            # Return JSONL line format expected by quality_checker.parse_review_reply
+            line = json.dumps({
+                'id': f'{pid}:1',
+                'old': '他說著',
+                'new': '她說著',
+                'issue': 'gender',
+                'reason': '原文為 그녀가（她）',
+            }, ensure_ascii=False)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=line))],
+                usage=SimpleNamespace(prompt_tokens=20, completion_tokens=15, total_tokens=35),
+            )
+
+    import quality.full_book_reviewer as fbr
+    monkeypatch.setattr(fbr, '_build_openai_client', lambda *a, **kw: _FakeFullRevClient())
+
+    client = app_new.app.test_client()
+    start_resp = client.post(
+        '/api/assistant/full-review/start',
+        headers={'X-User-API-Key': 'sk-test'},
+        json={'project_ids': [pid], 'model': 'deepseek-chat', 'concurrency': 2, 'batch_size': 10},
+    )
+    assert start_resp.status_code == 200
+    job_id = start_resp.get_json()['job_id']
+
+    # Poll until completed
+    final_job = None
+    for _ in range(30):
+        poll = client.get(f'/api/assistant/full-review/{job_id}')
+        assert poll.status_code == 200
+        final_job = poll.get_json()['job']
+        if final_job['status'] in ('completed', 'error'):
+            break
+        time.sleep(0.05)
+
+    assert final_job is not None
+    assert final_job['status'] == 'completed'
+    assert final_job['progress']['reviewed_paragraphs'] == 2
+    assert len(final_job['suggestions']) == 1
+    sg = final_job['suggestions'][0]
+    assert sg['issue'] == 'gender'
+    assert sg['suggested_dst'] == '她說著拔出了劍。'
+
+    # Accept suggestion and verify write-back to file + chunks
+    acc = client.post(
+        f'/api/assistant/full-review/{job_id}/resolve',
+        json={'action': 'accept', 'suggestion_ids': [sg['id']]},
+    )
+    assert acc.status_code == 200
+    assert acc.get_json()['resolved_count'] == 1
+    assert '她說著拔出了劍。' in out_file.read_text(encoding='utf-8')
+
+    # Undo suggestion and verify restoration
+    undo = client.post(
+        f'/api/assistant/full-review/{job_id}/resolve',
+        json={'action': 'undo', 'suggestion_ids': [sg['id']]},
+    )
+    assert undo.status_code == 200
+    assert '他說著拔出了劍。' in out_file.read_text(encoding='utf-8')
+
+    # List & Delete
+    lst = client.get(f'/api/assistant/full-review/list?project_ids={pid}')
+    assert lst.status_code == 200
+    assert len(lst.get_json()['jobs']) == 1
+    assert client.delete(f'/api/assistant/full-review/{job_id}').status_code == 200

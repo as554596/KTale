@@ -221,6 +221,27 @@ def init_db(db_path: Optional[str] = None) -> Path:
 
             CREATE INDEX IF NOT EXISTS idx_assistant_sessions_uid_scope
                 ON assistant_sessions(user_uid, scope_key, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS assistant_review_jobs (
+                id TEXT PRIMARY KEY,
+                user_uid TEXT NOT NULL,
+                scope_key TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                project_ids_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'running',
+                config_json TEXT NOT NULL DEFAULT '{}',
+                survey_json TEXT NOT NULL DEFAULT '{}',
+                progress_json TEXT NOT NULL DEFAULT '{}',
+                reviewed_keys_json TEXT NOT NULL DEFAULT '[]',
+                suggestions_json TEXT NOT NULL DEFAULT '[]',
+                errors_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(user_uid) REFERENCES users(uid) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_assistant_review_jobs_uid_scope
+                ON assistant_review_jobs(user_uid, scope_key, updated_at DESC);
             """
         )
 
@@ -1596,5 +1617,171 @@ def delete_assistant_session(
         cur = conn.execute(
             'DELETE FROM assistant_sessions WHERE id = ? AND user_uid = ?',
             (session_id, user_uid),
+        )
+        return cur.rowcount > 0
+
+
+# ==================== AI Full-Book Review Agent Jobs ====================
+
+def _row_to_assistant_review_job(row: Any, include_body: bool = True) -> Dict[str, Any]:
+    d = dict(row)
+    project_ids = _safe_json_loads(d.get('project_ids_json'), [])
+    progress = _safe_json_loads(d.get('progress_json'), {})
+    suggestions = _safe_json_loads(d.get('suggestions_json'), [])
+    item: Dict[str, Any] = {
+        'id': d['id'],
+        'user_uid': d['user_uid'],
+        'scope_key': d.get('scope_key') or '',
+        'title': d.get('title') or '',
+        'project_ids': project_ids,
+        'status': d.get('status') or 'running',
+        'progress': progress,
+        'suggestion_count': len(suggestions),
+        'created_at': d.get('created_at') or '',
+        'updated_at': d.get('updated_at') or '',
+    }
+    if include_body:
+        item.update({
+            'config': _safe_json_loads(d.get('config_json'), {}),
+            'survey': _safe_json_loads(d.get('survey_json'), {}),
+            'reviewed_keys': _safe_json_loads(d.get('reviewed_keys_json'), []),
+            'suggestions': suggestions,
+            'errors': _safe_json_loads(d.get('errors_json'), []),
+        })
+    return item
+
+
+def get_assistant_review_job(
+    job_id: str,
+    user_uid: str,
+    db_path: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            'SELECT * FROM assistant_review_jobs WHERE id = ? AND user_uid = ?',
+            (job_id, user_uid),
+        ).fetchone()
+        return _row_to_assistant_review_job(row, include_body=True) if row else None
+
+
+def list_assistant_review_jobs(
+    user_uid: str,
+    project_ids: Optional[List[str]] = None,
+    limit: int = 20,
+    db_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    init_db(db_path)
+    safe_limit = max(1, min(int(limit or 20), 100))
+    scope = _assistant_scope_key(project_ids) if project_ids else ''
+    with get_connection(db_path) as conn:
+        if scope:
+            rows = conn.execute(
+                'SELECT * FROM assistant_review_jobs WHERE user_uid = ? AND scope_key = ? ORDER BY updated_at DESC LIMIT ?',
+                (user_uid, scope, safe_limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                'SELECT * FROM assistant_review_jobs WHERE user_uid = ? ORDER BY updated_at DESC LIMIT ?',
+                (user_uid, safe_limit),
+            ).fetchall()
+        return [_row_to_assistant_review_job(r, include_body=False) for r in rows]
+
+
+def save_assistant_review_job(
+    user_uid: str,
+    project_ids: List[str],
+    title: str = '',
+    status: str = 'running',
+    config: Optional[Dict[str, Any]] = None,
+    survey: Optional[Dict[str, Any]] = None,
+    progress: Optional[Dict[str, Any]] = None,
+    reviewed_keys: Optional[List[str]] = None,
+    suggestions: Optional[List[Dict[str, Any]]] = None,
+    errors: Optional[List[str]] = None,
+    job_id: Optional[str] = None,
+    db_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    init_db(db_path)
+    clean_ids = [str(pid or '').strip() for pid in (project_ids or []) if str(pid or '').strip()]
+    scope = _assistant_scope_key(clean_ids)
+    now = _utc_now()
+    jid = str(job_id or '').strip() or str(uuid.uuid4())
+
+    with get_connection(db_path) as conn:
+        existing = conn.execute(
+            'SELECT * FROM assistant_review_jobs WHERE id = ? AND user_uid = ?',
+            (jid, user_uid),
+        ).fetchone()
+        if existing:
+            prev = _row_to_assistant_review_job(existing, include_body=True)
+            conn.execute(
+                """
+                UPDATE assistant_review_jobs
+                SET scope_key = ?, title = ?, project_ids_json = ?, status = ?,
+                    config_json = ?, survey_json = ?, progress_json = ?,
+                    reviewed_keys_json = ?, suggestions_json = ?, errors_json = ?,
+                    updated_at = ?
+                WHERE id = ? AND user_uid = ?
+                """,
+                (
+                    scope,
+                    str(title or '').strip() or prev.get('title') or '全書 AI 校對',
+                    json.dumps(clean_ids, ensure_ascii=False),
+                    status or prev.get('status') or 'running',
+                    json.dumps(config if config is not None else prev['config'], ensure_ascii=False),
+                    json.dumps(survey if survey is not None else prev['survey'], ensure_ascii=False),
+                    json.dumps(progress if progress is not None else prev['progress'], ensure_ascii=False),
+                    json.dumps(reviewed_keys if reviewed_keys is not None else prev['reviewed_keys'], ensure_ascii=False),
+                    json.dumps(suggestions if suggestions is not None else prev['suggestions'], ensure_ascii=False),
+                    json.dumps(errors if errors is not None else prev['errors'], ensure_ascii=False),
+                    now,
+                    jid,
+                    user_uid,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO assistant_review_jobs (
+                    id, user_uid, scope_key, title, project_ids_json, status,
+                    config_json, survey_json, progress_json, reviewed_keys_json,
+                    suggestions_json, errors_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    jid,
+                    user_uid,
+                    scope,
+                    str(title or '').strip() or '全書 AI 校對',
+                    json.dumps(clean_ids, ensure_ascii=False),
+                    status or 'running',
+                    json.dumps(config or {}, ensure_ascii=False),
+                    json.dumps(survey or {}, ensure_ascii=False),
+                    json.dumps(progress or {}, ensure_ascii=False),
+                    json.dumps(reviewed_keys or [], ensure_ascii=False),
+                    json.dumps(suggestions or [], ensure_ascii=False),
+                    json.dumps(errors or [], ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+        row = conn.execute(
+            'SELECT * FROM assistant_review_jobs WHERE id = ? AND user_uid = ?',
+            (jid, user_uid),
+        ).fetchone()
+        return _row_to_assistant_review_job(row, include_body=True)
+
+
+def delete_assistant_review_job(
+    job_id: str,
+    user_uid: str,
+    db_path: Optional[str] = None,
+) -> bool:
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        cur = conn.execute(
+            'DELETE FROM assistant_review_jobs WHERE id = ? AND user_uid = ?',
+            (job_id, user_uid),
         )
         return cur.rowcount > 0
