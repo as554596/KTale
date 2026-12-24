@@ -1473,9 +1473,9 @@ h1, h2, h3, .serif {
 }
 
 .settings-stage-tab.active {
-    background: var(--accent-pine);
+    background: var(--accent-primary);
     color: #FFFFFF;
-    border-color: var(--accent-pine);
+    border-color: var(--accent-primary);
     font-weight: 600;
 }
 
@@ -1483,10 +1483,17 @@ h1, h2, h3, .serif {
     font-size: 11px;
     font-family: var(--font-mono);
     opacity: 0.85;
-    max-width: 140px;
+    max-width: 150px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+.settings-stage-tab.active .settings-stage-tab-pill {
+    opacity: 0.95;
+    background: rgba(255, 255, 255, 0.16);
+    padding: 1px 6px;
+    border-radius: 4px;
 }
 
 .stage-provider-card.stage-tab-hidden {

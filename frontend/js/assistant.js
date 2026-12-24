@@ -250,15 +250,30 @@ function _saveGuestAssistantSession(titleFallback) {
     _renderAssistantHistoryBar();
 }
 
+function _assistantProjectSeriesId(p) {
+    return String((p && p.meta && p.meta.series_id) || (p && p.series_id) || '').trim();
+}
+
+function _assistantProjectSeriesTitle(p) {
+    return String((p && p.meta && p.meta.series_title) || (p && (p.series_name || p.series_title || p.title)) || '').trim();
+}
+
+function _assistantProjectVolNum(p) {
+    return Number((p && p.meta && p.meta.volume_index) || (p && p.volume_number) || 0);
+}
+
 function _assistantGetVolumeList() {
     const projects = Array.isArray(state.projects) ? state.projects : [];
     return projects.slice().sort((a, b) => {
-        const sa = String(a.series_id || '');
-        const sb = String(b.series_id || '');
+        const sa = _assistantProjectSeriesId(a);
+        const sb = _assistantProjectSeriesId(b);
         if (sa !== sb) return sa.localeCompare(sb);
-        const va = Number(a.volume_number || 0);
-        const vb = Number(b.volume_number || 0);
+        const va = _assistantProjectVolNum(a);
+        const vb = _assistantProjectVolNum(b);
         if (va !== vb) return va - vb;
+        if (typeof _naturalCompare === 'function') {
+            return _naturalCompare(a.original_filename || a.filename || '', b.original_filename || b.filename || '');
+        }
         return String(b.updated_at || '').localeCompare(String(a.updated_at || ''));
     });
 }
@@ -283,30 +298,45 @@ function renderAssistantWorkspace(skipHistoryFetch = false) {
     if (_assistantState.selectedProjectIds.length === 0) {
         const curId = state.currentProjectId;
         const curProj = projects.find(p => p.id === curId) || projects[0];
-        if (curProj && curProj.series_id) {
+        const curSid = _assistantProjectSeriesId(curProj);
+        if (curSid) {
             _assistantState.selectedProjectIds = projects
-                .filter(p => p.series_id === curProj.series_id)
+                .filter(p => _assistantProjectSeriesId(p) === curSid)
                 .map(p => p.id);
         } else if (curProj) {
             _assistantState.selectedProjectIds = [curProj.id];
         }
     }
 
-    // Group by series + standalone
-    const seriesGroups = new Map();
+    // Group by series + standalone (reading meta.series_id & flattening 1-vol series cleanly)
+    const rawSeriesMap = new Map();
     const standalone = [];
     projects.forEach(p => {
-        if (p.series_id) {
-            if (!seriesGroups.has(p.series_id)) {
-                seriesGroups.set(p.series_id, {
-                    series_id: p.series_id,
-                    title: p.series_name || p.title || '未命名合集',
+        const sid = _assistantProjectSeriesId(p);
+        if (sid) {
+            if (!rawSeriesMap.has(sid)) {
+                rawSeriesMap.set(sid, {
+                    series_id: sid,
+                    title: _assistantProjectSeriesTitle(p) || '未命名合集',
                     vols: [],
                 });
             }
-            seriesGroups.get(p.series_id).vols.push(p);
+            const grp = rawSeriesMap.get(sid);
+            if ((!grp.title || grp.title === '未命名合集') && p.meta && p.meta.series_title) {
+                grp.title = String(p.meta.series_title).trim();
+            }
+            grp.vols.push(p);
         } else {
             standalone.push(p);
+        }
+    });
+
+    const seriesGroups = new Map();
+    rawSeriesMap.forEach((grp, sid) => {
+        if (grp.vols.length === 1) {
+            standalone.push(grp.vols[0]);
+        } else {
+            seriesGroups.set(sid, grp);
         }
     });
 
@@ -315,12 +345,15 @@ function renderAssistantWorkspace(skipHistoryFetch = false) {
 
     seriesGroups.forEach(grp => {
         const volIds = grp.vols.map(v => v.id);
-        const allChecked = volIds.every(id => selectedSet.has(id));
-        const pills = grp.vols.map(v => {
+        const selectedInGrp = volIds.filter(id => selectedSet.has(id)).length;
+        const allChecked = selectedInGrp === volIds.length;
+        const pills = grp.vols.map((v, idx) => {
             const checked = selectedSet.has(v.id);
-            const label = v.volume_number ? `第${v.volume_number}卷` : _cleanDisplayProjectTitle(v.original_filename || v.filename);
+            const volNum = _assistantProjectVolNum(v);
+            const fileName = _cleanDisplayProjectTitle(v.original_filename || v.filename || '');
+            const label = volNum ? `第${volNum}卷` : (fileName || `第${idx + 1}卷`);
             return `
-                <label class="assistant-vol-pill ${checked ? 'checked' : ''}">
+                <label class="assistant-vol-pill ${checked ? 'checked' : ''}" title="${escapeHtml(fileName)}">
                     <input type="checkbox" value="${escapeHtml(v.id)}" ${checked ? 'checked' : ''} onchange="onAssistantToggleProject('${escapeHtml(v.id)}', this.checked)">
                     <span>${escapeHtml(label)}</span>
                 </label>
@@ -329,7 +362,10 @@ function renderAssistantWorkspace(skipHistoryFetch = false) {
         parts.push(`
             <div class="assistant-scope-group">
                 <div class="assistant-scope-group-head">
-                    <span class="assistant-scope-title">${escapeHtml(_cleanDisplayProjectTitle(grp.title))}（${grp.vols.length} 卷）</span>
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <span class="badge badge-completed">合集專案</span>
+                        <span class="assistant-scope-title">${escapeHtml(_cleanDisplayProjectTitle(grp.title))}（已選 ${selectedInGrp} / ${grp.vols.length} 卷）</span>
+                    </div>
                     <button type="button" class="btn btn-secondary btn-sm" onclick="onAssistantSelectSeries('${escapeHtml(grp.series_id)}', ${!allChecked})">${allChecked ? '取消整組' : '全選整組'}</button>
                 </div>
                 <div class="assistant-vol-pills">${pills}</div>
@@ -338,6 +374,8 @@ function renderAssistantWorkspace(skipHistoryFetch = false) {
     });
 
     if (standalone.length > 0) {
+        const selectedStandalone = standalone.filter(p => selectedSet.has(p.id)).length;
+        const allStandaloneChecked = selectedStandalone === standalone.length;
         const pills = standalone.map(p => {
             const checked = selectedSet.has(p.id);
             const label = _cleanDisplayProjectTitle(p.original_filename || p.title || p.filename);
@@ -351,7 +389,8 @@ function renderAssistantWorkspace(skipHistoryFetch = false) {
         parts.push(`
             <div class="assistant-scope-group">
                 <div class="assistant-scope-group-head">
-                    <span class="assistant-scope-title">單卷書籍</span>
+                    <span class="assistant-scope-title">單卷書籍（已選 ${selectedStandalone} / ${standalone.length} 本）</span>
+                    ${standalone.length > 1 ? `<button type="button" class="btn btn-secondary btn-sm" onclick="onAssistantSelectStandalone(${!allStandaloneChecked})">${allStandaloneChecked ? '取消單卷全選' : '全選單卷'}</button>` : ''}
                 </div>
                 <div class="assistant-vol-pills">${pills}</div>
             </div>
@@ -371,57 +410,68 @@ function renderAssistantWorkspace(skipHistoryFetch = false) {
     }
 }
 
+function _resetAssistantConversationOnScopeChange(prevScope) {
+    const nextScope = _assistantScopeKey(_assistantState.selectedProjectIds);
+    if (nextScope !== prevScope) {
+        _assistantState.currentSessionId = null;
+        _assistantState.manualNewSession = false;
+        _assistantState.history = [];
+        _assistantState.lastRelations = [];
+        _assistantState.lastEvolution = [];
+        _assistantState.lastProposals = [];
+        _assistantState.lastHints = [];
+        _renderAssistantMessages();
+        _renderRelationsGraph([]);
+        _renderTitleEvolution([]);
+        _renderRenameProposals([], []);
+    }
+    renderAssistantWorkspace(false);
+}
+
 function onAssistantToggleProject(pid, checked) {
     const prevScope = _assistantScopeKey(_assistantState.selectedProjectIds);
     const set = new Set(_assistantState.selectedProjectIds);
     if (checked) set.add(pid);
     else set.delete(pid);
     _assistantState.selectedProjectIds = Array.from(set);
-    const nextScope = _assistantScopeKey(_assistantState.selectedProjectIds);
-    if (nextScope !== prevScope) {
-        _assistantState.currentSessionId = null;
-        _assistantState.manualNewSession = false;
-        _assistantState.history = [];
-        _assistantState.lastRelations = [];
-        _assistantState.lastEvolution = [];
-        _assistantState.lastProposals = [];
-        _assistantState.lastHints = [];
-        _renderAssistantMessages();
-        _renderRelationsGraph([]);
-        _renderTitleEvolution([]);
-        _renderRenameProposals([], []);
-    }
-    renderAssistantWorkspace(false);
+    _resetAssistantConversationOnScopeChange(prevScope);
 }
 
 function onAssistantSelectSeries(seriesId, selectAll) {
     const prevScope = _assistantScopeKey(_assistantState.selectedProjectIds);
-    const vols = _assistantGetVolumeList().filter(p => p.series_id === seriesId);
+    const vols = _assistantGetVolumeList().filter(p => _assistantProjectSeriesId(p) === seriesId);
     const set = new Set(_assistantState.selectedProjectIds);
     vols.forEach(v => {
         if (selectAll) set.add(v.id);
         else set.delete(v.id);
     });
     _assistantState.selectedProjectIds = Array.from(set);
-    const nextScope = _assistantScopeKey(_assistantState.selectedProjectIds);
-    if (nextScope !== prevScope) {
-        _assistantState.currentSessionId = null;
-        _assistantState.manualNewSession = false;
-        _assistantState.history = [];
-        _assistantState.lastRelations = [];
-        _assistantState.lastEvolution = [];
-        _assistantState.lastProposals = [];
-        _assistantState.lastHints = [];
-        _renderAssistantMessages();
-        _renderRelationsGraph([]);
-        _renderTitleEvolution([]);
-        _renderRenameProposals([], []);
-    }
-    renderAssistantWorkspace(false);
+    _resetAssistantConversationOnScopeChange(prevScope);
+}
+
+function onAssistantSelectStandalone(selectAll) {
+    const prevScope = _assistantScopeKey(_assistantState.selectedProjectIds);
+    const projects = _assistantGetVolumeList();
+    const seriesCount = new Map();
+    projects.forEach(p => {
+        const sid = _assistantProjectSeriesId(p);
+        if (sid) seriesCount.set(sid, (seriesCount.get(sid) || 0) + 1);
+    });
+    const standalone = projects.filter(p => {
+        const sid = _assistantProjectSeriesId(p);
+        return !sid || (seriesCount.get(sid) || 0) <= 1;
+    });
+    const set = new Set(_assistantState.selectedProjectIds);
+    standalone.forEach(p => {
+        if (selectAll) set.add(p.id);
+        else set.delete(p.id);
+    });
+    _assistantState.selectedProjectIds = Array.from(set);
+    _resetAssistantConversationOnScopeChange(prevScope);
 }
 
 function openSeriesInAssistant(seriesId) {
-    const vols = _assistantGetVolumeList().filter(p => p.series_id === seriesId);
+    const vols = _assistantGetVolumeList().filter(p => _assistantProjectSeriesId(p) === seriesId);
     if (vols.length > 0) {
         _assistantState.selectedProjectIds = vols.map(v => v.id);
         _assistantState.currentSessionId = null;
