@@ -15,7 +15,7 @@ from app_state import (
 )
 from language.traditional_converter import normalize_output_language
 from quality.batch_replacement import ReplacementRule, apply_rules as apply_text_rules, replace_file, summarize_results
-from quality.reading_assistant import gather_series_context, run_reading_assistant
+from quality.reading_assistant import gather_series_context, run_reading_assistant, validate_proposal_replacement_text
 
 assistant_bp = Blueprint('assistant_bp', __name__)
 
@@ -303,6 +303,10 @@ def assistant_apply_proposal():
         return jsonify({'status': 'error', 'error': '缺少建議新譯名 (new_dst)'}), 400
     if not apply_glossary and not apply_replacement:
         return jsonify({'status': 'error', 'error': '請至少選擇套用至術語表或全文替換'}), 400
+    if apply_replacement:
+        unsafe_msg = validate_proposal_replacement_text(new_dst, old_dst=old_dst)
+        if unsafe_msg:
+            return jsonify({'status': 'error', 'error': unsafe_msg}), 400
 
     glossary_updated = []
     if apply_glossary and not dry_run and user_uid:

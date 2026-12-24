@@ -454,9 +454,13 @@ def _build_assistant_prompts(
         '  "reply_markdown": "清楚有條理的繁體中文說明",\n'
         '  "relations": [{"from": "角色A", "to": "角色B", "relation": "師徒/兄妹/敵對等", "evidence": "簡短依據"}],\n'
         '  "title_evolution": [{"character": "角色名", "volumes": [{"volume": "第1卷", "names": ["稱謂1"], "note": "變化說明"}]}],\n'
-        '  "proposals": [{"source": "原文詞條(可空)", "old_dst": "目前譯名", "new_dst": "建議改為", "category": "人名/稱謂/地名/組織/道具", "reason": "修改原因", "apply_scope": "both"}]\n'
+        '  "proposals": [{"source": "單一原文詞條(可空)", "old_dst": "目前譯名", "new_dst": "純粹的新譯名", "category": "人名/稱謂/地名/組織/道具", "reason": "修改原因與語氣說明", "apply_scope": "both"}]\n'
         '}\n'
-        '若某欄位無內容請回傳空陣列 []。apply_scope 可為 "both"、"glossary" 或 "file"。'
+        'proposals 嚴格規定：\n'
+        '- source 只能填單一原文詞彙，禁止用 / 合併兩個原文。\n'
+        '- new_dst 必須是「可直接替換寫入小說內文」的純目標語言詞彙（如「師父」），嚴禁放入韓文/日文原文、箭頭（→、->）、分號（；）、括號註記（如「（敬稱，宜加註）」）或說明文字；所有說明請寫在 reason。\n'
+        '- 若建議使用多譯名（以 / 分隔）或僅為翻譯提醒而無可替換的新詞，apply_scope 必須為 "glossary"，不可設為 "both" 或 "file"。\n'
+        '若某欄位無內容請回傳空陣列 []。'
     )
 
     mode_directive = {
@@ -489,6 +493,45 @@ def _build_assistant_prompts(
         f"## 使用者問題／指令\n{user_message.strip()}"
     )
     return system_prompt, user_prompt
+
+
+_PROPOSAL_COMMENTARY_RE = re.compile(
+    r'(?:→|=>|->|；|\n|宜加註|建議改為|語氣標記|敬稱標記|備註：)'
+)
+_SOURCE_SCRIPT_RE = re.compile(r'[\uAC00-\uD7A3\u3040-\u30FF]')
+
+
+def is_proposal_commentary(new_dst: str, old_dst: str = '') -> bool:
+    """Return True when new_dst looks like editorial commentary/rules rather than a clean translation term."""
+    val = str(new_dst or '').strip()
+    old = str(old_dst or '').strip()
+    if not val:
+        return True
+    if _PROPOSAL_COMMENTARY_RE.search(val):
+        return True
+    if _SOURCE_SCRIPT_RE.search(val) and not _SOURCE_SCRIPT_RE.search(old):
+        return True
+    if ('（' in val or '(' in val) and len(val) > 14:
+        return True
+    return False
+
+
+def validate_proposal_replacement_text(new_dst: str, old_dst: str = '') -> Optional[str]:
+    """Validate that a proposal's new_dst is safe for literal prose replacement."""
+    val = str(new_dst or '').strip()
+    if is_proposal_commentary(val, old_dst=old_dst):
+        return (
+            f'已攔截全文替換：建議新譯名「{val}」包含說明註記、箭頭或原文字符，'
+            '不可直接寫入小說內文。請改用「僅套用至術語表」或在批量替換中手動輸入純譯名。'
+        )
+    if '/' in val:
+        return (
+            f'已攔截全文替換：建議新譯名「{val}」為多譯名格式（含 /），'
+            '僅適用於術語表，不可直接寫入小說內文。'
+        )
+    if len(val) > 30:
+        return f'已攔截全文替換：建議新譯名長度過長（{len(val)} 字），請確認非說明句後使用批量替換。'
+    return None
 
 
 def _sanitize_assistant_payload(
@@ -564,15 +607,21 @@ def _sanitize_assistant_payload(
     for p in (raw_proposals if isinstance(raw_proposals, list) else []):
         if not isinstance(p, dict):
             continue
+        source_val = str(p.get('source') or p.get('src') or p.get('term') or '').strip()
         old_dst = str(p.get('old_dst') or p.get('old') or p.get('current') or p.get('before') or '').strip()
         new_dst = _conv(p.get('new_dst') or p.get('new') or p.get('suggested') or p.get('after') or p.get('dst'))
         if not new_dst or old_dst == new_dst:
             continue
+        # Drop corrupted commentary cards containing Hangul/arrows/instructions so prose is never polluted
+        if is_proposal_commentary(new_dst, old_dst=old_dst):
+            continue
         scope = str(p.get('apply_scope') or 'both').strip().lower()
         if scope not in ('both', 'glossary', 'file'):
             scope = 'both'
+        if '/' in new_dst or '/' in source_val:
+            scope = 'glossary'
         proposals.append({
-            'source': str(p.get('source') or p.get('src') or p.get('term') or '').strip(),
+            'source': source_val,
             'old_dst': old_dst,
             'new_dst': new_dst,
             'category': _conv(p.get('category')) or '人名',

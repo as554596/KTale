@@ -591,3 +591,68 @@ def test_reading_assistant_empty_retry_and_truncated_json_recovery():
         assert False, 'Expected RuntimeError on empty LLM output'
     except RuntimeError as exc:
         assert '回傳內容為空' in str(exc)
+
+
+def test_assistant_blocks_commentary_and_slash_proposals_from_file_replacement(tmp_path, monkeypatch):
+    from quality.reading_assistant import _sanitize_assistant_payload
+
+    sanitized = _sanitize_assistant_payload(
+        {
+            'reply_markdown': '測試',
+            'proposals': [
+                {
+                    'source': '선생 / 선생님',
+                    'old_dst': '老師',
+                    'new_dst': '선생→老師；선생님→老師（敬稱，宜加註或語氣標記）',
+                    'category': '稱謂',
+                    'reason': '不應注入內文',
+                },
+                {
+                    'source': '선생님',
+                    'old_dst': '老師',
+                    'new_dst': '老師/先生',
+                    'category': '稱謂',
+                    'apply_scope': 'both',
+                },
+                {
+                    'source': '앨런',
+                    'old_dst': '艾倫',
+                    'new_dst': '亞倫',
+                    'category': '人名',
+                    'apply_scope': 'both',
+                },
+            ],
+        },
+        'zh-HK',
+    )
+    assert len(sanitized['proposals']) == 2
+    assert sanitized['proposals'][0]['new_dst'] == '老師/先生'
+    assert sanitized['proposals'][0]['apply_scope'] == 'glossary'
+    assert sanitized['proposals'][1]['new_dst'] == '亞倫'
+    assert sanitized['proposals'][1]['apply_scope'] == 'both'
+
+    test_db = str(tmp_path / 'ktale_guard.db')
+    db.init_db(test_db)
+    monkeypatch.setenv('DB_PATH', test_db)
+    uid = 'user-guard-1'
+    pid = 'proj-guard-1'
+    db.upsert_user(uid, email='guard@example.com')
+    db.create_project(uid, 'g.txt', 'txt', project_id=pid)
+    monkeypatch.setattr(app_new.auth, 'is_auth_enabled', lambda: True)
+    monkeypatch.setattr(app_new.auth, 'verify_request_token', lambda req, **kwargs: {'uid': uid})
+
+    client = app_new.app.test_client()
+    for bad_dst in ['선생→老師；선생님→老師（敬稱，宜加註或語氣標記）', '老師/先生']:
+        resp = client.post(
+            '/api/assistant/apply-proposal',
+            json={
+                'project_ids': [pid],
+                'source': '선생님',
+                'old_dst': '老師',
+                'new_dst': bad_dst,
+                'apply_glossary': True,
+                'apply_replacement': True,
+            },
+        )
+        assert resp.status_code == 400
+        assert '已攔截全文替換' in resp.get_json()['error']

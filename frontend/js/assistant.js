@@ -869,7 +869,16 @@ function _renderRenameProposals(proposals, hints) {
         return;
     }
 
-    const cards = proposals.map((p, idx) => `
+    const cards = proposals.map((p, idx) => {
+        const dstStr = String(p.new_dst || '').trim();
+        const isUnsafeReplace = (p.apply_scope === 'glossary')
+            || dstStr.includes('/')
+            || /[→=>；\uAC00-\uD7A3\u3040-\u30FF]/.test(dstStr)
+            || dstStr.length > 30;
+        const replaceBtn = isUnsafeReplace
+            ? '<span class="assistant-proposal-note" style="font-size:12px;color:var(--text-muted);">（含多譯名或備註格式，已停用全文替換）</span>'
+            : `<button type="button" class="btn btn-primary btn-sm" onclick="applyAssistantProposal(${idx}, { glossary: true, replace: true })">套用術語表 + 批量替換全文 (0 Token)</button>`;
+        return `
         <div class="assistant-proposal-card" id="assistantProposalCard_${idx}">
             <div class="assistant-proposal-top">
                 <div>
@@ -885,11 +894,12 @@ function _renderRenameProposals(proposals, hints) {
             ${p.reason ? `<div class="assistant-proposal-reason">${escapeHtml(p.reason)}</div>` : ''}
             <div class="assistant-proposal-actions">
                 <button type="button" class="btn btn-secondary btn-sm" onclick="applyAssistantProposal(${idx}, { glossary: true, replace: false })">僅套用至術語表</button>
-                <button type="button" class="btn btn-primary btn-sm" onclick="applyAssistantProposal(${idx}, { glossary: true, replace: true })">套用術語表 + 批量替換全文 (0 Token)</button>
+                ${replaceBtn}
             </div>
             <div class="assistant-proposal-status ${p._applied_msg ? 'applied' : ''}" id="assistantProposalStatus_${idx}">${p._applied_msg ? escapeHtml('✓ ' + p._applied_msg) : ''}</div>
         </div>
-    `).join('');
+    `;
+    }).join('');
 
     container.innerHTML = hintBanner + cards;
 }
