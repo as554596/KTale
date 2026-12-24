@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import sqlite3
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 import _paths
 
@@ -234,6 +234,7 @@ def init_db(db_path: Optional[str] = None) -> Path:
                 progress_json TEXT NOT NULL DEFAULT '{}',
                 reviewed_keys_json TEXT NOT NULL DEFAULT '[]',
                 suggestions_json TEXT NOT NULL DEFAULT '[]',
+                conflicts_json TEXT NOT NULL DEFAULT '[]',
                 errors_json TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
@@ -261,6 +262,12 @@ def init_db(db_path: Optional[str] = None) -> Path:
         for col_name, col_def in glossary_migrations:
             if col_name not in existing_glossary_cols:
                 conn.execute(f'ALTER TABLE glossaries ADD COLUMN {col_name} {col_def}')
+
+        existing_rev_cols = {
+            r['name'] for r in conn.execute('PRAGMA table_info(assistant_review_jobs)').fetchall()
+        }
+        if 'conflicts_json' not in existing_rev_cols:
+            conn.execute("ALTER TABLE assistant_review_jobs ADD COLUMN conflicts_json TEXT NOT NULL DEFAULT '[]'")
     return path
 
 
@@ -1646,6 +1653,7 @@ def _row_to_assistant_review_job(row: Any, include_body: bool = True) -> Dict[st
             'survey': _safe_json_loads(d.get('survey_json'), {}),
             'reviewed_keys': _safe_json_loads(d.get('reviewed_keys_json'), []),
             'suggestions': suggestions,
+            'conflicts': _safe_json_loads(d.get('conflicts_json'), []),
             'errors': _safe_json_loads(d.get('errors_json'), []),
         })
     return item
@@ -1698,6 +1706,7 @@ def save_assistant_review_job(
     progress: Optional[Dict[str, Any]] = None,
     reviewed_keys: Optional[List[str]] = None,
     suggestions: Optional[List[Dict[str, Any]]] = None,
+    conflicts: Optional[List[Dict[str, Any]]] = None,
     errors: Optional[List[str]] = None,
     job_id: Optional[str] = None,
     db_path: Optional[str] = None,
@@ -1720,8 +1729,8 @@ def save_assistant_review_job(
                 UPDATE assistant_review_jobs
                 SET scope_key = ?, title = ?, project_ids_json = ?, status = ?,
                     config_json = ?, survey_json = ?, progress_json = ?,
-                    reviewed_keys_json = ?, suggestions_json = ?, errors_json = ?,
-                    updated_at = ?
+                    reviewed_keys_json = ?, suggestions_json = ?, conflicts_json = ?,
+                    errors_json = ?, updated_at = ?
                 WHERE id = ? AND user_uid = ?
                 """,
                 (
@@ -1734,6 +1743,7 @@ def save_assistant_review_job(
                     json.dumps(progress if progress is not None else prev['progress'], ensure_ascii=False),
                     json.dumps(reviewed_keys if reviewed_keys is not None else prev['reviewed_keys'], ensure_ascii=False),
                     json.dumps(suggestions if suggestions is not None else prev['suggestions'], ensure_ascii=False),
+                    json.dumps(conflicts if conflicts is not None else prev.get('conflicts', []), ensure_ascii=False),
                     json.dumps(errors if errors is not None else prev['errors'], ensure_ascii=False),
                     now,
                     jid,
@@ -1746,8 +1756,8 @@ def save_assistant_review_job(
                 INSERT INTO assistant_review_jobs (
                     id, user_uid, scope_key, title, project_ids_json, status,
                     config_json, survey_json, progress_json, reviewed_keys_json,
-                    suggestions_json, errors_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    suggestions_json, conflicts_json, errors_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     jid,
@@ -1761,6 +1771,7 @@ def save_assistant_review_job(
                     json.dumps(progress or {}, ensure_ascii=False),
                     json.dumps(reviewed_keys or [], ensure_ascii=False),
                     json.dumps(suggestions or [], ensure_ascii=False),
+                    json.dumps(conflicts or [], ensure_ascii=False),
                     json.dumps(errors or [], ensure_ascii=False),
                     now,
                     now,
@@ -1771,6 +1782,33 @@ def save_assistant_review_job(
             (jid, user_uid),
         ).fetchone()
         return _row_to_assistant_review_job(row, include_body=True)
+
+
+def get_dismissed_review_fingerprints(
+    user_uid: str,
+    project_ids: List[str],
+    db_path: Optional[str] = None,
+) -> Set[str]:
+    """Collect fingerprints of previously dismissed suggestions for this scope so re-runs skip them."""
+    init_db(db_path)
+    scope = _assistant_scope_key(project_ids)
+    if not scope:
+        return set()
+    fps: Set[str] = set()
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            'SELECT suggestions_json FROM assistant_review_jobs WHERE user_uid = ? AND scope_key = ? ORDER BY updated_at DESC LIMIT 10',
+            (user_uid, scope),
+        ).fetchall()
+        for r in rows:
+            for sg in _safe_json_loads(r['suggestions_json'], []):
+                if isinstance(sg, dict) and sg.get('status') == 'dismissed':
+                    sid = str(sg.get('segment_id') or '')
+                    orig = str(sg.get('original_dst') or '')
+                    sugg = str(sg.get('suggested_dst') or '')
+                    if sid and orig:
+                        fps.add(f'{sid}||{orig}||{sugg}')
+    return fps
 
 
 def delete_assistant_review_job(

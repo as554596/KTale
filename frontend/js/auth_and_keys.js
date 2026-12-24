@@ -544,6 +544,9 @@ function onStageKeyInput(stage) {
     updateStageKeyNote(stage);
     updateKeyStatusBadge();
     updateUI();
+    if (typeof _updateAssistantApiBadge === 'function') {
+        _updateAssistantApiBadge();
+    }
 }
 
 function toggleStageKeyVisibility(stage, btn) {

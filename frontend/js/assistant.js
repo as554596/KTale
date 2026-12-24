@@ -455,6 +455,60 @@ function _assistantSaveLlmPrefs(prefs) {
     } catch (_) { /* ignore */ }
 }
 
+function _assistantResolveInheritedSource() {
+    const settings = loadSettings();
+    const revKey = getStageSessionKey('review');
+    const trKey = getStageSessionKey('translate');
+    const revCfgId = document.getElementById('reviewApiConfigSelect')?.value || settings.review_api_config_id || '';
+    const trCfgId = document.getElementById('translateApiConfigSelect')?.value || settings.translate_api_config_id || '';
+
+    if (revKey) {
+        return {
+            role: 'review',
+            api_config_id: undefined,
+            base_url: document.getElementById('reviewApiUrl')?.value.trim() || settings.review_api_url || 'https://api.deepseek.com',
+            model: document.getElementById('reviewApiModel')?.value.trim() || settings.review_api_model || 'deepseek-chat',
+            label: '沿用 03 校對臨時金鑰',
+        };
+    }
+    if (trKey) {
+        return {
+            role: 'translate',
+            api_config_id: undefined,
+            base_url: document.getElementById('translateApiUrl')?.value.trim() || settings.translate_api_url || 'https://api.deepseek.com',
+            model: document.getElementById('translateApiModel')?.value.trim() || settings.translate_api_model || 'deepseek-chat',
+            label: '沿用 04 翻譯臨時金鑰',
+        };
+    }
+    if (revCfgId) {
+        const cfg = Array.isArray(state.apiConfigs) ? state.apiConfigs.find(c => c.id === revCfgId) : null;
+        return {
+            role: 'review',
+            api_config_id: revCfgId,
+            base_url: document.getElementById('reviewApiUrl')?.value.trim() || (cfg && cfg.base_url) || settings.review_api_url || 'https://api.deepseek.com',
+            model: document.getElementById('reviewApiModel')?.value.trim() || (cfg && cfg.model_name) || settings.review_api_model || 'deepseek-chat',
+            label: cfg ? `沿用校對配置：${cfg.label} (${cfg.masked_key})` : '沿用 03 校對配置',
+        };
+    }
+    if (trCfgId) {
+        const cfg = Array.isArray(state.apiConfigs) ? state.apiConfigs.find(c => c.id === trCfgId) : null;
+        return {
+            role: 'translate',
+            api_config_id: trCfgId,
+            base_url: document.getElementById('translateApiUrl')?.value.trim() || (cfg && cfg.base_url) || settings.translate_api_url || 'https://api.deepseek.com',
+            model: document.getElementById('translateApiModel')?.value.trim() || (cfg && cfg.model_name) || settings.translate_api_model || 'deepseek-chat',
+            label: cfg ? `沿用翻譯配置：${cfg.label} (${cfg.masked_key})` : '沿用 04 翻譯配置',
+        };
+    }
+    return {
+        role: 'review',
+        api_config_id: undefined,
+        base_url: document.getElementById('reviewApiUrl')?.value.trim() || settings.review_api_url || settings.translate_api_url || 'https://api.deepseek.com',
+        model: document.getElementById('reviewApiModel')?.value.trim() || settings.review_api_model || settings.translate_api_model || 'deepseek-chat',
+        label: '預設配置 / 伺服器金鑰',
+    };
+}
+
 function _updateAssistantApiBadge() {
     const badge = document.getElementById('assistantApiStatusLabel');
     if (!badge) return;
@@ -464,7 +518,9 @@ function _updateAssistantApiBadge() {
     const cfgId = selEl?.value || '';
     const modelVal = modelEl?.value.trim() || '';
     if (inlineKey) {
-        badge.textContent = modelVal ? `臨時金鑰 · ${modelVal}` : '使用臨時 API Key';
+        const count = _parseApiKeyList(inlineKey).length;
+        const keyTxt = count > 1 ? `臨時金鑰 (${count} 組輪詢)` : '臨時金鑰';
+        badge.textContent = modelVal ? `${keyTxt} · ${modelVal}` : keyTxt;
         return;
     }
     if (cfgId && Array.isArray(state.apiConfigs)) {
@@ -477,7 +533,9 @@ function _updateAssistantApiBadge() {
             return;
         }
     }
-    badge.textContent = modelVal ? `自訂模型 · ${modelVal}` : '預設（沿用校對／翻譯設定）';
+    const inherited = _assistantResolveInheritedSource();
+    const effModel = modelVal || inherited.model;
+    badge.textContent = effModel ? `${inherited.label} · ${effModel}` : inherited.label;
 }
 
 function renderAssistantApiSelector() {
@@ -514,10 +572,14 @@ function renderAssistantApiSelector() {
 function onAssistantApiConfigChange(configId) {
     const urlEl = document.getElementById('assistantApiUrl');
     const modelEl = document.getElementById('assistantApiModel');
+    const keyEl = document.getElementById('assistantApiKey');
     const cfg = Array.isArray(state.apiConfigs) ? state.apiConfigs.find(c => c.id === configId) : null;
     if (cfg) {
         if (urlEl) urlEl.value = cfg.base_url || '';
         if (modelEl) modelEl.value = cfg.model_name || '';
+        // Selecting a saved config clears any stale temporary key so the saved config actually takes effect
+        if (keyEl) keyEl.value = '';
+        try { sessionStorage.removeItem(STAGE_KEY_STORAGE.assistant); } catch (_) { /* ignore */ }
     } else if (!configId) {
         if (urlEl) urlEl.value = '';
         if (modelEl) modelEl.value = '';
@@ -554,6 +616,12 @@ function onAssistantApiKeyInput(val) {
 function toggleAssistantKeyVisibility(btn) {
     const keyEl = document.getElementById('assistantApiKey');
     if (!keyEl) return;
+    if (keyEl.tagName === 'TEXTAREA') {
+        const isHidden = keyEl.classList.contains('api-key-masked');
+        keyEl.classList.toggle('api-key-masked', !isHidden);
+        if (btn) btn.textContent = isHidden ? '隱藏' : '顯示';
+        return;
+    }
     const isHidden = keyEl.type === 'password';
     keyEl.type = isHidden ? 'text' : 'password';
     if (btn) btn.textContent = isHidden ? '隱藏' : '顯示';
@@ -567,11 +635,12 @@ function _assistantGetLlmPayload() {
     const assistantModel = document.getElementById('assistantApiModel')?.value.trim() || '';
 
     if (assistantInlineKey) {
+        const inherited = _assistantResolveInheritedSource();
         return {
             role: 'assistant',
             api_config_id: undefined,
-            base_url: assistantUrl || document.getElementById('reviewApiUrl')?.value.trim() || settings.review_api_url || settings.translate_api_url || 'https://api.deepseek.com',
-            model: assistantModel || document.getElementById('reviewApiModel')?.value.trim() || settings.review_api_model || settings.translate_api_model || 'deepseek-chat',
+            base_url: assistantUrl || inherited.base_url,
+            model: assistantModel || inherited.model,
             output_language: settings.output_language || 'traditional',
         };
     }
@@ -587,18 +656,12 @@ function _assistantGetLlmPayload() {
         };
     }
 
-    const role = (getStageSessionKey('review') || document.getElementById('reviewApiConfigSelect')?.value) ? 'review' : 'translate';
-    const inlineKey = getStageSessionKey(role) || getStageSessionKey('review') || getStageSessionKey('translate');
-    const apiConfigId = inlineKey
-        ? ''
-        : (document.getElementById(`${role}ApiConfigSelect`)?.value || document.getElementById('reviewApiConfigSelect')?.value || document.getElementById('translateApiConfigSelect')?.value || '');
-    const baseUrl = assistantUrl || document.getElementById(`${role}ApiUrl`)?.value.trim() || settings.review_api_url || settings.translate_api_url || 'https://api.deepseek.com';
-    const apiModel = assistantModel || document.getElementById(`${role}ApiModel`)?.value.trim() || settings.review_api_model || settings.translate_api_model || 'deepseek-chat';
+    const inherited = _assistantResolveInheritedSource();
     return {
-        role,
-        api_config_id: apiConfigId || undefined,
-        base_url: baseUrl,
-        model: apiModel,
+        role: inherited.role,
+        api_config_id: inherited.api_config_id || undefined,
+        base_url: assistantUrl || inherited.base_url,
+        model: assistantModel || inherited.model,
         output_language: settings.output_language || 'traditional',
     };
 }
@@ -718,8 +781,8 @@ function _renderRelationsGraph(relations) {
 
     // Deterministic force-directed relaxation so connected nodes stay well spaced and disconnected clusters separate cleanly
     const activeEdges = relations.filter(r => maxSet.has(r.from) && maxSet.has(r.to) && r.from !== r.to);
-    const idealLen = maxNodes.length <= 5 ? 210 : 250;
-    for (let iter = 0; iter < 110; iter++) {
+    const idealLen = maxNodes.length <= 5 ? 240 : 300;
+    for (let iter = 0; iter < 130; iter++) {
         const forces = {};
         maxNodes.forEach(n => { forces[n] = { fx: 0, fy: 0 }; });
 
@@ -737,17 +800,17 @@ function _renderRelationsGraph(relations) {
                     dy = 1 + (j % 3);
                 }
                 const dist = Math.hypot(dx, dy) || 1;
-                const rep = 22000 / (dist * dist + 180);
+                const rep = 34000 / (dist * dist + 200);
                 let fx = (dx / dist) * rep;
                 let fy = (dy / dist) * rep;
 
                 // Extra separation if bounding boxes are close
-                const minSepX = (a.boxW + b.boxW) / 2 + 85;
-                const minSepY = 92;
+                const minSepX = (a.boxW + b.boxW) / 2 + 110;
+                const minSepY = 118;
                 if (Math.abs(dx) < minSepX && Math.abs(dy) < minSepY) {
-                    const push = 14;
+                    const push = 18;
                     fx += (dx >= 0 ? 1 : -1) * push;
-                    fy += (dy >= 0 ? 1 : -1) * (push * 0.85);
+                    fy += (dy >= 0 ? 1 : -1) * (push * 0.9);
                 }
                 forces[n1].fx -= fx;
                 forces[n1].fy -= fy;
@@ -763,20 +826,35 @@ function _renderRelationsGraph(relations) {
             const dx = b.x - a.x;
             const dy = b.y - a.y;
             const dist = Math.hypot(dx, dy) || 1;
-            const f = (dist - idealLen) * 0.065;
+            const f = (dist - idealLen) * 0.06;
             const fx = (dx / dist) * f;
             const fy = (dy / dist) * f;
             forces[e.from].fx += fx;
             forces[e.from].fy += fy;
             forces[e.to].fx -= fx;
             forces[e.to].fy -= fy;
+
+            // Push unrelated nodes out of the midpoint corridor of this edge
+            const emx = (a.x + b.x) / 2;
+            const emy = (a.y + b.y) / 2;
+            maxNodes.forEach(n => {
+                if (n === e.from || n === e.to) return;
+                const p = pos[n];
+                const ndx = p.x - emx;
+                const ndy = p.y - emy;
+                if (Math.abs(ndx) < p.boxW / 2 + 78 && Math.abs(ndy) < 56) {
+                    const nd = Math.hypot(ndx, ndy) || 1;
+                    forces[n].fx += (ndx / nd) * 14;
+                    forces[n].fy += (ndy / nd) * 14;
+                }
+            });
         });
 
         // Gentle centering pull to keep disconnected groups cohesive
         maxNodes.forEach(n => {
-            forces[n].fx -= pos[n].x * 0.025;
-            forces[n].fy -= pos[n].y * 0.025;
-            const stepCap = 24;
+            forces[n].fx -= pos[n].x * 0.018;
+            forces[n].fy -= pos[n].y * 0.018;
+            const stepCap = 26;
             const mag = Math.hypot(forces[n].fx, forces[n].fy) || 1;
             const scale = mag > stepCap ? stepCap / mag : 1;
             pos[n].x += forces[n].fx * scale;
@@ -834,7 +912,7 @@ function _renderRelationsGraph(relations) {
         group.forEach(({ r }, gIdx) => {
             const p1 = pos[r.from];
             const p2 = pos[r.to];
-            const baseOffset = count === 1 ? 0 : (gIdx - (count - 1) / 2) * 54;
+            const baseOffset = count === 1 ? 0 : (gIdx - (count - 1) / 2) * 76;
 
             const startPt = _assistantClipLineToBoxEdge(p2.x, p2.y, p1.x, p1.y, p1.boxW, p1.boxH, 2);
             const endPt = _assistantClipLineToBoxEdge(p1.x, p1.y, p2.x, p2.y, p2.boxW, p2.boxH, 5);
@@ -849,8 +927,8 @@ function _renderRelationsGraph(relations) {
             let chosenX = Math.round((startPt.x + endPt.x) / 2 + nx * baseOffset);
             let chosenY = Math.round((startPt.y + endPt.y) / 2 + ny * baseOffset);
             let chosenBox = null;
-            const tCands = [0.5, 0.42, 0.58, 0.34, 0.66];
-            const offDeltas = [0, 28, -28, 56, -56, 84, -84, 114, -114];
+            const tCands = [0.5, 0.38, 0.62, 0.28, 0.72];
+            const offDeltas = [0, 38, -38, 76, -76, 114, -114, 152, -152, 190, -190];
             let foundSpot = false;
             for (const od of offDeltas) {
                 if (foundSpot) break;
@@ -859,10 +937,10 @@ function _renderRelationsGraph(relations) {
                     const bx = startPt.x + (endPt.x - startPt.x) * t + nx * off;
                     const by = startPt.y + (endPt.y - startPt.y) * t + ny * off;
                     const cand = {
-                        x1: Math.round(bx - pillW / 2 - 4),
-                        y1: Math.round(by - pillH / 2 - 4),
-                        x2: Math.round(bx + pillW / 2 + 4),
-                        y2: Math.round(by + pillH / 2 + 4),
+                        x1: Math.round(bx - pillW / 2 - 5),
+                        y1: Math.round(by - pillH / 2 - 5),
+                        x2: Math.round(bx + pillW / 2 + 5),
+                        y2: Math.round(by + pillH / 2 + 5),
                     };
                     if (!placedBoxes.some(pbx => _overlaps(cand, pbx))) {
                         chosenX = Math.round(bx);
@@ -873,12 +951,36 @@ function _renderRelationsGraph(relations) {
                     }
                 }
             }
+            if (!foundSpot) {
+                const baseMidX = (startPt.x + endPt.x) / 2 + nx * baseOffset;
+                const baseMidY = (startPt.y + endPt.y) / 2 + ny * baseOffset;
+                for (let rad = 36; rad <= 320 && !foundSpot; rad += 26) {
+                    for (let a = 0; a < 12; a++) {
+                        const ang = (2 * Math.PI * a) / 12;
+                        const bx = baseMidX + rad * Math.cos(ang);
+                        const by = baseMidY + rad * Math.sin(ang);
+                        const cand = {
+                            x1: Math.round(bx - pillW / 2 - 5),
+                            y1: Math.round(by - pillH / 2 - 5),
+                            x2: Math.round(bx + pillW / 2 + 5),
+                            y2: Math.round(by + pillH / 2 + 5),
+                        };
+                        if (!placedBoxes.some(pbx => _overlaps(cand, pbx))) {
+                            chosenX = Math.round(bx);
+                            chosenY = Math.round(by);
+                            chosenBox = cand;
+                            foundSpot = true;
+                            break;
+                        }
+                    }
+                }
+            }
             if (!chosenBox) {
                 chosenBox = {
-                    x1: chosenX - Math.round(pillW / 2) - 4,
-                    y1: chosenY - Math.round(pillH / 2) - 4,
-                    x2: chosenX + Math.round(pillW / 2) + 4,
-                    y2: chosenY + Math.round(pillH / 2) + 4,
+                    x1: chosenX - Math.round(pillW / 2) - 5,
+                    y1: chosenY - Math.round(pillH / 2) - 5,
+                    x2: chosenX + Math.round(pillW / 2) + 5,
+                    y2: chosenY + Math.round(pillH / 2) + 5,
                 };
             }
             placedBoxes.push(chosenBox);
@@ -965,8 +1067,10 @@ function _renderRelationsGraph(relations) {
     container.innerHTML = `
         <div class="assistant-svg-wrap">
             <svg viewBox="${vbX} ${vbY} ${vbW} ${vbH}" class="assistant-rel-svg" role="img" aria-label="角色關係圖">
-                ${edgesSvg}
+                ${defsSvg}
+                ${linesSvgParts.join('')}
                 ${nodesSvg}
+                ${edgeLabelsSvgParts.join('')}
             </svg>
         </div>
         <div class="assistant-table-wrap">
@@ -1252,7 +1356,7 @@ function _loadAssistantReviewPrefs() {
 
 function saveAssistantReviewPrefs() {
     try {
-        const cVal = Math.max(1, Math.min(20, parseInt(document.getElementById('assistantReviewConcurrency')?.value, 10) || 4));
+        const cVal = Math.max(1, Math.min(900, parseInt(document.getElementById('assistantReviewConcurrency')?.value, 10) || 4));
         const bVal = Math.max(5, Math.min(40, parseInt(document.getElementById('assistantReviewBatchSize')?.value, 10) || 20));
         localStorage.setItem(ASSISTANT_REVIEW_PREFS_KEY, JSON.stringify({ concurrency: cVal, batchSize: bVal }));
     } catch (_) { /* ignore */ }
@@ -1341,7 +1445,7 @@ async function startAssistantFullReview(resume = false) {
     }
     saveAssistantReviewPrefs();
     const focus = document.getElementById('assistantReviewFocusInput')?.value.trim() || '';
-    const concurrency = Math.max(1, Math.min(20, parseInt(document.getElementById('assistantReviewConcurrency')?.value, 10) || 4));
+    const concurrency = Math.max(1, Math.min(900, parseInt(document.getElementById('assistantReviewConcurrency')?.value, 10) || 4));
     const batchSize = Math.max(5, Math.min(40, parseInt(document.getElementById('assistantReviewBatchSize')?.value, 10) || 20));
 
     const llm = _assistantGetLlmPayload();
@@ -1427,12 +1531,50 @@ async function resolveAssistantFullReview(action, suggestionIds, editedTextareaI
         }
         if (_assistantReviewState.job) {
             _assistantReviewState.job.suggestions = data.suggestions || [];
+            if (Array.isArray(data.conflicts)) {
+                _assistantReviewState.job.conflicts = data.conflicts;
+            }
         }
         _renderAssistantFullReview();
         const label = action === 'accept' ? '已寫回書檔' : (action === 'undo' ? '已復原為原譯' : '已略過');
         showToast(`${label}（${data.resolved_count || suggestionIds.length} 條）`);
     } catch (err) {
         showToast('套用全書校對修訂失敗: ' + err.message);
+    }
+}
+
+async function resolveAssistantNameConflict(term, chosenName) {
+    const jobId = _assistantReviewState.jobId;
+    if (!jobId || !term || !chosenName) return;
+
+    const llm = _assistantGetLlmPayload();
+    const reqRole = llm.role;
+    delete llm.role;
+
+    showToast(`正在定案「${term} → ${chosenName}」並局部重檢相關段落...`);
+    try {
+        const resp = await apiFetch(`/api/assistant/full-review/${encodeURIComponent(jobId)}/recheck`, {
+            method: 'POST',
+            byokRole: reqRole,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                term,
+                chosen_name: chosenName,
+                concurrency: Math.max(1, Math.min(20, parseInt(document.getElementById('assistantReviewConcurrency')?.value, 10) || 4)),
+                ...llm,
+            }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || `HTTP ${resp.status}`);
+        }
+        if (data.job) {
+            _assistantReviewState.job = data.job;
+        }
+        _renderAssistantFullReview();
+        showToast(`已完成「${term} → ${chosenName}」局部覆核`);
+    } catch (err) {
+        showToast('人名衝突局部覆核失敗: ' + err.message);
     }
 }
 
@@ -1469,21 +1611,24 @@ function _renderAssistantFullReview() {
     const pct = totalParas > 0 ? Math.min(100, Math.round((doneParas / totalParas) * 100)) : (job.status === 'completed' ? 100 : 0);
     const phaseMap = {
         loading: '正在載入書卷段落…',
-        surveying: '步驟 1/2：全書人物／性別／視角普查中…',
-        reviewing: '步驟 2/2：全書逐段 AI 審校中…',
+        surveying: '步驟 1/3：兩段式全書人物／引文核實中…',
+        reviewing: '步驟 2/3：全書逐段 AI 審校中…',
+        relaying: '步驟 3/3：自動接力補跑遺漏段落中…',
         completed: '全書掃描完成',
         stopped: '已暫停（可接續掃描）',
         error: '校對異常中止',
     };
     const phaseText = phaseMap[prog.phase || job.status] || job.status;
     const errList = Array.isArray(job.errors) ? job.errors : [];
+    const relayNote = prog.relayed_batches ? ` · 接力補批 ${prog.relayed_batches}` : '';
+    const skipNote = prog.skipped_dismissed ? ` · 略過已拒 ${prog.skipped_dismissed}` : '';
 
     if (progEl) {
         progEl.classList.remove('hidden');
         progEl.innerHTML = `
             <div class="assistant-fullrev-progress-head">
                 <strong>${escapeHtml(phaseText)}</strong>
-                <span>已掃描 ${doneParas} / ${totalParas} 段（${pct}%）· 批數 ${prog.completed_batches || 0}/${prog.total_batches || 0} · 建議 ${prog.suggested_count || 0} 條 · 耗用 ${prog.total_tokens || 0} Tokens</span>
+                <span>已掃描 ${doneParas} / ${totalParas} 段（${pct}%）· 批數 ${prog.completed_batches || 0}/${prog.total_batches || 0}${relayNote}${skipNote} · 建議 ${prog.suggested_count || 0} 條 · 耗用 ${prog.total_tokens || 0} Tokens</span>
             </div>
             <div class="assistant-fullrev-bar-track"><div class="assistant-fullrev-bar-fill" style="width:${pct}%;"></div></div>
             ${errList.length > 0 ? `<div style="margin-top:8px;font-size:12px;color:var(--accent-danger);">失敗批次（${errList.length}）：${escapeHtml(errList.slice(0, 3).join(' | '))}</div>` : ''}
@@ -1492,16 +1637,23 @@ function _renderAssistantFullReview() {
 
     const survey = job.survey || {};
     const castPeople = Array.isArray(survey.people) ? survey.people : [];
+    const castAddresses = Array.isArray(survey.addresses) ? survey.addresses : [];
     if (surveyEl) {
         if (castPeople.length > 0 || survey.narration) {
             surveyEl.classList.remove('hidden');
-            const peopleBadges = castPeople.slice(0, 18).map(p => (
-                `<span class="badge" style="background:var(--bg-surface);border:1px solid var(--border-hairline);color:var(--text-ink);">${escapeHtml(p.name)}（${escapeHtml(p.gender || '未知')}）</span>`
-            )).join(' ');
+            const peopleBadges = castPeople.slice(0, 18).map(p => {
+                const quoteTip = Array.isArray(p.quotes) && p.quotes.length > 0 ? ` title="引文依據：${escapeHtml(p.quotes[0])}"` : '';
+                const verifiedMark = Array.isArray(p.quotes) && p.quotes.length > 0 ? ' ✓' : '';
+                return `<span class="badge" style="background:var(--bg-surface);border:1px solid var(--border-hairline);color:var(--text-ink);"${quoteTip}>${escapeHtml(p.name)}（${escapeHtml(p.gender || '未知')}）${verifiedMark}</span>`;
+            }).join(' ');
+            const addrHtml = castAddresses.length > 0
+                ? `<div style="margin-top:6px;color:var(--text-muted);">臨場稱呼（非固定人名）：${escapeHtml(castAddresses.slice(0, 15).join('、'))}</div>`
+                : '';
             surveyEl.innerHTML = `
                 <details>
-                    <summary style="cursor:pointer;font-weight:600;">全書人物基準帳本（已辨識 ${castPeople.length} 位主要人物）</summary>
+                    <summary style="cursor:pointer;font-weight:600;">全書人物基準帳本（已辨識 ${castPeople.length} 位主要人物，✓ 含原文引文核實）</summary>
                     ${survey.narration ? `<div style="margin-top:6px;color:var(--text-muted);">敘事視角：${escapeHtml(survey.narration)}</div>` : ''}
+                    ${addrHtml}
                     <div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px;">${peopleBadges}</div>
                 </details>
             `;
@@ -1598,7 +1750,21 @@ function _renderAssistantFullReview() {
             `;
         }).join('');
 
+    const unresolvedConflicts = (Array.isArray(job.conflicts) ? job.conflicts : []).filter(c => !c.resolved_name);
+    const conflictBanner = unresolvedConflicts.length > 0
+        ? `<div class="assistant-fullrev-conflicts">
+             <div class="assistant-fullrev-conflicts-title">人名衝突待裁決（${unresolvedConflicts.length} 組）— 點選統一譯名後將自動局部重檢相關段落：</div>
+             ${unresolvedConflicts.map(c => {
+                 const optsHtml = (c.options || []).map(o => (
+                     `<button type="button" class="btn btn-secondary btn-sm" onclick="resolveAssistantNameConflict('${escapeHtml(c.term)}', '${escapeHtml(o.name)}')">定案「${escapeHtml(o.name)}」(${o.count}處) 並重檢</button>`
+                 )).join('');
+                 return `<div class="assistant-fullrev-conflict-row"><span><strong>${escapeHtml(c.term)}</strong></span><div style="display:flex;gap:6px;flex-wrap:wrap;">${optsHtml}</div></div>`;
+             }).join('')}
+           </div>`
+        : '';
+
     resEl.innerHTML = `
+        ${conflictBanner}
         <div class="assistant-fullrev-filterbar">
             <div style="display:flex;gap:6px;flex-wrap:wrap;">${statusPills}</div>
             ${bulkActions}

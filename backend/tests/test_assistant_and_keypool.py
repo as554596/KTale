@@ -776,3 +776,219 @@ def test_assistant_full_book_review_agent_survey_resolve_and_undo(tmp_path, monk
     assert lst.status_code == 200
     assert len(lst.get_json()['jobs']) == 1
     assert client.delete(f'/api/assistant/full-review/{job_id}').status_code == 200
+
+
+def test_full_review_two_stage_survey_relay_dismiss_memory_and_conflict_recheck(tmp_path, monkeypatch):
+    import quality.full_book_reviewer as fbr
+
+    test_db = str(tmp_path / 'ktale_fullrev_adv.db')
+    db.init_db(test_db)
+    monkeypatch.setenv('DB_PATH', test_db)
+
+    outputs_dir = tmp_path / 'outputs'
+    outputs_dir.mkdir()
+    monkeypatch.setattr(app_state, 'OUTPUT_FOLDER', str(outputs_dir))
+
+    uid = 'user-adv-1'
+    pid = 'adv-vol-1'
+    db.upsert_user(uid, email='adv@example.com')
+
+    out_file = outputs_dir / 'adv1.zh.txt'
+    db.create_project(uid, 'adv1.txt', 'txt', project_id=pid, meta={'original_filename': 'Adv.txt', 'result_file': str(out_file)})
+
+    # Build 22 segments so two-stage survey (>= 10) and conflict/relay tests run cleanly
+    paras = []
+    lines_txt = []
+    for i in range(22):
+        if i == 3:
+            src, dst = '그녀 리안은 검을 쥐었다.', '他李安握住了劍。'
+        elif i == 10:
+            src, dst = '리안이 대답했다.', '里安回答了。'
+        else:
+            src, dst = f'리안이 걸었다 {i}.', f'里昂走了 {i}。'
+        paras.append({'index': i, 'original': src, 'text': dst, 'translated_text': dst})
+        lines_txt.append(dst)
+        db.upsert_chunk(pid, 0, i, src, dst, status='completed', user_uid=uid)
+
+    out_file.write_text('\n'.join(lines_txt) + '\n', encoding='utf-8')
+    report_file = outputs_dir / 'adv1.zh_quality_report.json'
+    report_file.write_text(
+        json.dumps({'report_version': '2', 'file_type': 'txt', 'output_file': str(out_file), 'all_paragraphs': paras}, ensure_ascii=False),
+        encoding='utf-8',
+    )
+    db.save_glossary(uid, pid, [{'src': '리안', 'dst': '里昂', 'category': '人名', 'frequency': 20}], replace=True)
+
+    # 1. Test two-stage survey_book_cast directly
+    class _SurveyClient:
+        def __init__(self):
+            self.stage = 0
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            self.stage += 1
+            sys_txt = kwargs['messages'][0]['content']
+            if '第一階段' in sys_txt:
+                payload = {
+                    'narration': '第三人稱視角',
+                    'addresses': ['老師'],
+                    'clues': ['그녀'],
+                    'people': [{'name': '里昂', 'src': '리안', 'gender': '未知', 'aliases': []}],
+                }
+            else:
+                payload = {
+                    'verified': [
+                        {'name': '里昂', 'gender': '女', 'note': '女性主角', 'quote': '그녀 리안은 검을 쥐었다.', 'seg_id': f'{pid}:3'}
+                    ]
+                }
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload, ensure_ascii=False)))],
+                usage=SimpleNamespace(total_tokens=25),
+            )
+
+    segs_loaded = [
+        {'key': f'{pid}:{p["index"]}', 'volume_label': '本書', 'src': p['original'], 'dst': p['text']}
+        for p in paras
+    ]
+    survey_res, _ = fbr.survey_book_cast(_SurveyClient(), 'deepseek-chat', segs_loaded, {pid: []})
+    assert survey_res['addresses'] == ['老師']
+    assert survey_res['people'][0]['gender'] == '女'
+    assert survey_res['people'][0]['quotes'] == ['그녀 리안은 검을 쥐었다.']
+
+    # 2. Test auto-relay recovery + conflict hold detection + dismissed memory + recheck endpoint
+    monkeypatch.setattr(app_new.auth, 'is_auth_enabled', lambda: True)
+    monkeypatch.setattr(app_new.auth, 'verify_request_token', lambda req, **kwargs: {'uid': uid})
+
+    # Pre-seed a dismissed fingerprint so run_full_book_review_agent skips it
+    db.save_assistant_review_job(
+        user_uid=uid,
+        project_ids=[pid],
+        status='completed',
+        suggestions=[{'id': 'old1', 'segment_id': f'{pid}:5', 'original_dst': '里昂走了 5。', 'suggested_dst': '里昂步行了 5。', 'status': 'dismissed'}],
+    )
+
+    fail_once = {'done': False}
+
+    class _RelayAndConflictClient:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            usr = kwargs['messages'][1]['content']
+            sys_t = kwargs['messages'][0]['content']
+            if '統一譯為「里昂」' in sys_t or '譯名定案' in sys_t:
+                line = json.dumps({'id': f'{pid}:10', 'old': '里安', 'new': '里昂', 'issue': 'name', 'term': '리안', 'term_to': '里昂', 'reason': '依定案統一'})
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=line))], usage=SimpleNamespace(total_tokens=10))
+            if not fail_once['done']:
+                fail_once['done'] = True
+                raise RuntimeError('transient batch failure for relay test')
+            lines = [
+                json.dumps({'id': f'{pid}:3', 'old': '李安', 'new': '萊昂', 'issue': 'name', 'term': '리안', 'term_to': '萊昂', 'reason': '測試建議1'}),
+                json.dumps({'id': f'{pid}:5', 'old': '走了', 'new': '步行了', 'issue': 'style', 'reason': '應被略過'}),
+                json.dumps({'id': f'{pid}:10', 'old': '里安', 'new': '里昂', 'issue': 'name', 'term': '리안', 'term_to': '里昂', 'reason': '測試衝突'}),
+            ]
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='\n'.join(lines)))],
+                usage=SimpleNamespace(total_tokens=30),
+            )
+
+    monkeypatch.setattr(fbr, '_build_openai_client', lambda *a, **kw: _RelayAndConflictClient())
+
+    snap = fbr.run_full_book_review_agent(
+        job_id='job-adv-1',
+        user_uid=uid,
+        project_ids=[pid],
+        api_key='sk-test',
+        base_url='https://api.deepseek.com',
+        model='deepseek-chat',
+        batch_size=12,
+        concurrency=1,
+    )
+    assert snap['status'] == 'completed'
+    assert snap['progress']['reviewed_paragraphs'] == 22
+    assert snap['progress']['uncovered_count'] == 0
+    assert snap['progress']['relayed_batches'] >= 1
+    assert snap['progress']['skipped_dismissed'] >= 1
+    assert len(snap['conflicts']) == 1
+    assert snap['conflicts'][0]['term'] == '리안'
+
+    client = app_new.app.test_client()
+    rc = client.post(
+        '/api/assistant/full-review/job-adv-1/recheck',
+        headers={'X-User-API-Key': 'sk-test'},
+        json={'term': '리안', 'chosen_name': '里昂', 'model': 'deepseek-chat'},
+    )
+    assert rc.status_code == 200
+    rc_job = rc.get_json()['job']
+    assert rc_job['progress']['conflict_count'] == 0
+    assert rc_job['conflicts'] == []
+    name_suggs = [s for s in rc_job['suggestions'] if s['issue'] == 'name']
+    assert len(name_suggs) >= 1
+    assert all(s['term_to'] == '里昂' for s in name_suggs)
+
+
+def test_parse_api_keys_whitespace_and_full_review_auth_abort_resume(tmp_path, monkeypatch):
+    import quality.full_book_reviewer as fbr
+
+    assert app_state.parse_api_keys('ark-111 ark-222\nark-333,ark-111') == ['ark-111', 'ark-222', 'ark-333']
+
+    test_db = str(tmp_path / 'ktale_abort_resume.db')
+    db.init_db(test_db)
+    monkeypatch.setenv('DB_PATH', test_db)
+
+    uid = 'user-abort-1'
+    pid = 'abort-vol-1'
+    db.upsert_user(uid, email='abort@example.com')
+    db.create_project(uid, 'abort.txt', 'txt', project_id=pid)
+    for i in range(6):
+        db.upsert_chunk(pid, 0, i, f'한국어 {i}', f'中文 {i}', status='completed', user_uid=uid)
+
+    class _AuthFailClient:
+        def __init__(self):
+            self.calls = 0
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            self.calls += 1
+            err = RuntimeError('Error code: 401 - The API key format is incorrect')
+            err.status_code = 401
+            raise err
+
+    fail_cli = _AuthFailClient()
+    monkeypatch.setattr(fbr, '_build_openai_client', lambda *a, **kw: fail_cli)
+
+    snap1 = fbr.run_full_book_review_agent(
+        job_id='job-abort-1',
+        user_uid=uid,
+        project_ids=[pid],
+        api_key='bad-key',
+        base_url='https://ark.cn-beijing.volces.com/api/coding/v3',
+        model='deepseek-v4-1-flash-261214',
+        batch_size=2,
+        concurrency=1,
+    )
+    assert snap1['status'] == 'stopped'
+    assert fail_cli.calls == 1
+    assert len(snap1['errors']) == 1
+
+    class _GoodClient:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=lambda **kw: SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='OK'))],
+                usage=SimpleNamespace(total_tokens=10),
+            )))
+
+    monkeypatch.setattr(fbr, '_build_openai_client', lambda *a, **kw: _GoodClient())
+    snap2 = fbr.run_full_book_review_agent(
+        job_id='job-abort-1',
+        user_uid=uid,
+        project_ids=[pid],
+        api_key='good-key',
+        base_url='https://ark.cn-beijing.volces.com/api/coding/v3',
+        model='deepseek-v4-1-flash-261214',
+        batch_size=2,
+        concurrency=1,
+        existing_job=snap1,
+    )
+    assert snap2['status'] == 'completed'
+    assert snap2['errors'] == []
+    assert snap2['progress']['reviewed_paragraphs'] == 6

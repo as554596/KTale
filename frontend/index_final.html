@@ -842,10 +842,10 @@
                                 <input type="text" class="form-input" id="assistantApiUrl" placeholder="留空則沿用所選配置或預設 URL" oninput="onAssistantApiInputChange()">
                             </div>
                             <div class="form-group" style="margin:0;">
-                                <label class="form-label" for="assistantApiKey">臨時 / 自訂 API Key（可選，優先於上方配置）</label>
+                                <label class="form-label" for="assistantApiKey">臨時 / 自訂 API Key（可選，支援多行輪詢，優先於上方配置）</label>
                                 <div class="model-input-row">
-                                    <input type="password" class="form-input" id="assistantApiKey" placeholder="不填則使用上方已保存配置或預設金鑰" autocomplete="off" spellcheck="false" oninput="onAssistantApiKeyInput(this.value)">
-                                    <button type="button" class="btn btn-secondary btn-sm" onclick="toggleAssistantKeyVisibility(this)">顯示</button>
+                                    <textarea class="form-input api-key-textarea api-key-masked" id="assistantApiKey" rows="2" placeholder="貼上 API Key（留空則使用上方已保存配置或設定頁預設金鑰）" autocomplete="off" spellcheck="false" oninput="onAssistantApiKeyInput(this.value)"></textarea>
+                                    <button type="button" class="btn btn-secondary btn-sm" id="assistantKeyToggleBtn" onclick="toggleAssistantKeyVisibility(this)">顯示</button>
                                 </div>
                             </div>
                         </div>
@@ -890,7 +890,7 @@
                         <input type="text" class="form-input assistant-fullrev-focus" id="assistantReviewFocusInput" placeholder="選填：本次重點（例如：只看人名與代詞性別、檢查敬語口吻；留空則全面校對）">
                         <label class="assistant-fullrev-num">
                             <span>並發</span>
-                            <input type="number" class="form-input" id="assistantReviewConcurrency" min="1" max="20" value="4" onchange="saveAssistantReviewPrefs()">
+                            <input type="number" class="form-input" id="assistantReviewConcurrency" min="1" max="900" value="4" onchange="saveAssistantReviewPrefs()">
                         </label>
                         <label class="assistant-fullrev-num">
                             <span>每批段數</span>

@@ -468,12 +468,18 @@ function onStageApiConfigChange(stage, configId) {
     _syncStageProfileSelection(stage, configId);
     updateStageKeyNote(stage);
     schedulePersistStageSelections();
+    if (typeof _updateAssistantApiBadge === 'function') {
+        _updateAssistantApiBadge();
+    }
 }
 
 function onSettingsStageApiConfigChange(stage, configId) {
     _syncStageProfileSelection(stage, configId);
     updateStageKeyNote(stage);
     schedulePersistStageSelections();
+    if (typeof _updateAssistantApiBadge === 'function') {
+        _updateAssistantApiBadge();
+    }
 }
 
 async function fetchModelsForTarget(target) {

@@ -18,7 +18,7 @@ from app_state import (
 )
 from language.traditional_converter import normalize_output_language
 from quality.batch_replacement import ReplacementRule, apply_rules as apply_text_rules, replace_file, summarize_results
-from quality.full_book_reviewer import run_full_book_review_agent
+from quality.full_book_reviewer import detect_name_conflicts, run_full_book_review_agent, run_name_recheck
 from quality.reading_assistant import gather_series_context, run_reading_assistant, validate_proposal_replacement_text
 
 assistant_bp = Blueprint('assistant_bp', __name__)
@@ -524,7 +524,7 @@ def assistant_full_review_start():
     concurrency = int(data.get('concurrency') or 4)
     stop_event = threading.Event()
 
-    init_snapshot = existing_job or {
+    init_snapshot = dict(existing_job) if existing_job else {
         'id': job_id,
         'title': '全書 AI 校對',
         'project_ids': clean_ids,
@@ -546,6 +546,7 @@ def assistant_full_review_start():
         'errors': [],
     }
     init_snapshot['status'] = 'running'
+    init_snapshot['errors'] = []
 
     tasks[job_id] = {
         'id': job_id,
@@ -711,7 +712,9 @@ def assistant_full_review_resolve(job_id):
             return jsonify(persist_err[0]), persist_err[1]
 
     with _FULL_REVIEW_LOCK:
+        conflicts = detect_name_conflicts(suggestions, snap.get('conflicts'))
         snap['suggestions'] = suggestions
+        snap['conflicts'] = conflicts
         if mem_task:
             mem_task['snapshot'] = snap
         if user_uid:
@@ -721,6 +724,7 @@ def assistant_full_review_resolve(job_id):
                 title=snap.get('title') or '全書 AI 校對',
                 status=snap.get('status') or 'completed',
                 suggestions=suggestions,
+                conflicts=conflicts,
                 job_id=job_id,
             )
 
@@ -730,4 +734,77 @@ def assistant_full_review_resolve(job_id):
         'resolved_count': resolved_count,
         'updated_volumes': sorted(edits_by_pid.keys()),
         'suggestions': suggestions,
+        'conflicts': conflicts,
+    })
+
+
+@assistant_bp.route('/api/assistant/full-review/<job_id>/recheck', methods=['POST'])
+@rate_limit
+def assistant_full_review_recheck(job_id):
+    """Arbitrate a contradictory character name conflict and recheck matching segments across the book."""
+    data = request.get_json(silent=True) or {}
+    user_uid = g.current_user['uid'] if g.current_user else None
+    mem_task, snap, err = _authorize_full_review_job(job_id, user_uid)
+    if err is not None:
+        return err
+
+    term = str(data.get('term') or '').strip()
+    chosen_name = str(data.get('chosen_name') or '').strip()
+    if not term or not chosen_name:
+        return jsonify({'status': 'error', 'error': '缺少原文人名 (term) 或定案譯名 (chosen_name)'}), 400
+
+    api_key, base_url, model = _resolve_llm_config(data, user_uid=user_uid, role='review')
+    if not api_key:
+        msg = 'API key required in guest mode' if not user_uid else '缺少 API Key 或設定'
+        return jsonify({'status': 'error', 'error': msg}), 400
+
+    cfg = (snap or {}).get('config') or {}
+    output_language = normalize_output_language(data.get('output_language') or cfg.get('output_language') or 'zh-HK')
+    concurrency = int(data.get('concurrency') or cfg.get('concurrency') or 4)
+
+    updated_suggestions, used_tokens = run_name_recheck(
+        user_uid=user_uid,
+        project_ids=(snap or {}).get('project_ids') or [],
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+        term=term,
+        chosen_name=chosen_name,
+        existing_suggestions=(snap or {}).get('suggestions') or [],
+        output_language=output_language,
+        concurrency=concurrency,
+    )
+
+    with _FULL_REVIEW_LOCK:
+        old_conflicts = list((snap or {}).get('conflicts') or [])
+        for c in old_conflicts:
+            if isinstance(c, dict) and str(c.get('term') or '').strip() == term:
+                c['resolved_name'] = chosen_name
+        conflicts = detect_name_conflicts(updated_suggestions, old_conflicts)
+        prog = dict((snap or {}).get('progress') or {})
+        prog['total_tokens'] = int(prog.get('total_tokens') or 0) + used_tokens
+        prog['suggested_count'] = len(updated_suggestions)
+        prog['conflict_count'] = len([c for c in conflicts if not c.get('resolved_name')])
+        snap['suggestions'] = updated_suggestions
+        snap['conflicts'] = conflicts
+        snap['progress'] = prog
+        if mem_task:
+            mem_task['snapshot'] = snap
+        if user_uid:
+            db.save_assistant_review_job(
+                user_uid=user_uid,
+                project_ids=snap.get('project_ids') or [],
+                title=snap.get('title') or '全書 AI 校對',
+                status=snap.get('status') or 'completed',
+                progress=prog,
+                suggestions=updated_suggestions,
+                conflicts=conflicts,
+                job_id=job_id,
+            )
+
+    return jsonify({
+        'status': 'success',
+        'term': term,
+        'chosen_name': chosen_name,
+        'job': snap,
     })

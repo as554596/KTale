@@ -179,11 +179,11 @@ def _build_async_http_client(max_concurrency: int = 10) -> httpx.AsyncClient:
 
 
 def parse_api_keys(raw_key: str) -> list:
-    """Parse one or more API keys separated by newlines, commas, or semicolons (deduplicated, preserving order)."""
+    """Parse one or more API keys separated by newlines, commas, semicolons, or whitespace (deduplicated)."""
     if not raw_key:
         return []
     keys = []
-    for piece in re.split(r'[\r\n,;]+', str(raw_key)):
+    for piece in re.split(r'[\r\n,;\s]+', str(raw_key)):
         k = piece.strip()
         if k and k not in keys:
             keys.append(k)
