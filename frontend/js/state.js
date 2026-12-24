@@ -7,7 +7,8 @@ const BYOK_STORAGE_KEY = 'ktale_byok_keys';
 const STAGE_KEY_STORAGE = {
     extract: 'ktale_stage_key_extract',
     review: 'ktale_stage_key_review',
-    translate: 'ktale_stage_key_translate'
+    translate: 'ktale_stage_key_translate',
+    assistant: 'ktale_stage_key_assistant'
 };
 
 // 全局狀態

@@ -1,6 +1,7 @@
 // ==================== AI 閱讀・角色關係與改名討論助手 ====================
 
 const ASSISTANT_GUEST_STORAGE_KEY = 'ktale_assistant_sessions_v1';
+const ASSISTANT_LLM_PREFS_KEY = 'ktale_assistant_llm_prefs';
 
 const _assistantState = {
     selectedProjectIds: [],
@@ -362,6 +363,7 @@ function renderAssistantWorkspace(skipHistoryFetch = false) {
     if (countBadge) {
         countBadge.textContent = `已選 ${_assistantState.selectedProjectIds.length} 卷`;
     }
+    renderAssistantApiSelector();
     _renderAssistantHistoryBar();
     if (!skipHistoryFetch) {
         refreshAssistantHistory(true);
@@ -436,15 +438,161 @@ function openSeriesInAssistant(seriesId) {
     navigateTo('assistant');
 }
 
+function _assistantLoadLlmPrefs() {
+    try {
+        const raw = localStorage.getItem(ASSISTANT_LLM_PREFS_KEY);
+        const parsed = raw ? JSON.parse(raw) : {};
+        return (parsed && typeof parsed === 'object') ? parsed : {};
+    } catch (_) {
+        return {};
+    }
+}
+
+function _assistantSaveLlmPrefs(prefs) {
+    try {
+        localStorage.setItem(ASSISTANT_LLM_PREFS_KEY, JSON.stringify(prefs || {}));
+    } catch (_) { /* ignore */ }
+}
+
+function _updateAssistantApiBadge() {
+    const badge = document.getElementById('assistantApiStatusLabel');
+    if (!badge) return;
+    const inlineKey = getStageSessionKey('assistant');
+    const selEl = document.getElementById('assistantApiConfigSelect');
+    const modelEl = document.getElementById('assistantApiModel');
+    const cfgId = selEl?.value || '';
+    const modelVal = modelEl?.value.trim() || '';
+    if (inlineKey) {
+        badge.textContent = modelVal ? `臨時金鑰 · ${modelVal}` : '使用臨時 API Key';
+        return;
+    }
+    if (cfgId && Array.isArray(state.apiConfigs)) {
+        const cfg = state.apiConfigs.find(c => c.id === cfgId);
+        if (cfg) {
+            const effModel = modelVal || cfg.model_name || '';
+            badge.textContent = effModel
+                ? `${cfg.label} (${cfg.masked_key}) · ${effModel}`
+                : `${cfg.label} (${cfg.masked_key})`;
+            return;
+        }
+    }
+    badge.textContent = modelVal ? `自訂模型 · ${modelVal}` : '預設（沿用校對／翻譯設定）';
+}
+
+function renderAssistantApiSelector() {
+    const sel = document.getElementById('assistantApiConfigSelect');
+    const urlEl = document.getElementById('assistantApiUrl');
+    const modelEl = document.getElementById('assistantApiModel');
+    const keyEl = document.getElementById('assistantApiKey');
+    if (!sel) return;
+
+    const prefs = _assistantLoadLlmPrefs();
+    const isAuth = Boolean(state.authStatus && state.authStatus.authenticated);
+    const configs = isAuth && Array.isArray(state.apiConfigs) ? state.apiConfigs : [];
+
+    sel.innerHTML = '<option value="">預設（沿用校對／翻譯設定）</option>' +
+        configs.map(cfg => `<option value="${escapeHtml(cfg.id)}">${escapeHtml(cfg.label)} (${escapeHtml(cfg.masked_key)})</option>`).join('');
+
+    const targetId = (prefs.api_config_id && configs.some(c => c.id === prefs.api_config_id))
+        ? prefs.api_config_id
+        : '';
+    sel.value = targetId;
+
+    if (urlEl && !urlEl.matches(':focus')) {
+        urlEl.value = prefs.base_url || '';
+    }
+    if (modelEl && !modelEl.matches(':focus')) {
+        modelEl.value = prefs.model || '';
+    }
+    if (keyEl && !keyEl.matches(':focus')) {
+        keyEl.value = getStageSessionKey('assistant') || '';
+    }
+    _updateAssistantApiBadge();
+}
+
+function onAssistantApiConfigChange(configId) {
+    const urlEl = document.getElementById('assistantApiUrl');
+    const modelEl = document.getElementById('assistantApiModel');
+    const cfg = Array.isArray(state.apiConfigs) ? state.apiConfigs.find(c => c.id === configId) : null;
+    if (cfg) {
+        if (urlEl) urlEl.value = cfg.base_url || '';
+        if (modelEl) modelEl.value = cfg.model_name || '';
+    } else if (!configId) {
+        if (urlEl) urlEl.value = '';
+        if (modelEl) modelEl.value = '';
+    }
+    _assistantSaveLlmPrefs({
+        api_config_id: configId || '',
+        base_url: urlEl?.value.trim() || '',
+        model: modelEl?.value.trim() || '',
+    });
+    _updateAssistantApiBadge();
+}
+
+function onAssistantApiInputChange() {
+    const selEl = document.getElementById('assistantApiConfigSelect');
+    const urlEl = document.getElementById('assistantApiUrl');
+    const modelEl = document.getElementById('assistantApiModel');
+    _assistantSaveLlmPrefs({
+        api_config_id: selEl?.value || '',
+        base_url: urlEl?.value.trim() || '',
+        model: modelEl?.value.trim() || '',
+    });
+    _updateAssistantApiBadge();
+}
+
+function onAssistantApiKeyInput(val) {
+    try {
+        const clean = String(val || '').trim();
+        if (clean) sessionStorage.setItem(STAGE_KEY_STORAGE.assistant, clean);
+        else sessionStorage.removeItem(STAGE_KEY_STORAGE.assistant);
+    } catch (_) { /* ignore */ }
+    _updateAssistantApiBadge();
+}
+
+function toggleAssistantKeyVisibility(btn) {
+    const keyEl = document.getElementById('assistantApiKey');
+    if (!keyEl) return;
+    const isHidden = keyEl.type === 'password';
+    keyEl.type = isHidden ? 'text' : 'password';
+    if (btn) btn.textContent = isHidden ? '隱藏' : '顯示';
+}
+
 function _assistantGetLlmPayload() {
     const settings = loadSettings();
+    const assistantInlineKey = getStageSessionKey('assistant');
+    const assistantCfgId = document.getElementById('assistantApiConfigSelect')?.value || '';
+    const assistantUrl = document.getElementById('assistantApiUrl')?.value.trim() || '';
+    const assistantModel = document.getElementById('assistantApiModel')?.value.trim() || '';
+
+    if (assistantInlineKey) {
+        return {
+            role: 'assistant',
+            api_config_id: undefined,
+            base_url: assistantUrl || document.getElementById('reviewApiUrl')?.value.trim() || settings.review_api_url || settings.translate_api_url || 'https://api.deepseek.com',
+            model: assistantModel || document.getElementById('reviewApiModel')?.value.trim() || settings.review_api_model || settings.translate_api_model || 'deepseek-chat',
+            output_language: settings.output_language || 'traditional',
+        };
+    }
+
+    if (assistantCfgId) {
+        const cfg = Array.isArray(state.apiConfigs) ? state.apiConfigs.find(c => c.id === assistantCfgId) : null;
+        return {
+            role: 'assistant',
+            api_config_id: assistantCfgId,
+            base_url: assistantUrl || (cfg && cfg.base_url) || 'https://api.deepseek.com',
+            model: assistantModel || (cfg && cfg.model_name) || 'deepseek-chat',
+            output_language: settings.output_language || 'traditional',
+        };
+    }
+
     const role = (getStageSessionKey('review') || document.getElementById('reviewApiConfigSelect')?.value) ? 'review' : 'translate';
     const inlineKey = getStageSessionKey(role) || getStageSessionKey('review') || getStageSessionKey('translate');
     const apiConfigId = inlineKey
         ? ''
         : (document.getElementById(`${role}ApiConfigSelect`)?.value || document.getElementById('reviewApiConfigSelect')?.value || document.getElementById('translateApiConfigSelect')?.value || '');
-    const baseUrl = document.getElementById(`${role}ApiUrl`)?.value.trim() || settings.review_api_url || settings.translate_api_url || 'https://api.deepseek.com';
-    const apiModel = document.getElementById(`${role}ApiModel`)?.value.trim() || settings.review_api_model || settings.translate_api_model || 'deepseek-chat';
+    const baseUrl = assistantUrl || document.getElementById(`${role}ApiUrl`)?.value.trim() || settings.review_api_url || settings.translate_api_url || 'https://api.deepseek.com';
+    const apiModel = assistantModel || document.getElementById(`${role}ApiModel`)?.value.trim() || settings.review_api_model || settings.translate_api_model || 'deepseek-chat';
     return {
         role,
         api_config_id: apiConfigId || undefined,
@@ -482,6 +630,55 @@ function _assistantMeasureTextPx(text, widePx = 12, narrowPx = 7) {
     return w;
 }
 
+function _assistantWrapRelationLines(text, maxLinePx = 148) {
+    const raw = String(text || '').trim();
+    if (!raw) return [''];
+    if (_assistantMeasureTextPx(raw, 11, 6.8) <= maxLinePx) {
+        return [raw];
+    }
+    let splitAt = 0;
+    let acc = 0;
+    const chars = Array.from(raw);
+    for (let i = 0; i < chars.length; i++) {
+        acc += chars[i].charCodeAt(0) > 127 ? 11 : 6.8;
+        if (acc >= maxLinePx) {
+            splitAt = i;
+            break;
+        }
+    }
+    if (splitAt <= 0) splitAt = Math.ceil(chars.length / 2);
+    const line1 = chars.slice(0, splitAt).join('').trim();
+    let rest = chars.slice(splitAt).join('').trim();
+    if (_assistantMeasureTextPx(rest, 11, 6.8) > maxLinePx) {
+        const restChars = Array.from(rest);
+        let kept = '';
+        let w = 0;
+        for (const ch of restChars) {
+            const cw = ch.charCodeAt(0) > 127 ? 11 : 6.8;
+            if (w + cw + 11 > maxLinePx) break;
+            kept += ch;
+            w += cw;
+        }
+        rest = kept + '…';
+    }
+    return rest ? [line1, rest] : [line1];
+}
+
+function _assistantClipLineToBoxEdge(x1, y1, x2, y2, boxW, boxH, pad = 4) {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const hw = boxW / 2 + pad;
+    const hh = boxH / 2 + pad;
+    if (dx === 0 && dy === 0) return { x: x2, y: y2 };
+    const sx = dx !== 0 ? Math.abs(hw / dx) : Infinity;
+    const sy = dy !== 0 ? Math.abs(hh / dy) : Infinity;
+    const t = Math.min(sx, sy, 0.9);
+    return {
+        x: Math.round(x2 - dx * t),
+        y: Math.round(y2 - dy * t),
+    };
+}
+
 function _renderRelationsGraph(relations) {
     const container = document.getElementById('assistantRelationsPanel');
     if (!container) return;
@@ -498,78 +695,92 @@ function _renderRelationsGraph(relations) {
         if (r.to && !seen.has(r.to)) { seen.add(r.to); nodes.push(r.to); }
     });
     const maxNodes = nodes.slice(0, 14);
-    const width = 760;
-    const height = maxNodes.length > 8 ? 420 : 370;
+    const width = 820;
+    const height = maxNodes.length > 8 ? 460 : 410;
     const cx = width / 2;
     const cy = height / 2;
-    const rx = 265;
+    const rx = 255;
     const ry = maxNodes.length > 8 ? 148 : 126;
     const pos = {};
-    const nodeBoxes = [];
     maxNodes.forEach((name, idx) => {
         const angle = (2 * Math.PI * idx) / Math.max(1, maxNodes.length) - Math.PI / 2;
         const label = String(name).length > 12 ? String(name).slice(0, 11) + '…' : String(name);
-        const boxW = Math.max(76, Math.round(_assistantMeasureTextPx(label, 12.5, 7.5) + 22));
+        const boxW = Math.max(78, Math.round(_assistantMeasureTextPx(label, 12.5, 7.5) + 22));
         const x = Math.round(cx + rx * Math.cos(angle));
         const y = Math.round(cy + ry * Math.sin(angle));
-        pos[name] = { x, y, boxW, boxH: 32, label, full: String(name) };
-        nodeBoxes.push({ x1: x - boxW / 2 - 4, y1: y - 20, x2: x + boxW / 2 + 4, y2: y + 20 });
+        pos[name] = { x, y, boxW, boxH: 34, label, full: String(name) };
     });
 
-    const _overlaps = (boxA, boxB) => !(boxA.x2 < boxB.x1 || boxA.x1 > boxB.x2 || boxA.y2 < boxB.y1 || boxA.y1 > boxB.y2);
-    const placedLabels = [];
-    const linesSvgParts = [];
-    const edgeLabelsSvgParts = [];
-
-    relations.forEach(r => {
+    const pairGroups = new Map();
+    relations.forEach((r, idx) => {
         const p1 = pos[r.from];
         const p2 = pos[r.to];
         if (!p1 || !p2) return;
-        linesSvgParts.push(`<line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}" stroke="#C9BFA9" stroke-width="1.6" />`);
+        const pairKey = [r.from, r.to].sort().join('|||');
+        if (!pairGroups.has(pairKey)) pairGroups.set(pairKey, []);
+        pairGroups.get(pairKey).push({ r, idx });
+    });
 
-        const rawRel = String(r.relation || '').trim();
-        if (!rawRel) return;
-        const relLabel = rawRel.length > 14 ? rawRel.slice(0, 13) + '…' : rawRel;
-        const pillW = Math.max(58, Math.round(_assistantMeasureTextPx(relLabel, 11.2, 6.8) + 20));
-        const pillH = 22;
-        const mx = Math.round((p1.x + p2.x) / 2);
-        const baseMy = Math.round((p1.y + p2.y) / 2);
+    const linesSvgParts = [];
+    const edgeLabelsSvgParts = [];
 
-        // Nudge edge pill vertically if it collides with node boxes or earlier edge labels
-        let bestY = baseMy;
-        const offsets = [0, -26, 26, -52, 52, -78, 78];
-        for (const dy of offsets) {
-            const cyCand = Math.max(18, Math.min(height - 18, baseMy + dy));
-            const candBox = {
-                x1: mx - pillW / 2 - 3,
-                y1: cyCand - pillH / 2 - 3,
-                x2: mx + pillW / 2 + 3,
-                y2: cyCand + pillH / 2 + 3,
-            };
-            const hitsNode = nodeBoxes.some(nb => _overlaps(candBox, nb));
-            const hitsLabel = placedLabels.some(lb => _overlaps(candBox, lb));
-            if (!hitsNode && !hitsLabel) {
-                bestY = cyCand;
-                placedLabels.push(candBox);
-                break;
+    pairGroups.forEach((group, pairKey) => {
+        const count = group.length;
+        const [canonA, canonB] = pairKey.split('|||');
+        const pa = pos[canonA];
+        const pb = pos[canonB];
+        const cdx = pb.x - pa.x;
+        const cdy = pb.y - pa.y;
+        const clen = Math.hypot(cdx, cdy) || 1;
+        const nx = -cdy / clen;
+        const ny = cdx / clen;
+
+        group.forEach(({ r }, gIdx) => {
+            const p1 = pos[r.from];
+            const p2 = pos[r.to];
+            const offset = count === 1 ? 0 : (gIdx - (count - 1) / 2) * 58;
+
+            const startPt = _assistantClipLineToBoxEdge(p2.x, p2.y, p1.x, p1.y, p1.boxW, p1.boxH, 2);
+            const endPt = _assistantClipLineToBoxEdge(p1.x, p1.y, p2.x, p2.y, p2.boxW, p2.boxH, 5);
+            const mx = (startPt.x + endPt.x) / 2;
+            const my = (startPt.y + endPt.y) / 2;
+
+            const ctrlX = Math.round(mx + nx * offset * 2);
+            const ctrlY = Math.round(my + ny * offset * 2);
+            const rawRel = String(r.relation || '').trim();
+            if (!rawRel) return;
+            const lines = _assistantWrapRelationLines(rawRel, 148);
+            const maxLineW = Math.max(...lines.map(ln => _assistantMeasureTextPx(ln, 11, 6.8)));
+            const pillW = Math.max(58, Math.round(maxLineW + 18));
+            const pillH = lines.length > 1 ? 34 : 22;
+            const padX = Math.ceil(pillW / 2) + 8;
+            const padY = Math.ceil(pillH / 2) + 8;
+            const midX = Math.max(padX, Math.min(width - padX, Math.round(mx + nx * offset)));
+            const midY = Math.max(padY, Math.min(height - padY, Math.round(my + ny * offset)));
+
+            const textEl = lines.length > 1
+                ? `<text x="${midX}" y="${midY - 3}" text-anchor="middle" font-size="10.5" fill="#524D45">${escapeHtml(lines[0])}</text>`
+                  + `<text x="${midX}" y="${midY + 11}" text-anchor="middle" font-size="10.5" fill="#524D45">${escapeHtml(lines[1])}</text>`
+                : `<text x="${midX}" y="${midY + 4}" text-anchor="middle" font-size="10.8" fill="#524D45">${escapeHtml(lines[0])}</text>`;
+
+            if (offset === 0) {
+                linesSvgParts.push(
+                    `<line x1="${startPt.x}" y1="${startPt.y}" x2="${endPt.x}" y2="${endPt.y}" stroke="#C9BFA9" stroke-width="1.6" marker-end="url(#assistantRelArrow)" />`
+                );
+            } else {
+                linesSvgParts.push(
+                    `<path d="M ${startPt.x} ${startPt.y} Q ${ctrlX} ${ctrlY} ${endPt.x} ${endPt.y}" fill="none" stroke="#C9BFA9" stroke-width="1.6" marker-end="url(#assistantRelArrow)" />`
+                );
             }
-        }
-        if (!placedLabels.some(lb => Math.abs((lb.y1 + lb.y2) / 2 - bestY) < 2 && Math.abs((lb.x1 + lb.x2) / 2 - mx) < 2)) {
-            placedLabels.push({
-                x1: mx - pillW / 2 - 3,
-                y1: bestY - pillH / 2 - 3,
-                x2: mx + pillW / 2 + 3,
-                y2: bestY + pillH / 2 + 3,
-            });
-        }
 
-        edgeLabelsSvgParts.push(`
-            <g>
-                <title>${escapeHtml(rawRel)}</title>
-                <rect x="${mx - pillW / 2}" y="${bestY - pillH / 2}" width="${pillW}" height="${pillH}" rx="4" fill="#FFFDF9" stroke="#DDD6CA" />
-                <text x="${mx}" y="${bestY + 4}" text-anchor="middle" font-size="11" fill="#635D54">${escapeHtml(relLabel)}</text>
-            </g>
-        `);
+            edgeLabelsSvgParts.push(`
+                <g>
+                    <title>${escapeHtml(`${r.from} → ${r.to}：${rawRel}`)}</title>
+                    <rect x="${midX - pillW / 2}" y="${midY - pillH / 2}" width="${pillW}" height="${pillH}" rx="5" fill="#FFFDF9" stroke="#DDD6CA" stroke-width="1.1" />
+                    ${textEl}
+                </g>
+            `);
+        });
     });
 
     const nodesSvg = maxNodes.map((name, idx) => {
@@ -582,12 +793,19 @@ function _renderRelationsGraph(relations) {
             <g>
                 <title>${escapeHtml(p.full)}</title>
                 <rect x="${p.x - p.boxW / 2}" y="${p.y - p.boxH / 2}" width="${p.boxW}" height="${p.boxH}" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="1.4" />
-                <text x="${p.x}" y="${p.y + 4}" text-anchor="middle" font-size="12" font-weight="600" fill="${textFill}">${escapeHtml(p.label)}</text>
+                <text x="${p.x}" y="${p.y + 4}" text-anchor="middle" font-size="12.5" font-weight="600" fill="${textFill}">${escapeHtml(p.label)}</text>
             </g>
         `;
     }).join('');
 
-    const edgesSvg = linesSvgParts.join('') + edgeLabelsSvgParts.join('');
+    const defsSvg = `
+        <defs>
+            <marker id="assistantRelArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 1 2 L 9 5 L 1 8 z" fill="#A89C86" />
+            </marker>
+        </defs>
+    `;
+    const edgesSvg = defsSvg + linesSvgParts.join('') + edgeLabelsSvgParts.join('');
 
     const rowsHtml = relations.map(r => `
         <tr>

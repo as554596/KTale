@@ -2555,6 +2555,61 @@ h1, h2, h3, .serif {
     gap: 8px;
 }
 
+.assistant-api-bar {
+    margin: 0 0 12px;
+    padding: 8px 12px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+    border-radius: 6px;
+}
+
+.assistant-api-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-ink);
+    list-style: none;
+}
+
+.assistant-api-summary::-webkit-details-marker {
+    display: none;
+}
+
+.assistant-api-badge {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--accent-primary);
+    background: var(--accent-sage-bg);
+    padding: 2px 8px;
+    border-radius: 4px;
+}
+
+.assistant-api-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 12px;
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-hairline);
+}
+
+.assistant-api-grid .form-input,
+.assistant-api-grid .form-select {
+    padding: 6px 10px;
+    font-size: 13px;
+}
+
+@media (max-width: 720px) {
+    .assistant-api-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
 .assistant-history-bar {
     display: flex;
     flex-wrap: wrap;

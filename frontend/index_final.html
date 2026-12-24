@@ -821,6 +821,35 @@
                         <button type="button" class="btn btn-secondary btn-sm" id="assistantDeleteHistoryBtn" onclick="deleteCurrentAssistantSession()" disabled>刪除紀錄</button>
                     </div>
                     <div id="assistantScopePicker" class="assistant-scope-picker"></div>
+                    <details class="assistant-api-bar" id="assistantApiBar">
+                        <summary class="assistant-api-summary">
+                            <span>API 與模型設定</span>
+                            <span class="assistant-api-badge" id="assistantApiStatusLabel">預設（沿用校對／翻譯設定）</span>
+                        </summary>
+                        <div class="assistant-api-grid">
+                            <div class="form-group" style="margin:0;">
+                                <label class="form-label" for="assistantApiConfigSelect">選用已保存 API 配置</label>
+                                <select class="form-select" id="assistantApiConfigSelect" onchange="onAssistantApiConfigChange(this.value)">
+                                    <option value="">預設（沿用校對／翻譯設定）</option>
+                                </select>
+                            </div>
+                            <div class="form-group" style="margin:0;">
+                                <label class="form-label" for="assistantApiModel">模型 ID</label>
+                                <input type="text" class="form-input" id="assistantApiModel" placeholder="留空則沿用所選配置或預設模型" oninput="onAssistantApiInputChange()">
+                            </div>
+                            <div class="form-group" style="margin:0;">
+                                <label class="form-label" for="assistantApiUrl">API 端點 URL</label>
+                                <input type="text" class="form-input" id="assistantApiUrl" placeholder="留空則沿用所選配置或預設 URL" oninput="onAssistantApiInputChange()">
+                            </div>
+                            <div class="form-group" style="margin:0;">
+                                <label class="form-label" for="assistantApiKey">臨時 / 自訂 API Key（可選，優先於上方配置）</label>
+                                <div class="model-input-row">
+                                    <input type="password" class="form-input" id="assistantApiKey" placeholder="不填則使用上方已保存配置或預設金鑰" autocomplete="off" spellcheck="false" oninput="onAssistantApiKeyInput(this.value)">
+                                    <button type="button" class="btn btn-secondary btn-sm" onclick="toggleAssistantKeyVisibility(this)">顯示</button>
+                                </div>
+                            </div>
+                        </div>
+                    </details>
                     <div class="assistant-quick-actions">
                         <button type="button" class="btn btn-primary btn-sm" onclick="sendAssistantPrompt('relations')">整理角色關係圖</button>
                         <button type="button" class="btn btn-secondary btn-sm" onclick="sendAssistantPrompt('evolution')">追蹤跨卷稱謂變化</button>

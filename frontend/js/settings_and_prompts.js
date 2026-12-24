@@ -315,6 +315,9 @@ function populateApiConfigSelectors(preferSettings = false) {
             }
         });
         updateKeyStatusBadge();
+        if (typeof renderAssistantApiSelector === 'function') {
+            renderAssistantApiSelector();
+        }
     } finally {
         state.isRestoringWorkspace = prevRestore;
     }
