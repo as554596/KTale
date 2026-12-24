@@ -111,6 +111,7 @@ def test_get_quality_report_server_500_regressions(tmp_path, monkeypatch):
     test_db = str(tmp_path / 'ktale_test.db')
     db.init_db(test_db)
     monkeypatch.setattr(db, 'DEFAULT_DB_PATH', test_db)
+    monkeypatch.setenv('DB_PATH', test_db)
 
     uploads_dir = tmp_path / 'uploads'
     outputs_dir = tmp_path / 'outputs'
@@ -220,6 +221,7 @@ def test_assistant_chat_and_apply_proposal(tmp_path, monkeypatch):
     test_db = str(tmp_path / 'ktale_assist.db')
     db.init_db(test_db)
     monkeypatch.setattr(db, 'DEFAULT_DB_PATH', test_db)
+    monkeypatch.setenv('DB_PATH', test_db)
 
     outputs_dir = tmp_path / 'outputs'
     outputs_dir.mkdir()
@@ -319,6 +321,7 @@ def test_quality_ai_assist_endpoint_and_gate(tmp_path, monkeypatch):
     test_db = str(tmp_path / 'ktale_qc_assist.db')
     db.init_db(test_db)
     monkeypatch.setattr(db, 'DEFAULT_DB_PATH', test_db)
+    monkeypatch.setenv('DB_PATH', test_db)
     monkeypatch.setenv('KTALE_AUTH_REQUIRED', 'false')
 
     outputs_dir = tmp_path / 'outputs'
@@ -404,3 +407,115 @@ def test_build_openai_client_accepts_optional_timeout():
     pool = app_state._build_openai_client('sk-a\nsk-b', 'https://api.deepseek.com', max_concurrency=1, timeout=75.0)
     assert isinstance(pool, RotatingOpenAIClient)
     assert pool.total_keys == 2
+
+
+def test_assistant_history_persistence_lifecycle(tmp_path, monkeypatch):
+    test_db = str(tmp_path / 'ktale_assist_hist.db')
+    db.init_db(test_db)
+    monkeypatch.setattr(db, 'DEFAULT_DB_PATH', test_db)
+    monkeypatch.setenv('DB_PATH', test_db)
+
+    uid = 'user-hist-1'
+    pid1 = 'hist-vol-1'
+    db.upsert_user(uid, email='hist@example.com')
+    db.create_project(
+        uid,
+        'hist1.txt',
+        'txt',
+        project_id=pid1,
+        meta={'original_filename': 'HistoryBook.txt'},
+    )
+    db.upsert_chunk(pid1, 0, 0, '앨런이 검을 들었다.', '艾倫舉起了劍。', status='completed', user_uid=uid)
+    db.save_glossary(uid, pid1, [{'src': '앨런', 'dst': '艾倫', 'category': '人名', 'frequency': 5}], replace=True)
+
+    monkeypatch.setattr(app_new.auth, 'is_auth_enabled', lambda: True)
+    monkeypatch.setattr(app_new.auth, 'verify_request_token', lambda req, **kwargs: {'uid': uid, 'email': 'hist@example.com'})
+
+    call_idx = {'n': 0}
+
+    class _FakeHistClient:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            call_idx['n'] += 1
+            if call_idx['n'] == 1:
+                payload = {
+                    'reply_markdown': '第1輪：已整理主角艾倫的關係網。',
+                    'relations': [{'from': '艾倫', 'to': '騎士團', 'relation': '團長', 'evidence': '第1章'}],
+                    'title_evolution': [],
+                    'proposals': [{'source': '앨런', 'old_dst': '艾倫', 'new_dst': '亞倫', 'category': '人名', 'reason': '音譯更自然'}],
+                }
+            else:
+                payload = {
+                    'reply_markdown': '第2輪：已記錄後續稱謂討論。',
+                    'relations': [],
+                    'title_evolution': [{'character': '亞倫', 'volumes': [{'volume': '第1卷', 'names': ['艾倫', '團長'], 'note': '初期'}]}],
+                    'proposals': [],
+                }
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload, ensure_ascii=False)))],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=12, total_tokens=22),
+            )
+
+    import routes.assistant_bp as abp
+    monkeypatch.setattr(abp, '_build_openai_client', lambda *a, **kw: _FakeHistClient())
+
+    client = app_new.app.test_client()
+
+    # Turn 1 creates a persistent session
+    r1 = client.post(
+        '/api/assistant/chat',
+        headers={'X-User-API-Key': 'sk-test'},
+        json={'project_ids': [pid1], 'mode': 'relations', 'model': 'deepseek-chat'},
+    )
+    assert r1.status_code == 200
+    d1 = r1.get_json()
+    sid = d1.get('session_id')
+    assert sid
+
+    # Turn 2 appends to the same session and preserves Turn 1's relations/proposals
+    r2 = client.post(
+        '/api/assistant/chat',
+        headers={'X-User-API-Key': 'sk-test'},
+        json={'project_ids': [pid1], 'session_id': sid, 'mode': 'chat', 'message': '他的稱謂呢？', 'model': 'deepseek-chat'},
+    )
+    assert r2.status_code == 200
+    assert r2.get_json().get('session_id') == sid
+
+    # List & fetch saved history
+    hl = client.get(f'/api/assistant/history?project_ids={pid1}&include_latest=1')
+    assert hl.status_code == 200
+    hldata = hl.get_json()
+    assert len(hldata['sessions']) == 1
+    assert hldata['sessions'][0]['message_count'] == 4
+    latest = hldata['latest_session']
+    assert len(latest['history']) == 4
+    assert latest['relations'][0]['from'] == '艾倫'
+    assert latest['title_evolution'][0]['character'] == '亞倫'
+    assert latest['proposals'][0]['new_dst'] == '亞倫'
+
+    # Apply proposal marks _applied_msg inside the saved session
+    ap = client.post(
+        '/api/assistant/apply-proposal',
+        json={
+            'project_ids': [pid1],
+            'session_id': sid,
+            'proposal_idx': 0,
+            'source': '앨런',
+            'old_dst': '艾倫',
+            'new_dst': '亞倫',
+            'apply_glossary': True,
+            'apply_replacement': False,
+        },
+    )
+    assert ap.status_code == 200
+
+    hd = client.get(f'/api/assistant/history/{sid}')
+    assert hd.status_code == 200
+    assert hd.get_json()['session']['proposals'][0].get('_applied_msg')
+
+    # Delete session
+    dl = client.delete(f'/api/assistant/history/{sid}')
+    assert dl.status_code == 200
+    assert client.get(f'/api/assistant/history/{sid}').status_code == 404

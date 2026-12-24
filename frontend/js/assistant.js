@@ -1,7 +1,13 @@
 // ==================== AI 閱讀・角色關係與改名討論助手 ====================
 
+const ASSISTANT_GUEST_STORAGE_KEY = 'ktale_assistant_sessions_v1';
+
 const _assistantState = {
     selectedProjectIds: [],
+    currentSessionId: null,
+    savedSessions: [],
+    historyLoadedForUid: null,
+    manualNewSession: false,
     history: [],
     lastRelations: [],
     lastEvolution: [],
@@ -9,6 +15,242 @@ const _assistantState = {
     lastHints: [],
     busy: false,
 };
+
+function _assistantIsAuthenticated() {
+    return Boolean(typeof state !== 'undefined' && state.authStatus && state.authStatus.authenticated);
+}
+
+function _assistantScopeKey(projectIds) {
+    return (Array.isArray(projectIds) ? projectIds : [])
+        .map(id => String(id || '').trim())
+        .filter(Boolean)
+        .sort()
+        .join(',');
+}
+
+function _assistantFormatTime(isoStr) {
+    if (!isoStr) return '';
+    try {
+        const d = new Date(isoStr);
+        if (Number.isNaN(d.getTime())) return String(isoStr).slice(0, 16);
+        const mm = String(d.getMonth() + 1).padStart(2, '0');
+        const dd = String(d.getDate()).padStart(2, '0');
+        const hh = String(d.getHours()).padStart(2, '0');
+        const mi = String(d.getMinutes()).padStart(2, '0');
+        return `${mm}/${dd} ${hh}:${mi}`;
+    } catch (_) {
+        return '';
+    }
+}
+
+function _assistantGuestLoadAll() {
+    try {
+        const raw = localStorage.getItem(ASSISTANT_GUEST_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+    } catch (_) {
+        return [];
+    }
+}
+
+function _assistantGuestSaveAll(list) {
+    try {
+        localStorage.setItem(ASSISTANT_GUEST_STORAGE_KEY, JSON.stringify((list || []).slice(0, 40)));
+    } catch (_) { /* ignore quota errors */ }
+}
+
+function _renderAssistantHistoryBar() {
+    const sel = document.getElementById('assistantHistorySelect');
+    const delBtn = document.getElementById('assistantDeleteHistoryBtn');
+    if (!sel) return;
+
+    const curScope = _assistantScopeKey(_assistantState.selectedProjectIds);
+    const sessions = Array.isArray(_assistantState.savedSessions) ? _assistantState.savedSessions : [];
+    const matching = [];
+    const others = [];
+    sessions.forEach(s => {
+        const sk = s.scope_key || _assistantScopeKey(s.project_ids);
+        if (curScope && sk === curScope) matching.push(s);
+        else others.push(s);
+    });
+
+    const opts = ['<option value="">＋ 新討論（未指定舊紀錄）</option>'];
+    const fmtOption = (s) => {
+        const count = s.message_count != null ? s.message_count : (Array.isArray(s.history) ? s.history.length : 0);
+        const when = _assistantFormatTime(s.updated_at || s.created_at);
+        const title = s.title || 'AI 閱讀討論';
+        const selected = _assistantState.currentSessionId === s.id ? 'selected' : '';
+        return `<option value="${escapeHtml(s.id)}" ${selected}>${escapeHtml(when ? `${when} · ${title}` : title)}（${count} 則）</option>`;
+    };
+
+    if (matching.length > 0) {
+        opts.push(`<optgroup label="目前所選書卷的紀錄">${matching.map(fmtOption).join('')}</optgroup>`);
+    }
+    if (others.length > 0) {
+        opts.push(`<optgroup label="其他書卷歷史紀錄">${others.map(fmtOption).join('')}</optgroup>`);
+    }
+    sel.innerHTML = opts.join('');
+    sel.value = _assistantState.currentSessionId || '';
+    if (delBtn) {
+        delBtn.disabled = !_assistantState.currentSessionId;
+    }
+}
+
+function _applyAssistantSessionObject(sess, syncScope = true) {
+    if (!sess) return;
+    _assistantState.currentSessionId = sess.id || null;
+    _assistantState.manualNewSession = false;
+    _assistantState.history = Array.isArray(sess.history) ? sess.history.slice() : [];
+    _assistantState.lastRelations = Array.isArray(sess.relations) ? sess.relations.slice() : [];
+    _assistantState.lastEvolution = Array.isArray(sess.title_evolution) ? sess.title_evolution.slice() : [];
+    _assistantState.lastProposals = Array.isArray(sess.proposals) ? sess.proposals.slice() : [];
+    _assistantState.lastHints = Array.isArray(sess.consistency_hints) ? sess.consistency_hints.slice() : [];
+
+    if (syncScope && Array.isArray(sess.project_ids) && sess.project_ids.length > 0) {
+        const validIds = new Set(_assistantGetVolumeList().map(p => p.id));
+        const validSelected = sess.project_ids.filter(id => validIds.has(id));
+        if (validSelected.length > 0) {
+            _assistantState.selectedProjectIds = validSelected;
+        }
+    }
+
+    _renderAssistantMessages();
+    _renderRelationsGraph(_assistantState.lastRelations);
+    _renderTitleEvolution(_assistantState.lastEvolution);
+    _renderRenameProposals(_assistantState.lastProposals, _assistantState.lastHints);
+    _renderAssistantHistoryBar();
+}
+
+async function refreshAssistantHistory(autoRestoreMatching = false) {
+    if (_assistantIsAuthenticated()) {
+        try {
+            const resp = await apiFetch('/api/assistant/history?limit=50', { method: 'GET' });
+            const data = await resp.json();
+            if (resp.ok && data.status === 'success') {
+                _assistantState.savedSessions = Array.isArray(data.sessions) ? data.sessions : [];
+            }
+        } catch (err) {
+            console.warn('Failed to load assistant history:', err);
+        }
+    } else {
+        _assistantState.savedSessions = _assistantGuestLoadAll();
+    }
+
+    _renderAssistantHistoryBar();
+
+    if (
+        autoRestoreMatching
+        && !_assistantState.currentSessionId
+        && !_assistantState.manualNewSession
+        && _assistantState.history.length === 0
+        && _assistantState.selectedProjectIds.length > 0
+    ) {
+        const curScope = _assistantScopeKey(_assistantState.selectedProjectIds);
+        const match = (_assistantState.savedSessions || []).find(
+            s => (s.scope_key || _assistantScopeKey(s.project_ids)) === curScope
+        );
+        if (match) {
+            await onSelectAssistantHistory(match.id, false);
+        }
+    }
+}
+
+async function onSelectAssistantHistory(sessionId, syncScope = true) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) {
+        startNewAssistantSession();
+        return;
+    }
+    if (_assistantIsAuthenticated()) {
+        try {
+            const resp = await apiFetch(`/api/assistant/history/${encodeURIComponent(sid)}`, { method: 'GET' });
+            const data = await resp.json();
+            if (!resp.ok || data.status !== 'success' || !data.session) {
+                throw new Error(data.error || `HTTP ${resp.status}`);
+            }
+            _applyAssistantSessionObject(data.session, syncScope);
+            if (syncScope) renderAssistantWorkspace(true);
+        } catch (err) {
+            showToast('載入歷史紀錄失敗: ' + err.message);
+        }
+        return;
+    }
+    const localList = _assistantGuestLoadAll();
+    const found = localList.find(s => s.id === sid);
+    if (found) {
+        _applyAssistantSessionObject(found, syncScope);
+        if (syncScope) renderAssistantWorkspace(true);
+    }
+}
+
+function startNewAssistantSession() {
+    _assistantState.currentSessionId = null;
+    _assistantState.manualNewSession = true;
+    _assistantState.history = [];
+    _assistantState.lastRelations = [];
+    _assistantState.lastEvolution = [];
+    _assistantState.lastProposals = [];
+    _assistantState.lastHints = [];
+    _renderAssistantMessages();
+    _renderRelationsGraph([]);
+    _renderTitleEvolution([]);
+    _renderRenameProposals([], []);
+    _renderAssistantHistoryBar();
+}
+
+async function deleteCurrentAssistantSession() {
+    const sid = _assistantState.currentSessionId;
+    if (!sid) return;
+    if (_assistantIsAuthenticated()) {
+        try {
+            const resp = await apiFetch(`/api/assistant/history/${encodeURIComponent(sid)}`, { method: 'DELETE' });
+            const data = await resp.json();
+            if (!resp.ok || data.status !== 'success') {
+                throw new Error(data.error || `HTTP ${resp.status}`);
+            }
+        } catch (err) {
+            showToast('刪除紀錄失敗: ' + err.message);
+            return;
+        }
+    } else {
+        const remaining = _assistantGuestLoadAll().filter(s => s.id !== sid);
+        _assistantGuestSaveAll(remaining);
+    }
+    _assistantState.savedSessions = (_assistantState.savedSessions || []).filter(s => s.id !== sid);
+    startNewAssistantSession();
+    showToast('已刪除該筆歷史紀錄');
+}
+
+function _saveGuestAssistantSession(titleFallback) {
+    const nowIso = new Date().toISOString();
+    const list = _assistantGuestLoadAll();
+    let sid = _assistantState.currentSessionId;
+    let existing = sid ? list.find(s => s.id === sid) : null;
+    if (!existing) {
+        sid = `guest-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        _assistantState.currentSessionId = sid;
+        existing = {
+            id: sid,
+            created_at: nowIso,
+            title: titleFallback || 'AI 閱讀討論',
+        };
+        list.unshift(existing);
+    }
+    existing.scope_key = _assistantScopeKey(_assistantState.selectedProjectIds);
+    existing.project_ids = _assistantState.selectedProjectIds.slice();
+    existing.history = _assistantState.history.slice();
+    existing.relations = _assistantState.lastRelations.slice();
+    existing.title_evolution = _assistantState.lastEvolution.slice();
+    existing.proposals = _assistantState.lastProposals.slice();
+    existing.hints = undefined;
+    existing.consistency_hints = _assistantState.lastHints.slice();
+    existing.message_count = existing.history.length;
+    existing.updated_at = nowIso;
+    const sorted = [existing, ...list.filter(s => s.id !== sid)];
+    _assistantGuestSaveAll(sorted);
+    _assistantState.savedSessions = sorted;
+    _renderAssistantHistoryBar();
+}
 
 function _assistantGetVolumeList() {
     const projects = Array.isArray(state.projects) ? state.projects : [];
@@ -23,7 +265,7 @@ function _assistantGetVolumeList() {
     });
 }
 
-function renderAssistantWorkspace() {
+function renderAssistantWorkspace(skipHistoryFetch = false) {
     const pickerEl = document.getElementById('assistantScopePicker');
     if (!pickerEl) return;
 
@@ -119,6 +361,10 @@ function renderAssistantWorkspace() {
     if (countBadge) {
         countBadge.textContent = `已選 ${_assistantState.selectedProjectIds.length} 卷`;
     }
+    _renderAssistantHistoryBar();
+    if (!skipHistoryFetch) {
+        refreshAssistantHistory(true);
+    }
 }
 
 function onAssistantToggleProject(pid, checked) {
@@ -126,7 +372,7 @@ function onAssistantToggleProject(pid, checked) {
     if (checked) set.add(pid);
     else set.delete(pid);
     _assistantState.selectedProjectIds = Array.from(set);
-    renderAssistantWorkspace();
+    renderAssistantWorkspace(true);
 }
 
 function onAssistantSelectSeries(seriesId, selectAll) {
@@ -137,13 +383,16 @@ function onAssistantSelectSeries(seriesId, selectAll) {
         else set.delete(v.id);
     });
     _assistantState.selectedProjectIds = Array.from(set);
-    renderAssistantWorkspace();
+    renderAssistantWorkspace(true);
 }
 
 function openSeriesInAssistant(seriesId) {
     const vols = _assistantGetVolumeList().filter(p => p.series_id === seriesId);
     if (vols.length > 0) {
         _assistantState.selectedProjectIds = vols.map(v => v.id);
+        _assistantState.currentSessionId = null;
+        _assistantState.manualNewSession = false;
+        _assistantState.history = [];
     }
     navigateTo('assistant');
 }
@@ -326,7 +575,7 @@ function _renderRenameProposals(proposals, hints) {
                 <button type="button" class="btn btn-secondary btn-sm" onclick="applyAssistantProposal(${idx}, { glossary: true, replace: false })">僅套用至術語表</button>
                 <button type="button" class="btn btn-primary btn-sm" onclick="applyAssistantProposal(${idx}, { glossary: true, replace: true })">套用術語表 + 批量替換全文 (0 Token)</button>
             </div>
-            <div class="assistant-proposal-status" id="assistantProposalStatus_${idx}"></div>
+            <div class="assistant-proposal-status ${p._applied_msg ? 'applied' : ''}" id="assistantProposalStatus_${idx}">${p._applied_msg ? escapeHtml('✓ ' + p._applied_msg) : ''}</div>
         </div>
     `).join('');
 
@@ -374,6 +623,7 @@ async function sendAssistantPrompt(mode = 'chat', presetText = '') {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 project_ids: _assistantState.selectedProjectIds,
+                session_id: _assistantState.currentSessionId || undefined,
                 mode,
                 message: userDisplayText,
                 history: _assistantState.history.slice(0, -1).slice(-8),
@@ -386,6 +636,7 @@ async function sendAssistantPrompt(mode = 'chat', presetText = '') {
             throw new Error(data.error || `HTTP ${resp.status}`);
         }
 
+        _assistantState.manualNewSession = false;
         _assistantState.history.push({
             role: 'assistant',
             content: data.reply_markdown || '已完成分析，請查看下方角色關係圖、稱謂演變與改名建議卡。',
@@ -406,6 +657,13 @@ async function sendAssistantPrompt(mode = 'chat', presetText = '') {
         _renderRelationsGraph(_assistantState.lastRelations);
         _renderTitleEvolution(_assistantState.lastEvolution);
         _renderRenameProposals(_assistantState.lastProposals, _assistantState.lastHints);
+
+        if (data.session_id) {
+            _assistantState.currentSessionId = data.session_id;
+            refreshAssistantHistory(false);
+        } else if (!_assistantIsAuthenticated()) {
+            _saveGuestAssistantSession(userDisplayText.slice(0, 28));
+        }
     } catch (err) {
         _assistantState.history.push({ role: 'assistant', content: `分析失敗：${err.message}` });
         _renderAssistantMessages();
@@ -436,6 +694,8 @@ async function applyAssistantProposal(idx, opts = { glossary: true, replace: fal
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 project_ids: _assistantState.selectedProjectIds,
+                session_id: _assistantState.currentSessionId || undefined,
+                proposal_idx: idx,
                 source: p.source,
                 old_dst: p.old_dst,
                 new_dst: p.new_dst,
@@ -467,6 +727,10 @@ async function applyAssistantProposal(idx, opts = { glossary: true, replace: fal
         const msg = opts.replace
             ? `已套用：更新 ${gCount} 卷術語表、替換 ${fCount} 本譯文共 ${rCount} 處`
             : `已更新 ${gCount} 卷術語表為「${p.new_dst}」`;
+        p._applied_msg = msg;
+        if (!_assistantIsAuthenticated() && _assistantState.currentSessionId) {
+            _saveGuestAssistantSession();
+        }
         if (statusEl) {
             statusEl.textContent = `✓ ${msg}`;
             statusEl.className = 'assistant-proposal-status applied';
@@ -479,13 +743,5 @@ async function applyAssistantProposal(idx, opts = { glossary: true, replace: fal
 }
 
 function clearAssistantSession() {
-    _assistantState.history = [];
-    _assistantState.lastRelations = [];
-    _assistantState.lastEvolution = [];
-    _assistantState.lastProposals = [];
-    _assistantState.lastHints = [];
-    _renderAssistantMessages();
-    _renderRelationsGraph([]);
-    _renderTitleEvolution([]);
-    _renderRenameProposals([], []);
+    startNewAssistantSession();
 }

@@ -809,10 +809,18 @@
                             <div class="card-title" style="margin:0;">AI 閱讀・角色關係與改名討論助手</div>
                             <div class="card-subtitle" style="margin:4px 0 0;">跨卷梳理角色關係網、追蹤稱謂變化，並產出改名建議卡直接套用至術語表或 0 Token 全文替換</div>
                         </div>
-                        <div style="display:flex;gap:8px;align-items:center;">
+                        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
                             <span class="badge badge-processing" id="assistantSelectedVolBadge">已選 0 卷</span>
-                            <button type="button" class="btn btn-secondary btn-sm" onclick="clearAssistantSession()">清空對話</button>
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="startNewAssistantSession()">＋ 新討論</button>
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="clearAssistantSession()">清空畫面</button>
                         </div>
+                    </div>
+                    <div class="assistant-history-bar">
+                        <label for="assistantHistorySelect" class="assistant-history-label">歷史紀錄</label>
+                        <select id="assistantHistorySelect" class="form-input assistant-history-select" onchange="onSelectAssistantHistory(this.value)">
+                            <option value="">＋ 新討論（尚未儲存）</option>
+                        </select>
+                        <button type="button" class="btn btn-secondary btn-sm" id="assistantDeleteHistoryBtn" onclick="deleteCurrentAssistantSession()" disabled>刪除紀錄</button>
                     </div>
                     <div id="assistantScopePicker" class="assistant-scope-picker"></div>
                     <div class="assistant-quick-actions">

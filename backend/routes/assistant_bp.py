@@ -114,7 +114,161 @@ def assistant_chat():
         'title_evolution': result.get('title_evolution', []),
         'proposals': result.get('proposals', []),
         'usage': result.get('usage', {}),
+        **_persist_assistant_chat_turn(
+            user_uid=user_uid,
+            session_id=data.get('session_id'),
+            save_history=bool(data.get('save_history', True)),
+            project_ids=clean_ids,
+            series_ctx=series_ctx,
+            mode=mode,
+            user_message=message,
+            reply_markdown=result.get('reply_markdown', ''),
+            relations=result.get('relations', []),
+            title_evolution=result.get('title_evolution', []),
+            proposals=result.get('proposals', []),
+            consistency_hints=series_ctx.get('consistency_hints', []),
+            client_history=history,
+        ),
     })
+
+
+def _build_session_title(series_ctx, user_message, mode):
+    vols = series_ctx.get('volumes') or []
+    first_title = ''
+    if vols:
+        v0 = vols[0] or {}
+        first_title = str(v0.get('series_name') or v0.get('title') or '').strip()
+    if len(vols) > 1 and first_title:
+        scope_label = f'{first_title}（{len(vols)}卷）'
+    elif first_title:
+        scope_label = first_title
+    else:
+        scope_label = f'書卷（{len(vols)}）' if vols else 'AI 閱讀討論'
+    mode_labels = {
+        'relations': '角色關係圖',
+        'evolution': '跨卷稱謂演變',
+        'rename_audit': '改名一致檢查',
+    }
+    snippet = mode_labels.get(mode) or str(user_message or '').strip().replace('\n', ' ')[:24]
+    return f'{scope_label} · {snippet}' if snippet else scope_label
+
+
+def _persist_assistant_chat_turn(
+    user_uid,
+    session_id,
+    save_history,
+    project_ids,
+    series_ctx,
+    mode,
+    user_message,
+    reply_markdown,
+    relations,
+    title_evolution,
+    proposals,
+    consistency_hints,
+    client_history,
+):
+    if not user_uid or not save_history:
+        return {}
+    sid = str(session_id or '').strip() or None
+    existing = db.get_assistant_session(sid, user_uid) if sid else None
+
+    base_history = list(existing.get('history') or []) if existing else [
+        {'role': str(t.get('role') or 'user'), 'content': str(t.get('content') or '')}
+        for t in (client_history or [])
+        if isinstance(t, dict) and str(t.get('content') or '').strip()
+    ]
+    base_history.append({'role': 'user', 'content': user_message, 'mode': mode})
+    base_history.append({
+        'role': 'assistant',
+        'content': reply_markdown or '已完成分析，請查看角色關係圖、稱謂演變與改名建議卡。',
+        'mode': mode,
+    })
+
+    merged_relations = relations if relations else (existing.get('relations') if existing else [])
+    merged_evolution = title_evolution if title_evolution else (existing.get('title_evolution') if existing else [])
+    merged_proposals = proposals if proposals else (existing.get('proposals') if existing else [])
+    merged_hints = consistency_hints if consistency_hints is not None else (existing.get('consistency_hints') if existing else [])
+
+    title = (existing.get('title') if existing else '') or _build_session_title(series_ctx, user_message, mode)
+    saved = db.save_assistant_session(
+        user_uid=user_uid,
+        project_ids=project_ids,
+        title=title,
+        history=base_history,
+        relations=merged_relations,
+        title_evolution=merged_evolution,
+        proposals=merged_proposals,
+        consistency_hints=merged_hints,
+        session_id=existing['id'] if existing else sid,
+    )
+    return {
+        'session_id': saved['id'],
+        'session_title': saved['title'],
+        'session_updated_at': saved['updated_at'],
+    }
+
+
+@assistant_bp.route('/api/assistant/history', methods=['GET', 'POST'])
+def assistant_history_collection():
+    """List or save AI reading assistant sessions for the authenticated user."""
+    user_uid = g.current_user['uid'] if g.current_user else None
+    if not user_uid:
+        if request.method == 'GET':
+            return jsonify({'status': 'success', 'sessions': [], 'guest_only': True})
+        return jsonify({'status': 'success', 'session': None, 'guest_only': True})
+
+    if request.method == 'GET':
+        raw_pids = str(request.args.get('project_ids') or '').strip()
+        project_ids = [p.strip() for p in raw_pids.split(',') if p.strip()] if raw_pids else None
+        limit = request.args.get('limit', 50, type=int)
+        sessions = db.list_assistant_sessions(user_uid, project_ids=project_ids, limit=limit)
+        latest = None
+        if str(request.args.get('include_latest') or '').strip() in ('1', 'true', 'yes') and sessions:
+            latest = db.get_assistant_session(sessions[0]['id'], user_uid)
+        return jsonify({
+            'status': 'success',
+            'sessions': sessions,
+            'latest_session': latest,
+        })
+
+    data = request.get_json(silent=True) or {}
+    project_ids = data.get('project_ids') or []
+    clean_ids, err_resp = _check_owned_projects(project_ids, user_uid)
+    if err_resp is not None:
+        return err_resp
+
+    saved = db.save_assistant_session(
+        user_uid=user_uid,
+        project_ids=clean_ids,
+        title=str(data.get('title') or '').strip(),
+        history=data.get('history') if isinstance(data.get('history'), list) else None,
+        relations=data.get('relations') if isinstance(data.get('relations'), list) else None,
+        title_evolution=data.get('title_evolution') if isinstance(data.get('title_evolution'), list) else None,
+        proposals=data.get('proposals') if isinstance(data.get('proposals'), list) else None,
+        consistency_hints=data.get('consistency_hints') if isinstance(data.get('consistency_hints'), list) else None,
+        session_id=data.get('session_id'),
+    )
+    return jsonify({'status': 'success', 'session': saved})
+
+
+@assistant_bp.route('/api/assistant/history/<session_id>', methods=['GET', 'DELETE'])
+def assistant_history_item(session_id):
+    """Fetch or delete a specific saved AI reading assistant session."""
+    user_uid = g.current_user['uid'] if g.current_user else None
+    if not user_uid:
+        return jsonify({'status': 'error', 'error': '訪客模式僅儲存在本機瀏覽器'}), 401
+
+    if request.method == 'GET':
+        session = db.get_assistant_session(session_id, user_uid)
+        if not session:
+            return jsonify({'status': 'error', 'error': '找不到該討論紀錄'}), 404
+        return jsonify({'status': 'success', 'session': session})
+
+    deleted = db.delete_assistant_session(session_id, user_uid)
+    if not deleted:
+        return jsonify({'status': 'error', 'error': '找不到該討論紀錄或無權刪除'}), 404
+    return jsonify({'status': 'success', 'deleted_id': session_id})
 
 
 @assistant_bp.route('/api/assistant/apply-proposal', methods=['POST'])
@@ -253,6 +407,31 @@ def assistant_apply_proposal():
             **summary,
             'rescanned_task_ids': rescanned_ids,
         }
+
+    if not dry_run and user_uid and data.get('session_id'):
+        sess = db.get_assistant_session(str(data.get('session_id')), user_uid)
+        if sess and isinstance(sess.get('proposals'), list):
+            p_idx = data.get('proposal_idx')
+            updated_props = []
+            applied_note = (
+                f"已套用：更新 {len(glossary_updated)} 卷術語表、替換 {replacement_summary.get('changed_files', 0)} 本譯文共 {replacement_summary.get('total_replacements', 0)} 處"
+                if apply_replacement
+                else f"已更新 {len(glossary_updated)} 卷術語表為「{new_dst}」"
+            )
+            for idx_i, prop in enumerate(sess['proposals']):
+                if isinstance(prop, dict) and (
+                    (p_idx is not None and idx_i == int(p_idx))
+                    or (p_idx is None and str(prop.get('source') or '').strip() == source_term and str(prop.get('new_dst') or '').strip() == new_dst)
+                ):
+                    prop = {**prop, '_applied_msg': applied_note}
+                updated_props.append(prop)
+            db.save_assistant_session(
+                user_uid=user_uid,
+                project_ids=sess.get('project_ids') or clean_ids,
+                title=sess.get('title') or '',
+                proposals=updated_props,
+                session_id=sess['id'],
+            )
 
     return jsonify({
         'status': 'success',

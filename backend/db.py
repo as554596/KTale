@@ -202,6 +202,25 @@ def init_db(db_path: Optional[str] = None) -> Path:
                 PRIMARY KEY (user_uid, key),
                 FOREIGN KEY(user_uid) REFERENCES users(uid) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS assistant_sessions (
+                id TEXT PRIMARY KEY,
+                user_uid TEXT NOT NULL,
+                scope_key TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                project_ids_json TEXT NOT NULL DEFAULT '[]',
+                history_json TEXT NOT NULL DEFAULT '[]',
+                relations_json TEXT NOT NULL DEFAULT '[]',
+                evolution_json TEXT NOT NULL DEFAULT '[]',
+                proposals_json TEXT NOT NULL DEFAULT '[]',
+                hints_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(user_uid) REFERENCES users(uid) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_assistant_sessions_uid_scope
+                ON assistant_sessions(user_uid, scope_key, updated_at DESC);
             """
         )
 
@@ -1399,5 +1418,183 @@ def delete_prompt(prompt_id: str, user_uid: str, db_path: Optional[str] = None) 
         cur = conn.execute(
             'DELETE FROM saved_prompts WHERE id = ? AND user_uid = ?',
             (prompt_id, user_uid),
+        )
+        return cur.rowcount > 0
+
+
+# ==================== AI Reading Assistant History ====================
+
+def _assistant_scope_key(project_ids: Optional[List[str]]) -> str:
+    clean = sorted({str(pid or '').strip() for pid in (project_ids or []) if str(pid or '').strip()})
+    return ','.join(clean)
+
+
+def _safe_json_loads(raw: Any, default: Any) -> Any:
+    if raw is None or raw == '':
+        return default
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, type(default)) else default
+    except Exception:
+        return default
+
+
+def _row_to_assistant_session(row: Any, include_body: bool = True) -> Dict[str, Any]:
+    d = dict(row)
+    project_ids = _safe_json_loads(d.get('project_ids_json'), [])
+    history = _safe_json_loads(d.get('history_json'), [])
+    item: Dict[str, Any] = {
+        'id': d['id'],
+        'user_uid': d['user_uid'],
+        'scope_key': d.get('scope_key') or '',
+        'title': d.get('title') or '',
+        'project_ids': project_ids,
+        'message_count': len(history),
+        'created_at': d.get('created_at') or '',
+        'updated_at': d.get('updated_at') or '',
+    }
+    if include_body:
+        item.update({
+            'history': history,
+            'relations': _safe_json_loads(d.get('relations_json'), []),
+            'title_evolution': _safe_json_loads(d.get('evolution_json'), []),
+            'proposals': _safe_json_loads(d.get('proposals_json'), []),
+            'consistency_hints': _safe_json_loads(d.get('hints_json'), []),
+        })
+    return item
+
+
+def get_assistant_session(
+    session_id: str,
+    user_uid: str,
+    db_path: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            'SELECT * FROM assistant_sessions WHERE id = ? AND user_uid = ?',
+            (session_id, user_uid),
+        ).fetchone()
+        return _row_to_assistant_session(row, include_body=True) if row else None
+
+
+def list_assistant_sessions(
+    user_uid: str,
+    project_ids: Optional[List[str]] = None,
+    limit: int = 50,
+    db_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    init_db(db_path)
+    safe_limit = max(1, min(int(limit or 50), 200))
+    scope = _assistant_scope_key(project_ids) if project_ids else ''
+    with get_connection(db_path) as conn:
+        if scope:
+            rows = conn.execute(
+                'SELECT * FROM assistant_sessions WHERE user_uid = ? AND scope_key = ? ORDER BY updated_at DESC LIMIT ?',
+                (user_uid, scope, safe_limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                'SELECT * FROM assistant_sessions WHERE user_uid = ? ORDER BY updated_at DESC LIMIT ?',
+                (user_uid, safe_limit),
+            ).fetchall()
+        return [_row_to_assistant_session(r, include_body=False) for r in rows]
+
+
+def save_assistant_session(
+    user_uid: str,
+    project_ids: List[str],
+    title: str = '',
+    history: Optional[List[Dict[str, Any]]] = None,
+    relations: Optional[List[Dict[str, Any]]] = None,
+    title_evolution: Optional[List[Dict[str, Any]]] = None,
+    proposals: Optional[List[Dict[str, Any]]] = None,
+    consistency_hints: Optional[List[Dict[str, Any]]] = None,
+    session_id: Optional[str] = None,
+    db_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    init_db(db_path)
+    clean_ids = [str(pid or '').strip() for pid in (project_ids or []) if str(pid or '').strip()]
+    scope = _assistant_scope_key(clean_ids)
+    now = _utc_now()
+    sid = str(session_id or '').strip() or str(uuid.uuid4())
+
+    with get_connection(db_path) as conn:
+        existing = conn.execute(
+            'SELECT * FROM assistant_sessions WHERE id = ? AND user_uid = ?',
+            (sid, user_uid),
+        ).fetchone()
+        if existing:
+            prev = _row_to_assistant_session(existing, include_body=True)
+            final_title = str(title or '').strip() or prev.get('title') or 'AI 閱讀討論'
+            final_history = history if history is not None else prev['history']
+            final_relations = relations if relations is not None else prev['relations']
+            final_evolution = title_evolution if title_evolution is not None else prev['title_evolution']
+            final_proposals = proposals if proposals is not None else prev['proposals']
+            final_hints = consistency_hints if consistency_hints is not None else prev['consistency_hints']
+            conn.execute(
+                """
+                UPDATE assistant_sessions
+                SET scope_key = ?, title = ?, project_ids_json = ?, history_json = ?,
+                    relations_json = ?, evolution_json = ?, proposals_json = ?, hints_json = ?,
+                    updated_at = ?
+                WHERE id = ? AND user_uid = ?
+                """,
+                (
+                    scope,
+                    final_title,
+                    json.dumps(clean_ids, ensure_ascii=False),
+                    json.dumps(final_history, ensure_ascii=False),
+                    json.dumps(final_relations, ensure_ascii=False),
+                    json.dumps(final_evolution, ensure_ascii=False),
+                    json.dumps(final_proposals, ensure_ascii=False),
+                    json.dumps(final_hints, ensure_ascii=False),
+                    now,
+                    sid,
+                    user_uid,
+                ),
+            )
+        else:
+            final_title = str(title or '').strip() or 'AI 閱讀討論'
+            conn.execute(
+                """
+                INSERT INTO assistant_sessions (
+                    id, user_uid, scope_key, title, project_ids_json, history_json,
+                    relations_json, evolution_json, proposals_json, hints_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sid,
+                    user_uid,
+                    scope,
+                    final_title,
+                    json.dumps(clean_ids, ensure_ascii=False),
+                    json.dumps(history or [], ensure_ascii=False),
+                    json.dumps(relations or [], ensure_ascii=False),
+                    json.dumps(title_evolution or [], ensure_ascii=False),
+                    json.dumps(proposals or [], ensure_ascii=False),
+                    json.dumps(consistency_hints or [], ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+        row = conn.execute(
+            'SELECT * FROM assistant_sessions WHERE id = ? AND user_uid = ?',
+            (sid, user_uid),
+        ).fetchone()
+        return _row_to_assistant_session(row, include_body=True)
+
+
+def delete_assistant_session(
+    session_id: str,
+    user_uid: str,
+    db_path: Optional[str] = None,
+) -> bool:
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        cur = conn.execute(
+            'DELETE FROM assistant_sessions WHERE id = ? AND user_uid = ?',
+            (session_id, user_uid),
         )
         return cur.rowcount > 0

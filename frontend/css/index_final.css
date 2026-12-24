@@ -2552,6 +2552,32 @@ h1, h2, h3, .serif {
     gap: 8px;
 }
 
+.assistant-history-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin: 10px 0 12px;
+    padding: 8px 10px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+    border-radius: 6px;
+}
+
+.assistant-history-label {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+    white-space: nowrap;
+}
+
+.assistant-history-select {
+    flex: 1;
+    min-width: 200px;
+    font-size: 13px;
+    padding: 5px 10px;
+}
+
 .assistant-main-grid {
     display: grid;
     grid-template-columns: 1.25fr 1fr;
