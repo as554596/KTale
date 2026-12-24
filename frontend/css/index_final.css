@@ -1637,31 +1637,33 @@ h1, h2, h3, .serif {
 
 .glossary-toolbar {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
+    flex-direction: column;
+    align-items: stretch;
     gap: 10px;
-    flex-wrap: wrap;
-    margin-bottom: 10px;
+    margin-bottom: 12px;
 }
 
 .glossary-toolbar-row {
     display: flex;
     align-items: center;
     gap: 8px;
-    flex: 1;
-    min-width: 240px;
+    flex-wrap: wrap;
+    width: 100%;
+    min-width: 0;
 }
 
 .glossary-toolbar-row .form-input {
-    flex: 1;
-    min-width: 140px;
+    flex: 1 1 200px;
+    min-width: 0;
     padding: 7px 10px;
     font-size: 13px;
 }
 
 .glossary-toolbar-row .form-select {
+    flex: 0 0 auto;
     width: auto;
     min-width: 170px;
+    max-width: 100%;
     padding: 7px 10px;
     font-size: 13px;
 }
@@ -1671,6 +1673,7 @@ h1, h2, h3, .serif {
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
+    width: 100%;
 }
 
 .glossary-filter-bar {
@@ -2785,6 +2788,17 @@ h1, h2, h3, .serif {
     text-align: left;
     padding: 8px 10px;
     border-bottom: 1px solid var(--border-hairline);
+    vertical-align: top;
+}
+
+.assistant-rel-table th:nth-child(1),
+.assistant-rel-table td:nth-child(1),
+.assistant-rel-table th:nth-child(2),
+.assistant-rel-table td:nth-child(2),
+.assistant-rel-table th:nth-child(3),
+.assistant-rel-table td:nth-child(3) {
+    white-space: nowrap;
+    width: 1%;
 }
 
 .assistant-rel-table th {

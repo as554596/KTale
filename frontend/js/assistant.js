@@ -474,6 +474,14 @@ function _renderAssistantMessages() {
     listEl.scrollTop = listEl.scrollHeight;
 }
 
+function _assistantMeasureTextPx(text, widePx = 12, narrowPx = 7) {
+    let w = 0;
+    for (const ch of String(text || '')) {
+        w += ch.charCodeAt(0) > 127 ? widePx : narrowPx;
+    }
+    return w;
+}
+
 function _renderRelationsGraph(relations) {
     const container = document.getElementById('assistantRelationsPanel');
     if (!container) return;
@@ -482,7 +490,7 @@ function _renderRelationsGraph(relations) {
         return;
     }
 
-    // Build deterministic SVG radial/grid graph using KTale warm editorial palette (NO blue)
+    // Build deterministic SVG radial graph using KTale warm editorial palette (NO blue)
     const nodes = [];
     const seen = new Set();
     relations.forEach(r => {
@@ -490,33 +498,79 @@ function _renderRelationsGraph(relations) {
         if (r.to && !seen.has(r.to)) { seen.add(r.to); nodes.push(r.to); }
     });
     const maxNodes = nodes.slice(0, 14);
-    const width = 680;
-    const height = 340;
+    const width = 760;
+    const height = maxNodes.length > 8 ? 420 : 370;
     const cx = width / 2;
     const cy = height / 2;
-    const rx = 240;
-    const ry = 120;
+    const rx = 265;
+    const ry = maxNodes.length > 8 ? 148 : 126;
     const pos = {};
+    const nodeBoxes = [];
     maxNodes.forEach((name, idx) => {
         const angle = (2 * Math.PI * idx) / Math.max(1, maxNodes.length) - Math.PI / 2;
-        pos[name] = {
-            x: Math.round(cx + rx * Math.cos(angle)),
-            y: Math.round(cy + ry * Math.sin(angle)),
-        };
+        const label = String(name).length > 12 ? String(name).slice(0, 11) + '…' : String(name);
+        const boxW = Math.max(76, Math.round(_assistantMeasureTextPx(label, 12.5, 7.5) + 22));
+        const x = Math.round(cx + rx * Math.cos(angle));
+        const y = Math.round(cy + ry * Math.sin(angle));
+        pos[name] = { x, y, boxW, boxH: 32, label, full: String(name) };
+        nodeBoxes.push({ x1: x - boxW / 2 - 4, y1: y - 20, x2: x + boxW / 2 + 4, y2: y + 20 });
     });
 
-    const edgesSvg = relations.map(r => {
+    const _overlaps = (boxA, boxB) => !(boxA.x2 < boxB.x1 || boxA.x1 > boxB.x2 || boxA.y2 < boxB.y1 || boxA.y1 > boxB.y2);
+    const placedLabels = [];
+    const linesSvgParts = [];
+    const edgeLabelsSvgParts = [];
+
+    relations.forEach(r => {
         const p1 = pos[r.from];
         const p2 = pos[r.to];
-        if (!p1 || !p2) return '';
+        if (!p1 || !p2) return;
+        linesSvgParts.push(`<line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}" stroke="#C9BFA9" stroke-width="1.6" />`);
+
+        const rawRel = String(r.relation || '').trim();
+        if (!rawRel) return;
+        const relLabel = rawRel.length > 14 ? rawRel.slice(0, 13) + '…' : rawRel;
+        const pillW = Math.max(58, Math.round(_assistantMeasureTextPx(relLabel, 11.2, 6.8) + 20));
+        const pillH = 22;
         const mx = Math.round((p1.x + p2.x) / 2);
-        const my = Math.round((p1.y + p2.y) / 2);
-        return `
-            <line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}" stroke="#C9BFA9" stroke-width="1.6" />
-            <rect x="${mx - 36}" y="${my - 10}" width="72" height="18" rx="4" fill="#FFFDF9" stroke="#DDD6CA" />
-            <text x="${mx}" y="${my + 3}" text-anchor="middle" font-size="10.5" fill="#635D54">${escapeHtml(String(r.relation || '').slice(0, 8))}</text>
-        `;
-    }).join('');
+        const baseMy = Math.round((p1.y + p2.y) / 2);
+
+        // Nudge edge pill vertically if it collides with node boxes or earlier edge labels
+        let bestY = baseMy;
+        const offsets = [0, -26, 26, -52, 52, -78, 78];
+        for (const dy of offsets) {
+            const cyCand = Math.max(18, Math.min(height - 18, baseMy + dy));
+            const candBox = {
+                x1: mx - pillW / 2 - 3,
+                y1: cyCand - pillH / 2 - 3,
+                x2: mx + pillW / 2 + 3,
+                y2: cyCand + pillH / 2 + 3,
+            };
+            const hitsNode = nodeBoxes.some(nb => _overlaps(candBox, nb));
+            const hitsLabel = placedLabels.some(lb => _overlaps(candBox, lb));
+            if (!hitsNode && !hitsLabel) {
+                bestY = cyCand;
+                placedLabels.push(candBox);
+                break;
+            }
+        }
+        if (!placedLabels.some(lb => Math.abs((lb.y1 + lb.y2) / 2 - bestY) < 2 && Math.abs((lb.x1 + lb.x2) / 2 - mx) < 2)) {
+            placedLabels.push({
+                x1: mx - pillW / 2 - 3,
+                y1: bestY - pillH / 2 - 3,
+                x2: mx + pillW / 2 + 3,
+                y2: bestY + pillH / 2 + 3,
+            });
+        }
+
+        edgeLabelsSvgParts.push(`
+            <g>
+                <title>${escapeHtml(rawRel)}</title>
+                <rect x="${mx - pillW / 2}" y="${bestY - pillH / 2}" width="${pillW}" height="${pillH}" rx="4" fill="#FFFDF9" stroke="#DDD6CA" />
+                <text x="${mx}" y="${bestY + 4}" text-anchor="middle" font-size="11" fill="#635D54">${escapeHtml(relLabel)}</text>
+            </g>
+        `);
+    });
 
     const nodesSvg = maxNodes.map((name, idx) => {
         const p = pos[name];
@@ -524,15 +578,16 @@ function _renderRelationsGraph(relations) {
         const fill = isPrimary ? '#2F5241' : '#EFE6D8';
         const textFill = isPrimary ? '#FFFDF9' : '#1F1D1A';
         const stroke = isPrimary ? '#244133' : '#C9BFA9';
-        const label = String(name).slice(0, 10);
-        const boxW = Math.max(74, label.length * 14 + 18);
         return `
             <g>
-                <rect x="${p.x - boxW / 2}" y="${p.y - 16}" width="${boxW}" height="32" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="1.4" />
-                <text x="${p.x}" y="${p.y + 4}" text-anchor="middle" font-size="12" font-weight="600" fill="${textFill}">${escapeHtml(label)}</text>
+                <title>${escapeHtml(p.full)}</title>
+                <rect x="${p.x - p.boxW / 2}" y="${p.y - p.boxH / 2}" width="${p.boxW}" height="${p.boxH}" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="1.4" />
+                <text x="${p.x}" y="${p.y + 4}" text-anchor="middle" font-size="12" font-weight="600" fill="${textFill}">${escapeHtml(p.label)}</text>
             </g>
         `;
     }).join('');
+
+    const edgesSvg = linesSvgParts.join('') + edgeLabelsSvgParts.join('');
 
     const rowsHtml = relations.map(r => `
         <tr>
