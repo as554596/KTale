@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from collections import defaultdict
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+logger = logging.getLogger(__name__)
 
 import db
 from app_state import _resolve_existing_report_path, _resolve_server_upload_path
@@ -27,28 +30,123 @@ def _strip_json_fences(raw_text: str) -> str:
     return text.strip()
 
 
+def _recover_array_objects(text: str, key: str) -> List[Dict[str, Any]]:
+    """Recover complete JSON object items from a possibly truncated JSON array field."""
+    m = re.search(rf'"{re.escape(key)}"\s*:\s*\[', text)
+    if not m:
+        return []
+    pos = m.end()
+    items: List[Dict[str, Any]] = []
+    n = len(text)
+    in_str = False
+    esc = False
+    depth = 0
+    obj_start = -1
+
+    while pos < n:
+        ch = text[pos]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == '\\':
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == '{':
+                if depth == 0:
+                    obj_start = pos
+                depth += 1
+            elif ch == '}':
+                if depth > 0:
+                    depth -= 1
+                    if depth == 0 and obj_start != -1:
+                        snippet = text[obj_start:pos + 1]
+                        try:
+                            obj = json.loads(snippet)
+                            if isinstance(obj, dict):
+                                items.append(obj)
+                        except Exception:
+                            pass
+                        obj_start = -1
+            elif ch == ']' and depth == 0:
+                break
+        pos += 1
+    return items
+
+
+def _recover_string_field(text: str, key: str) -> str:
+    """Extract a JSON string value for key even if the enclosing object is truncated."""
+    m = re.search(rf'"{re.escape(key)}"\s*:\s*"', text)
+    if not m:
+        return ''
+    pos = m.end()
+    out: List[str] = []
+    esc = False
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if esc:
+            mapping = {'n': '\n', 'r': '\r', 't': '\t', '"': '"', '\\': '\\', '/': '/'}
+            out.append(mapping.get(ch, ch))
+            esc = False
+        elif ch == '\\':
+            esc = True
+        elif ch == '"':
+            break
+        else:
+            out.append(ch)
+        pos += 1
+    return ''.join(out).strip()
+
+
 def _parse_assistant_json(raw_text: str) -> Dict[str, Any]:
     """Parse structured JSON response with fenced/truncated recovery fallback."""
     cleaned = _strip_json_fences(raw_text)
     if not cleaned:
         return {'reply_markdown': '', 'relations': [], 'title_evolution': [], 'proposals': []}
 
-    try:
-        parsed = json.loads(cleaned)
-        if isinstance(parsed, dict):
-            return parsed
-    except Exception:
-        pass
+    # Also extract inner fenced JSON block if model put prose before ```json
+    fence_match = re.search(r'```(?:json|JSON)?\s*\n(\{[\s\S]*?\})\s*\n?```', str(raw_text or ''))
+    candidates = [cleaned]
+    if fence_match:
+        candidates.append(fence_match.group(1).strip())
 
-    start = cleaned.find('{')
-    end = cleaned.rfind('}')
-    if start != -1 and end > start:
+    for cand in candidates:
         try:
-            parsed = json.loads(cleaned[start:end + 1])
+            parsed = json.loads(cand)
             if isinstance(parsed, dict):
                 return parsed
         except Exception:
             pass
+
+        start = cand.find('{')
+        end = cand.rfind('}')
+        if start != -1 and end > start:
+            body = cand[start:end + 1]
+            for attempt in (body, re.sub(r',\s*([}\]])', r'\1', body)):
+                try:
+                    parsed = json.loads(attempt)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except Exception:
+                    pass
+
+    # Truncated JSON recovery (e.g. hit max_tokens before closing brace)
+    if '{' in cleaned:
+        recovered_reply = _recover_string_field(cleaned, 'reply_markdown') or _recover_string_field(cleaned, 'reply')
+        recovered_rels = _recover_array_objects(cleaned, 'relations')
+        recovered_evo = _recover_array_objects(cleaned, 'title_evolution')
+        recovered_props = _recover_array_objects(cleaned, 'proposals')
+        if recovered_reply or recovered_rels or recovered_evo or recovered_props:
+            return {
+                'reply_markdown': recovered_reply,
+                'relations': recovered_rels,
+                'title_evolution': recovered_evo,
+                'proposals': recovered_props,
+            }
 
     return {
         'reply_markdown': str(raw_text or '').strip(),
@@ -405,31 +503,47 @@ def _sanitize_assistant_payload(
             return ''
         return unified_to_simplified(s) if out_lang == 'zh-CN' else unified_to_traditional(s, target_lang=out_lang)
 
+    raw_relations = (
+        parsed.get('relations')
+        or parsed.get('character_relations')
+        or parsed.get('relationships')
+        or parsed.get('edges')
+        or []
+    )
     relations = []
-    for r in (parsed.get('relations') or []):
+    for r in (raw_relations if isinstance(raw_relations, list) else []):
         if not isinstance(r, dict):
             continue
-        frm = _conv(r.get('from'))
-        to = _conv(r.get('to'))
-        rel = _conv(r.get('relation'))
+        frm = _conv(r.get('from') or r.get('source') or r.get('char_a') or r.get('character_a'))
+        to = _conv(r.get('to') or r.get('target') or r.get('char_b') or r.get('character_b'))
+        rel = _conv(r.get('relation') or r.get('relationship') or r.get('label') or r.get('type'))
         if frm and to and rel:
             relations.append({
                 'from': frm,
                 'to': to,
                 'relation': rel,
-                'evidence': _conv(r.get('evidence')),
+                'evidence': _conv(r.get('evidence') or r.get('note') or r.get('reason')),
             })
 
+    raw_evo = (
+        parsed.get('title_evolution')
+        or parsed.get('evolution')
+        or parsed.get('title_changes')
+        or []
+    )
     title_evolution = []
-    for te in (parsed.get('title_evolution') or []):
+    for te in (raw_evo if isinstance(raw_evo, list) else []):
         if not isinstance(te, dict):
             continue
-        char_name = _conv(te.get('character'))
+        char_name = _conv(te.get('character') or te.get('name'))
         vols_out = []
-        for v in (te.get('volumes') or []):
+        for v in (te.get('volumes') or te.get('steps') or []):
             if not isinstance(v, dict):
                 continue
-            names = [_conv(n) for n in (v.get('names') or []) if _conv(n)]
+            raw_names = v.get('names')
+            if isinstance(raw_names, str):
+                raw_names = [raw_names]
+            names = [_conv(n) for n in (raw_names or []) if _conv(n)]
             if names or v.get('note'):
                 vols_out.append({
                     'volume': str(v.get('volume') or '').strip() or '未知卷',
@@ -439,32 +553,84 @@ def _sanitize_assistant_payload(
         if char_name and vols_out:
             title_evolution.append({'character': char_name, 'volumes': vols_out})
 
+    raw_proposals = (
+        parsed.get('proposals')
+        or parsed.get('rename_proposals')
+        or parsed.get('suggestions')
+        or parsed.get('rename_cards')
+        or []
+    )
     proposals = []
-    for p in (parsed.get('proposals') or []):
+    for p in (raw_proposals if isinstance(raw_proposals, list) else []):
         if not isinstance(p, dict):
             continue
-        old_dst = str(p.get('old_dst') or '').strip()
-        new_dst = _conv(p.get('new_dst'))
+        old_dst = str(p.get('old_dst') or p.get('old') or p.get('current') or p.get('before') or '').strip()
+        new_dst = _conv(p.get('new_dst') or p.get('new') or p.get('suggested') or p.get('after') or p.get('dst'))
         if not new_dst or old_dst == new_dst:
             continue
         scope = str(p.get('apply_scope') or 'both').strip().lower()
         if scope not in ('both', 'glossary', 'file'):
             scope = 'both'
         proposals.append({
-            'source': str(p.get('source') or '').strip(),
+            'source': str(p.get('source') or p.get('src') or p.get('term') or '').strip(),
             'old_dst': old_dst,
             'new_dst': new_dst,
             'category': _conv(p.get('category')) or '人名',
-            'reason': _conv(p.get('reason')),
+            'reason': _conv(p.get('reason') or p.get('note')),
             'apply_scope': scope,
         })
 
+    reply_text = _conv(
+        parsed.get('reply_markdown')
+        or parsed.get('reply')
+        or parsed.get('summary')
+        or parsed.get('answer')
+        or parsed.get('analysis')
+        or parsed.get('markdown')
+        or parsed.get('content')
+    )
+    if not reply_text and (relations or title_evolution or proposals):
+        parts = []
+        if relations:
+            parts.append(f'已整理 {len(relations)} 條角色關係（請見下方關係圖與列表）')
+        if title_evolution:
+            parts.append(f'已梳理 {len(title_evolution)} 位角色的跨卷稱謂變化')
+        if proposals:
+            parts.append(f'已產生 {len(proposals)} 張改名建議卡（可於右側一鍵套用）')
+        reply_text = _conv('；'.join(parts) + '。')
+
     return {
-        'reply_markdown': _conv(parsed.get('reply_markdown')),
+        'reply_markdown': reply_text,
         'relations': relations,
         'title_evolution': title_evolution,
         'proposals': proposals,
     }
+
+
+def _extract_message_text(msg: Any) -> str:
+    """Extract text content from an OpenAI-compatible message object safely."""
+    if msg is None:
+        return ''
+    content = getattr(msg, 'content', None)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        chunks = []
+        for part in content:
+            if isinstance(part, str):
+                chunks.append(part)
+            elif isinstance(part, dict):
+                txt = part.get('text') or part.get('content') or ''
+                if isinstance(txt, dict):
+                    txt = txt.get('value') or ''
+                if txt:
+                    chunks.append(str(txt))
+            else:
+                txt = getattr(part, 'text', None)
+                if txt:
+                    chunks.append(str(txt))
+        return ''.join(chunks)
+    return str(content or '')
 
 
 def run_reading_assistant(
@@ -490,15 +656,60 @@ def run_reading_assistant(
 
     messages.append({'role': 'user', 'content': user_prompt})
 
-    resp = client.chat.completions.create(
-        model=model,
-        messages=messages,
-        temperature=0.3,
-        max_tokens=2400,
-    )
+    def _call_model(max_tok: int, use_json_mode: bool):
+        kwargs: Dict[str, Any] = {
+            'model': model,
+            'messages': messages,
+            'temperature': 0.3,
+            'max_tokens': max_tok,
+        }
+        if use_json_mode:
+            kwargs['response_format'] = {'type': 'json_object'}
+        return client.chat.completions.create(**kwargs)
+
+    resp = None
+    try:
+        resp = _call_model(8192, True)
+    except Exception as first_err:
+        err_l = str(first_err).lower()
+        # Only fall back if parameter/response_format/max_tokens was rejected (400/unsupported)
+        if any(tok in err_l for tok in ('response_format', 'json_object', 'max_tokens', 'unsupported', 'invalid_request', '400')):
+            try:
+                resp = _call_model(4096, False)
+            except Exception:
+                resp = _call_model(2400, False)
+        else:
+            raise
+
     raw_content = ''
+    finish_reason = ''
+    reasoning_content = ''
     if getattr(resp, 'choices', None):
-        raw_content = str(resp.choices[0].message.content or '')
+        choice0 = resp.choices[0]
+        finish_reason = str(getattr(choice0, 'finish_reason', '') or '')
+        msg0 = getattr(choice0, 'message', None)
+        raw_content = _extract_message_text(msg0)
+        reasoning_content = str(getattr(msg0, 'reasoning_content', '') or '')
+
+    # Retry once without response_format if a thinking/proxy model returned empty content
+    if not raw_content.strip():
+        logger.warning(
+            'Reading assistant returned empty content on first try (model=%s, finish_reason=%s, reasoning_len=%d); retrying without response_format.',
+            model, finish_reason, len(reasoning_content),
+        )
+        try:
+            resp2 = _call_model(8192, False)
+            if getattr(resp2, 'choices', None):
+                c2 = resp2.choices[0]
+                finish_reason = str(getattr(c2, 'finish_reason', '') or finish_reason)
+                m2 = getattr(c2, 'message', None)
+                raw_content = _extract_message_text(m2)
+                if not reasoning_content:
+                    reasoning_content = str(getattr(m2, 'reasoning_content', '') or '')
+                resp = resp2
+        except Exception as retry_err:
+            logger.warning('Reading assistant retry without response_format failed: %s', retry_err)
+
     usage_obj = getattr(resp, 'usage', None)
     usage = {
         'prompt_tokens': int(getattr(usage_obj, 'prompt_tokens', 0) or 0) if usage_obj else 0,
@@ -506,7 +717,22 @@ def run_reading_assistant(
         'total_tokens': int(getattr(usage_obj, 'total_tokens', 0) or 0) if usage_obj else 0,
     }
 
-    parsed = _parse_assistant_json(raw_content)
+    parsed_source = raw_content.strip() or (reasoning_content if '{' in reasoning_content else '')
+    if not parsed_source:
+        raise RuntimeError(
+            f'AI 模型 ({model}) 回傳內容為空（finish_reason={finish_reason or "unknown"}，可能因思考 Token 耗盡上限或端點異常），請重試或切換非思考模型。'
+        )
+
+    parsed = _parse_assistant_json(parsed_source)
     cleaned = _sanitize_assistant_payload(parsed, output_language)
+    if (
+        not cleaned['reply_markdown']
+        and not cleaned['relations']
+        and not cleaned['title_evolution']
+        and not cleaned['proposals']
+    ):
+        raise RuntimeError(
+            f'AI 模型 ({model}) 回傳了空分析結果，請重試或換用對話提問。'
+        )
     cleaned['usage'] = usage
     return cleaned

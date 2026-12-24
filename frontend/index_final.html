@@ -815,11 +815,9 @@
                             <button type="button" class="btn btn-secondary btn-sm" onclick="clearAssistantSession()">清空畫面</button>
                         </div>
                     </div>
-                    <div class="assistant-history-bar">
-                        <label for="assistantHistorySelect" class="assistant-history-label">歷史紀錄</label>
-                        <select id="assistantHistorySelect" class="form-input assistant-history-select" onchange="onSelectAssistantHistory(this.value)">
-                            <option value="">＋ 新討論（尚未儲存）</option>
-                        </select>
+                    <div class="assistant-history-bar" id="assistantHistoryBar" style="display:none;">
+                        <span class="assistant-history-label">歷史紀錄</span>
+                        <div id="assistantHistoryPills" class="assistant-history-pills"></div>
                         <button type="button" class="btn btn-secondary btn-sm" id="assistantDeleteHistoryBtn" onclick="deleteCurrentAssistantSession()" disabled>刪除紀錄</button>
                     </div>
                     <div id="assistantScopePicker" class="assistant-scope-picker"></div>

@@ -132,6 +132,9 @@ async function loadSavedProjects() {
         if (data.status === 'success') {
             state.projects = data.projects || [];
             renderSavedProjects();
+            if (state.currentPage === 'assistant' && typeof renderAssistantWorkspace === 'function') {
+                renderAssistantWorkspace();
+            }
         }
     } catch (e) {
         console.error('Failed to load projects:', e);

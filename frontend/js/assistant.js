@@ -59,38 +59,35 @@ function _assistantGuestSaveAll(list) {
     } catch (_) { /* ignore quota errors */ }
 }
 
-function _renderAssistantHistoryBar() {
-    const sel = document.getElementById('assistantHistorySelect');
-    const delBtn = document.getElementById('assistantDeleteHistoryBtn');
-    if (!sel) return;
-
+function _assistantGetMatchingSessions() {
     const curScope = _assistantScopeKey(_assistantState.selectedProjectIds);
+    if (!curScope) return [];
     const sessions = Array.isArray(_assistantState.savedSessions) ? _assistantState.savedSessions : [];
-    const matching = [];
-    const others = [];
-    sessions.forEach(s => {
-        const sk = s.scope_key || _assistantScopeKey(s.project_ids);
-        if (curScope && sk === curScope) matching.push(s);
-        else others.push(s);
-    });
+    return sessions.filter(s => (s.scope_key || _assistantScopeKey(s.project_ids)) === curScope);
+}
 
-    const opts = ['<option value="">＋ 新討論（未指定舊紀錄）</option>'];
-    const fmtOption = (s) => {
+function _renderAssistantHistoryBar() {
+    const bar = document.getElementById('assistantHistoryBar');
+    const pillsEl = document.getElementById('assistantHistoryPills');
+    const delBtn = document.getElementById('assistantDeleteHistoryBtn');
+    if (!bar || !pillsEl) return;
+
+    const matching = _assistantGetMatchingSessions();
+    if (matching.length === 0) {
+        bar.style.display = 'none';
+        pillsEl.innerHTML = '';
+        if (delBtn) delBtn.disabled = true;
+        return;
+    }
+
+    bar.style.display = 'flex';
+    pillsEl.innerHTML = matching.map(s => {
         const count = s.message_count != null ? s.message_count : (Array.isArray(s.history) ? s.history.length : 0);
         const when = _assistantFormatTime(s.updated_at || s.created_at);
         const title = s.title || 'AI 閱讀討論';
-        const selected = _assistantState.currentSessionId === s.id ? 'selected' : '';
-        return `<option value="${escapeHtml(s.id)}" ${selected}>${escapeHtml(when ? `${when} · ${title}` : title)}（${count} 則）</option>`;
-    };
-
-    if (matching.length > 0) {
-        opts.push(`<optgroup label="目前所選書卷的紀錄">${matching.map(fmtOption).join('')}</optgroup>`);
-    }
-    if (others.length > 0) {
-        opts.push(`<optgroup label="其他書卷歷史紀錄">${others.map(fmtOption).join('')}</optgroup>`);
-    }
-    sel.innerHTML = opts.join('');
-    sel.value = _assistantState.currentSessionId || '';
+        const isActive = _assistantState.currentSessionId === s.id;
+        return `<button type="button" class="assistant-history-pill ${isActive ? 'active' : ''}" onclick="onSelectAssistantHistory('${escapeHtml(s.id)}', false)">${escapeHtml(when ? `${when} · ${title}` : title)}（${count} 則）</button>`;
+    }).join('');
     if (delBtn) {
         delBtn.disabled = !_assistantState.currentSessionId;
     }
@@ -271,6 +268,10 @@ function renderAssistantWorkspace(skipHistoryFetch = false) {
 
     const projects = _assistantGetVolumeList();
     if (projects.length === 0) {
+        _assistantState.selectedProjectIds = [];
+        const countBadge = document.getElementById('assistantSelectedVolBadge');
+        if (countBadge) countBadge.textContent = '已選 0 卷';
+        _renderAssistantHistoryBar();
         pickerEl.innerHTML = '<div style="font-size:13px;color:var(--text-muted);padding:8px 0;">目前尚無已保存專案。請先上傳或登入以載入您的書籍與合集。</div>';
         return;
     }
@@ -368,14 +369,30 @@ function renderAssistantWorkspace(skipHistoryFetch = false) {
 }
 
 function onAssistantToggleProject(pid, checked) {
+    const prevScope = _assistantScopeKey(_assistantState.selectedProjectIds);
     const set = new Set(_assistantState.selectedProjectIds);
     if (checked) set.add(pid);
     else set.delete(pid);
     _assistantState.selectedProjectIds = Array.from(set);
-    renderAssistantWorkspace(true);
+    const nextScope = _assistantScopeKey(_assistantState.selectedProjectIds);
+    if (nextScope !== prevScope) {
+        _assistantState.currentSessionId = null;
+        _assistantState.manualNewSession = false;
+        _assistantState.history = [];
+        _assistantState.lastRelations = [];
+        _assistantState.lastEvolution = [];
+        _assistantState.lastProposals = [];
+        _assistantState.lastHints = [];
+        _renderAssistantMessages();
+        _renderRelationsGraph([]);
+        _renderTitleEvolution([]);
+        _renderRenameProposals([], []);
+    }
+    renderAssistantWorkspace(false);
 }
 
 function onAssistantSelectSeries(seriesId, selectAll) {
+    const prevScope = _assistantScopeKey(_assistantState.selectedProjectIds);
     const vols = _assistantGetVolumeList().filter(p => p.series_id === seriesId);
     const set = new Set(_assistantState.selectedProjectIds);
     vols.forEach(v => {
@@ -383,7 +400,21 @@ function onAssistantSelectSeries(seriesId, selectAll) {
         else set.delete(v.id);
     });
     _assistantState.selectedProjectIds = Array.from(set);
-    renderAssistantWorkspace(true);
+    const nextScope = _assistantScopeKey(_assistantState.selectedProjectIds);
+    if (nextScope !== prevScope) {
+        _assistantState.currentSessionId = null;
+        _assistantState.manualNewSession = false;
+        _assistantState.history = [];
+        _assistantState.lastRelations = [];
+        _assistantState.lastEvolution = [];
+        _assistantState.lastProposals = [];
+        _assistantState.lastHints = [];
+        _renderAssistantMessages();
+        _renderRelationsGraph([]);
+        _renderTitleEvolution([]);
+        _renderRenameProposals([], []);
+    }
+    renderAssistantWorkspace(false);
 }
 
 function openSeriesInAssistant(seriesId) {
@@ -393,6 +424,14 @@ function openSeriesInAssistant(seriesId) {
         _assistantState.currentSessionId = null;
         _assistantState.manualNewSession = false;
         _assistantState.history = [];
+        _assistantState.lastRelations = [];
+        _assistantState.lastEvolution = [];
+        _assistantState.lastProposals = [];
+        _assistantState.lastHints = [];
+        _renderAssistantMessages();
+        _renderRelationsGraph([]);
+        _renderTitleEvolution([]);
+        _renderRenameProposals([], []);
     }
     navigateTo('assistant');
 }

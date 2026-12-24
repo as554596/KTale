@@ -519,3 +519,75 @@ def test_assistant_history_persistence_lifecycle(tmp_path, monkeypatch):
     dl = client.delete(f'/api/assistant/history/{sid}')
     assert dl.status_code == 200
     assert client.get(f'/api/assistant/history/{sid}').status_code == 404
+
+
+def test_reading_assistant_empty_retry_and_truncated_json_recovery():
+    from quality.reading_assistant import _parse_assistant_json, _sanitize_assistant_payload, run_reading_assistant
+
+    # 1. Truncated JSON array recovery
+    truncated = (
+        '{"reply_markdown": "已整理部分關係", '
+        '"relations": [{"from": "艾倫", "to": "凱伊", "relation": "同盟", "evidence": "第1卷"}, '
+        '{"from": "斷裂'
+    )
+    parsed = _parse_assistant_json(truncated)
+    cleaned = _sanitize_assistant_payload(parsed, 'zh-HK')
+    assert cleaned['reply_markdown'] == '已整理部分關係'
+    assert len(cleaned['relations']) == 1
+    assert cleaned['relations'][0]['from'] == '艾倫'
+
+    # 2. Retry when first call with response_format returns empty content (e.g. thinking model)
+    class _EmptyThenOkClient:
+        def __init__(self):
+            self.calls = []
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            self.calls.append(kwargs)
+            if len(self.calls) == 1:
+                assert kwargs.get('response_format') == {'type': 'json_object'}
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(finish_reason='length', message=SimpleNamespace(content=''))],
+                    usage=SimpleNamespace(prompt_tokens=10, completion_tokens=100, total_tokens=110),
+                )
+            assert 'response_format' not in kwargs
+            payload = {
+                'character_relations': [{'source': '艾倫', 'target': '騎士團', 'label': '團長'}],
+                'suggestions': [{'src': '앨런', 'old': '艾倫', 'new': '亞倫', 'reason': '統一譯名'}],
+            }
+            return SimpleNamespace(
+                choices=[SimpleNamespace(finish_reason='stop', message=SimpleNamespace(content=json.dumps(payload, ensure_ascii=False)))],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=20, total_tokens=30),
+            )
+
+    res = run_reading_assistant(
+        _EmptyThenOkClient(),
+        model='deepseek-flash',
+        user_message='整理關係',
+        series_ctx={'volumes': [], 'glossary': [], 'consistency_hints': [], 'excerpts': []},
+        output_language='zh-HK',
+        mode='relations',
+    )
+    assert len(res['relations']) == 1
+    assert res['relations'][0]['relation'] == '團長'
+    assert len(res['proposals']) == 1
+    assert '已整理 1 條角色關係' in res['reply_markdown']
+
+    # 3. Persistent empty response raises error instead of faking success
+    class _AlwaysEmptyClient:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=lambda **kw: SimpleNamespace(
+                choices=[SimpleNamespace(finish_reason='length', message=SimpleNamespace(content=''))],
+                usage=None,
+            )))
+
+    try:
+        run_reading_assistant(
+            _AlwaysEmptyClient(),
+            model='deepseek-flash',
+            user_message='整理關係',
+            series_ctx={'volumes': [], 'glossary': [], 'consistency_hints': [], 'excerpts': []},
+        )
+        assert False, 'Expected RuntimeError on empty LLM output'
+    except RuntimeError as exc:
+        assert '回傳內容為空' in str(exc)

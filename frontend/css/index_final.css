@@ -2571,11 +2571,38 @@ h1, h2, h3, .serif {
     white-space: nowrap;
 }
 
-.assistant-history-select {
+.assistant-history-pills {
     flex: 1;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
     min-width: 200px;
-    font-size: 13px;
-    padding: 5px 10px;
+}
+
+.assistant-history-pill {
+    appearance: none;
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-surface);
+    color: var(--text-ink);
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 12.5px;
+    line-height: 1.35;
+    cursor: pointer;
+    transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.assistant-history-pill:hover {
+    border-color: var(--accent-primary);
+    background: var(--accent-sage-bg);
+}
+
+.assistant-history-pill.active {
+    border-color: var(--accent-primary);
+    background: var(--accent-sage-bg);
+    color: var(--accent-primary);
+    font-weight: 600;
 }
 
 .assistant-main-grid {
