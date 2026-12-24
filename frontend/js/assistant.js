@@ -1588,14 +1588,22 @@ function _renderAssistantFullReview() {
     if (!resEl) return;
 
     const job = _assistantReviewState.job;
+    const prog = job.progress || {};
+    const totalParas = Number(prog.total_paragraphs || 0);
+    const doneParas = Number(prog.reviewed_paragraphs || 0);
     const isRunning = Boolean(job && job.status === 'running');
-    const canResume = Boolean(job && job.status === 'stopped');
+    const canResume = Boolean(
+        job && !isRunning && (
+            job.status === 'stopped'
+            || (job.status === 'error' && (totalParas === 0 || doneParas < totalParas))
+        )
+    );
 
     if (startBtn) {
         startBtn.disabled = isRunning;
         startBtn.textContent = isRunning ? '校對進行中...' : '啟動 AI 全書校對';
     }
-    if (resumeBtn) resumeBtn.classList.toggle('hidden', !canResume || isRunning);
+    if (resumeBtn) resumeBtn.classList.toggle('hidden', !canResume);
     if (stopBtn) stopBtn.classList.toggle('hidden', !isRunning);
 
     if (!job) {
@@ -1605,9 +1613,6 @@ function _renderAssistantFullReview() {
         return;
     }
 
-    const prog = job.progress || {};
-    const totalParas = Number(prog.total_paragraphs || 0);
-    const doneParas = Number(prog.reviewed_paragraphs || 0);
     const pct = totalParas > 0 ? Math.min(100, Math.round((doneParas / totalParas) * 100)) : (job.status === 'completed' ? 100 : 0);
     const phaseMap = {
         loading: '正在載入書卷段落…',

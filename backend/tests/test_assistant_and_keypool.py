@@ -711,9 +711,9 @@ def test_assistant_full_book_review_agent_survey_resolve_and_undo(tmp_path, monk
             self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
 
         def _create(self, **kwargs):
-            # Return JSONL line format expected by quality_checker.parse_review_reply
+            # Return JSONL line format expected by quality_checker.parse_review_reply (compact batch-local id)
             line = json.dumps({
-                'id': f'{pid}:1',
+                'id': '1',
                 'old': '他說著',
                 'new': '她說著',
                 'issue': 'gender',
@@ -876,18 +876,30 @@ def test_full_review_two_stage_survey_relay_dismiss_memory_and_conflict_recheck(
             usr = kwargs['messages'][1]['content']
             sys_t = kwargs['messages'][0]['content']
             if '統一譯為「里昂」' in sys_t or '譯名定案' in sys_t:
-                line = json.dumps({'id': f'{pid}:10', 'old': '里安', 'new': '里昂', 'issue': 'name', 'term': '리안', 'term_to': '里昂', 'reason': '依定案統一'})
-                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=line))], usage=SimpleNamespace(total_tokens=10))
+                for raw_ln in usr.splitlines():
+                    if raw_ln.startswith('{') and '리안이 대답했다.' in raw_ln:
+                        it = json.loads(raw_ln)
+                        line = json.dumps({'id': it['id'], 'old': '里安', 'new': '里昂', 'issue': 'name', 'term': '리안', 'term_to': '里昂', 'reason': '依定案統一'})
+                        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=line))], usage=SimpleNamespace(total_tokens=10))
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='OK'))], usage=SimpleNamespace(total_tokens=5))
             if not fail_once['done']:
                 fail_once['done'] = True
                 raise RuntimeError('transient batch failure for relay test')
-            lines = [
-                json.dumps({'id': f'{pid}:3', 'old': '李安', 'new': '萊昂', 'issue': 'name', 'term': '리안', 'term_to': '萊昂', 'reason': '測試建議1'}),
-                json.dumps({'id': f'{pid}:5', 'old': '走了', 'new': '步行了', 'issue': 'style', 'reason': '應被略過'}),
-                json.dumps({'id': f'{pid}:10', 'old': '里安', 'new': '里昂', 'issue': 'name', 'term': '리안', 'term_to': '里昂', 'reason': '測試衝突'}),
-            ]
+            lines = []
+            for raw_ln in usr.splitlines():
+                if not raw_ln.startswith('{'):
+                    continue
+                it = json.loads(raw_ln)
+                if not it.get('id'):
+                    continue
+                if '그녀 리안은 검을 쥐었다.' in it.get('src', ''):
+                    lines.append(json.dumps({'id': it['id'], 'old': '李安', 'new': '萊昂', 'issue': 'name', 'term': '리안', 'term_to': '萊昂', 'reason': '測試建議1'}))
+                elif it.get('src', '') == '리안이 걸었다 5.':
+                    lines.append(json.dumps({'id': it['id'], 'old': '走了', 'new': '步行了', 'issue': 'style', 'reason': '應被略過'}))
+                elif it.get('src', '') == '리안이 대답했다.':
+                    lines.append(json.dumps({'id': it['id'], 'old': '里安', 'new': '里昂', 'issue': 'name', 'term': '리안', 'term_to': '里昂', 'reason': '測試衝突'}))
             return SimpleNamespace(
-                choices=[SimpleNamespace(message=SimpleNamespace(content='\n'.join(lines)))],
+                choices=[SimpleNamespace(message=SimpleNamespace(content='\n'.join(lines) or 'OK'))],
                 usage=SimpleNamespace(total_tokens=30),
             )
 
@@ -992,3 +1004,19 @@ def test_parse_api_keys_whitespace_and_full_review_auth_abort_resume(tmp_path, m
     assert snap2['status'] == 'completed'
     assert snap2['errors'] == []
     assert snap2['progress']['reviewed_paragraphs'] == 6
+
+
+def test_build_review_prompts_filters_glossary_and_compacts_context():
+    from quality.quality_checker import ReviewItem, build_review_prompts
+
+    _, usr = build_review_prompts(
+        [ReviewItem('0', '리안이 웃었다.', '里昂笑了。')],
+        context_items=[ReviewItem('ctx0', '그가 들어왔다.', '他進來了。')],
+        glossary=[
+            {'src': '리안', 'dst': '里昂', 'category': '人名'},
+            {'src': '카이사르', 'dst': '凱撒', 'category': '人名'},
+        ],
+    )
+    assert '리안->里昂' in usr
+    assert '카이사르' not in usr
+    assert '"id": "ctx0"' not in usr

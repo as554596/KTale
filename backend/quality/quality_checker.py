@@ -270,7 +270,7 @@ def classify_failure_type(code: str, message: str) -> Tuple[str, str]:
         kind = "outputLimit"
     elif "content_filter" in haystack:
         kind = "contentFilter"
-    elif any(k in haystack for k in ("429", "rate", "限流", "too many requests")):
+    elif any(k in haystack for k in ("429", "rate", "限流", "too many requests", "too frequent")):
         kind = "rateLimit"
     elif any(k in haystack for k in ("timeout", "timed out", "逾時")):
         kind = "timeout"
@@ -373,17 +373,27 @@ def build_review_prompts(
 
     sections: List[str] = []
     if glossary:
+        batch_blob = "\n".join(
+            f"{it.src}\n{it.dst}" for it in (*items, *context_items)
+        )
         gl_lines = []
         for g in glossary:
             s = str(g.get("src") or g.get("source_term") or "").strip()
             d = str(g.get("dst") or g.get("target_term") or "").strip()
-            info = str(g.get("info") or g.get("category") or g.get("sibling_note") or "").strip()
-            if s and d:
-                gl_lines.append(f"{s} -> {d}" + (f" ({info})" if info else ""))
+            if not (s and d):
+                continue
+            variants = [v.strip() for v in re.split(r"[|/／]", d) if v.strip()] or [d]
+            if s not in batch_blob and not any(v in batch_blob for v in variants):
+                continue
+            sibling_note = str(g.get("sibling_note") or "").strip()
+            if sibling_note:
+                gl_lines.append(f"{s}->{d} ({sibling_note})")
+            else:
+                gl_lines.append(f"{s}->{d}")
         if gl_lines:
             has_slash = any("/" in line or "／" in line for line in gl_lines)
             hdr = (
-                "[Glossary] (When options are separated by '/', either option may fit depending on context)"
+                "[Glossary] (When options are separated by '/', pick by context)"
                 if has_slash
                 else "[Glossary]"
             )
@@ -391,7 +401,7 @@ def build_review_prompts(
 
     if context_items:
         ctx_lines = [
-            json.dumps({"id": c.segment_id, "src": c.src, "dst": c.dst}, ensure_ascii=False)
+            json.dumps({"src": c.src, "dst": c.dst}, ensure_ascii=False)
             for c in context_items
         ]
         sections.append("[Context] read-only\n" + "\n".join(ctx_lines))
@@ -644,7 +654,7 @@ def run_ai_review_batch(
             last_exc = exc
             ftype, _ = classify_failure_type("", str(exc))
             if attempt < max_retries and ftype in ("rateLimit", "timeout", "connection"):
-                time.sleep((0.8 * (2 ** attempt)) + random.uniform(0.05, 0.35))
+                time.sleep(min(16.0, 0.6 * (2 ** attempt)) + random.uniform(0.05, 0.35))
                 continue
             raise
 

@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import threading
+import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
@@ -22,8 +23,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_BATCH_SIZE = 20
 DEFAULT_CONCURRENCY = 4
 MAX_CONCURRENCY = 900
-CONTEXT_BEFORE = 6
-CONTEXT_AFTER = 2
+CONTEXT_BEFORE = 4
+CONTEXT_AFTER = 1
 SURVEY_MIN_PARAGRAPHS = 40
 SURVEY_SAMPLE_SPOTS = 30
 
@@ -766,17 +767,32 @@ def run_full_book_review_agent(
             pid, target_items, ctx_items, seg_lookup = batch_tuple
             if auth_aborted or (stop_event and stop_event.is_set()):
                 return None
+            # Map long proj_id:idx IDs to compact local IDs ("0", "1", ...) to slash prompt/output token overhead
+            short_to_full: Dict[str, str] = {}
+            compact_targets: List[ReviewItem] = []
+            for idx_s, it in enumerate(target_items):
+                short_id = str(idx_s)
+                short_to_full[short_id] = it.segment_id
+                compact_targets.append(ReviewItem(segment_id=short_id, src=it.src, dst=it.dst))
+            compact_ctx = [ReviewItem(segment_id="", src=c.src, dst=c.dst) for c in ctx_items]
+
             res = run_ai_review_batch(
                 client,
                 model,
-                target_items,
-                context_items=ctx_items,
+                compact_targets,
+                context_items=compact_ctx,
                 glossary=glossary_by_pid.get(pid) or [],
                 source_lang='ko',
                 target_lang=norm_lang,
                 custom_brief=custom_brief,
-                max_retries=2,
+                max_retries=5,
             )
+            remapped_suggs = []
+            for sg in (res.get('suggestions') or []):
+                full_sid = short_to_full.get(str(sg.get('segment_id') or ''), str(sg.get('segment_id') or ''))
+                remapped_suggs.append({**sg, 'segment_id': full_sid})
+            res['suggestions'] = remapped_suggs
+            res['reviewed_ids'] = [short_to_full.get(str(r), str(r)) for r in (res.get('reviewed_ids') or [])]
             return res, seg_lookup
 
         with ThreadPoolExecutor(max_workers=safe_conc) as pool:
@@ -882,10 +898,22 @@ def run_full_book_review_agent(
         relay_batches = _build_review_batches(segments, reviewed_keys, max(5, safe_batch_size // 2))
         if not relay_batches:
             break
+        # Brief cooldown before relaying if earlier batches hit rate limits
+        if failed_batches_all > 0:
+            time.sleep(1.5)
         relayed_batches += len(relay_batches)
         total_batches_all += len(relay_batches)
         _run_batch_list(relay_batches, 'relaying')
 
-    was_stopped = (auth_aborted or bool(stop_event and stop_event.is_set())) and len(reviewed_keys) < total_paragraphs
-    final_status = 'stopped' if was_stopped else ('error' if failed_batches_all == total_batches_all and not suggestions and total_batches_all > 0 else 'completed')
+    has_partial_or_stopped = (
+        auth_aborted
+        or bool(stop_event and stop_event.is_set())
+        or (len(reviewed_keys) > 0 and len(reviewed_keys) < total_paragraphs)
+    )
+    if len(reviewed_keys) >= total_paragraphs:
+        final_status = 'completed'
+    elif has_partial_or_stopped:
+        final_status = 'stopped'
+    else:
+        final_status = 'error'
     return _emit(final_status, final_status, completed_batches_all, total_batches_all, failed_batches_all)
