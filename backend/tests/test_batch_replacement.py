@@ -412,3 +412,37 @@ def test_default_traditional_rules_applied_to_epub_and_txt_translations():
     assert epub_err is None
     assert epub_res == ["他才來，就「走了」……"]
 
+    # Nested and split-tag curly double quotes
+    assert apply_default_traditional_rules('“這裡有『重點』”', target_lang="zh-HK") == "「這裡有『重點』」"
+    assert apply_default_traditional_rules('“這裡有「重點」”', target_lang="zh-HK") == "「這裡有「重點」」"
+
+
+def test_normalize_file_default_traditional_rules_epub_preserves_inline_tags_and_skips_korean(tmp_path):
+    from quality.batch_replacement import normalize_file_default_traditional_rules
+
+    zh_epub = tmp_path / "zh_legacy.epub"
+    _create_synthetic_epub(zh_epub, body_xhtml='<p>“你好，<em>朋友</em>”</p><p>“這裡有『重點』”</p>')
+    assert normalize_file_default_traditional_rules(str(zh_epub), target_lang="zh-TW") is True
+    with zipfile.ZipFile(zh_epub, "r") as zf:
+        ch1 = zf.read("OEBPS/Text/ch1.xhtml").decode("utf-8")
+    assert "「你好，<em>朋友</em>」" in ch1
+    assert "「這裡有『重點』」" in ch1
+    assert "“" not in ch1 and "”" not in ch1
+
+    # Running again is a no-op
+    assert normalize_file_default_traditional_rules(str(zh_epub), target_lang="zh-TW") is False
+
+    # Simplified mode leaves file untouched
+    zh_simp = tmp_path / "simp.epub"
+    _create_synthetic_epub(zh_simp, body_xhtml='<p>“你好”</p>')
+    assert normalize_file_default_traditional_rules(str(zh_simp), target_lang="simplified") is False
+    with zipfile.ZipFile(zh_simp, "r") as zf:
+        assert "“你好”" in zf.read("OEBPS/Text/ch1.xhtml").decode("utf-8")
+
+    # Untranslated Korean EPUB is untouched
+    ko_epub = tmp_path / "ko.epub"
+    _create_synthetic_epub(ko_epub, body_xhtml='<p>“안녕하세요”</p>')
+    assert normalize_file_default_traditional_rules(str(ko_epub), target_lang="zh-HK") is False
+    with zipfile.ZipFile(ko_epub, "r") as zf:
+        assert "“안녕하세요”" in zf.read("OEBPS/Text/ch1.xhtml").decode("utf-8")
+

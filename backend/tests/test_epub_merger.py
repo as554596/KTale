@@ -559,3 +559,76 @@ def test_strip_fonts_option_and_auto_translate_title(client, tmp_path, monkeypat
         assert "天使不會等待天秤傾斜 천사는 천칭이 기울길 기다리지 않는다.zh.epub" in disp2
 
     assert custom_seen == [("sk-custom-flash", "https://custom.llm.local/v1"), "deepseek-flash"]
+
+
+def test_merge_and_downloads_auto_normalize_legacy_traditional_punctuation(client, tmp_path, monkeypatch):
+    from routes import projects_bp
+
+    out_dir = tmp_path / "outputs"
+    out_dir.mkdir()
+    monkeypatch.setattr(app_new, "OUTPUT_FOLDER", str(out_dir))
+    monkeypatch.setattr(projects_bp, "_is_safe_download_path", lambda p: True)
+
+    ep1 = out_dir / "legacy_vol1.epub"
+    ep2 = out_dir / "legacy_vol2.epub"
+    _make_synthetic_epub(
+        ep1,
+        title="第一卷",
+        author="作者",
+        css_text="p{color:#222;}",
+        cover_bytes=b"\xff\xd8\xff\xe0",
+        chapter_text="“第一卷的對話。”",
+        chapter_title="第1章",
+    )
+    _make_synthetic_epub(
+        ep2,
+        title="第二卷",
+        author="作者",
+        css_text="p{color:#222;}",
+        cover_bytes=b"\xff\xd8\xff\xe0",
+        chapter_text="“第二卷的對話。”",
+        chapter_title="第2章",
+    )
+
+    db.upsert_user("uid-epub-a", "epuba@example.com", "EPUB User A", "password")
+    p1 = db.create_project("uid-epub-a", "vol1.epub", "epub", target_lang="zh-HK", meta={"result_file": str(ep1)})
+    p2 = db.create_project("uid-epub-a", "vol2.epub", "epub", target_lang="zh-TW", meta={"result_file": str(ep2)})
+    headers = {"Authorization": "Bearer token-epub-a"}
+
+    # 1. Single download normalizes legacy “ ” -> 「 」 without mutating disk source
+    with client.get(f"/api/download-result/{p1['id']}", headers=headers) as dl_resp:
+        assert dl_resp.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(dl_resp.data), "r") as zf:
+            ch = zf.read("OEBPS/Text/ch1.xhtml").decode("utf-8")
+            assert "「第一卷的對話。」" in ch
+            assert "“" not in ch and "”" not in ch
+
+    # 2. Batch ZIP download normalizes every volume
+    with client.post(
+        "/api/download-batch-zip",
+        headers=headers,
+        json={"task_ids": [p1["id"], p2["id"]], "archive_name": "測試合集"},
+    ) as zip_resp:
+        assert zip_resp.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(zip_resp.data), "r") as outer_zf:
+            inner_names = outer_zf.namelist()
+            assert len(inner_names) == 2
+            for name in inner_names:
+                with zipfile.ZipFile(io.BytesIO(outer_zf.read(name)), "r") as inner_zf:
+                    ch = inner_zf.read("OEBPS/Text/ch1.xhtml").decode("utf-8")
+                    assert "「" in ch and "」" in ch
+                    assert "“" not in ch and "”" not in ch
+
+    # 3. Merge EPUB normalizes legacy volumes automatically
+    with client.post(
+        "/api/epub/merge",
+        headers=headers,
+        json={"project_ids": [p1["id"], p2["id"]], "title": "合集測試"},
+    ) as merge_resp:
+        assert merge_resp.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(merge_resp.data), "r") as merged_zf:
+            ch1 = merged_zf.read("OEBPS/book_001/Text/ch1.xhtml").decode("utf-8")
+            ch2 = merged_zf.read("OEBPS/book_002/Text/ch1.xhtml").decode("utf-8")
+            assert "「第一卷的對話。」" in ch1
+            assert "「第二卷的對話。」" in ch2
+            assert "“" not in ch1 and "”" not in ch2

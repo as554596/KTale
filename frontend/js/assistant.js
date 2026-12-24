@@ -470,10 +470,10 @@ function onAssistantSelectStandalone(selectAll) {
     _resetAssistantConversationOnScopeChange(prevScope);
 }
 
-function openSeriesInAssistant(seriesId) {
-    const vols = _assistantGetVolumeList().filter(p => _assistantProjectSeriesId(p) === seriesId);
-    if (vols.length > 0) {
-        _assistantState.selectedProjectIds = vols.map(v => v.id);
+function _openAssistantWithProjectIds(projectIds) {
+    const clean = (projectIds || []).map(x => String(x || '').trim()).filter(Boolean);
+    if (clean.length > 0) {
+        _assistantState.selectedProjectIds = clean;
         _assistantState.currentSessionId = null;
         _assistantState.manualNewSession = false;
         _assistantState.history = [];
@@ -487,6 +487,15 @@ function openSeriesInAssistant(seriesId) {
         _renderRenameProposals([], []);
     }
     navigateTo('assistant');
+}
+
+function openSeriesInAssistant(seriesId) {
+    const vols = _assistantGetVolumeList().filter(p => _assistantProjectSeriesId(p) === seriesId);
+    _openAssistantWithProjectIds(vols.map(v => v.id));
+}
+
+function openProjectInAssistant(projectId) {
+    _openAssistantWithProjectIds([projectId]);
 }
 
 function _assistantLoadLlmPrefs() {

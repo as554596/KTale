@@ -514,6 +514,9 @@ _DEFAULT_TRAD_REGEX_REPLACEMENTS = (
     (_re.compile(r'，，+'), '，'),
     (_re.compile(r'、。'), '。'),
     (_re.compile(r'：。'), '：'),
+    # Final fallback for any remaining curly double quotes (e.g. nested inside 「...」 or split across inline EPUB tags)
+    (_re.compile(r'“'), '「'),
+    (_re.compile(r'”'), '」'),
 )
 
 
@@ -532,6 +535,8 @@ def apply_default_traditional_rules(text, target_lang='zh-HK'):
         return token
 
     out = _DEFAULT_TRAD_PROTECTED_RE.sub(_mask, text)
+    # Resolve outer curly quotes wrapping existing 「...」 before literal 」” cleanup runs
+    out = _re.sub(r'“((?:[^“”「」\n]|「[^「」\n]*」)+)”', r'「\1」', out)
     for src, dst in _DEFAULT_TRAD_LITERAL_REPLACEMENTS:
         if src in out:
             out = out.replace(src, dst)

@@ -142,6 +142,61 @@ def download_file(filepath):
     )
 
 
+def _resolve_task_target_lang(task_id: str, user_uid=None, fallback: str = 'zh-HK') -> str:
+    """Resolve output/target language recorded on a task or DB project."""
+    if task_id in tasks:
+        t = tasks[task_id]
+        params = t.get('params') or {}
+        lang = t.get('output_language') or t.get('target_lang') or params.get('output_language') or params.get('target_lang')
+        if lang:
+            return str(lang).strip()
+    if user_uid and task_id:
+        project = db.get_project(task_id, user_uid=user_uid)
+        if project:
+            meta = project.get('meta') or {}
+            lang = meta.get('output_language') or project.get('target_lang') or meta.get('target_lang')
+            if lang:
+                return str(lang).strip()
+    return fallback
+
+
+def _prepare_normalized_download_copy(filepath: Path, target_lang: str, work_dir: Path = None):
+    """
+    Create a temporary normalized copy for Traditional Chinese EPUB/TXT downloads
+    without mutating original saved files. Returns (path_to_send, owned_tmp_dir_or_None).
+    """
+    from language.traditional_converter import normalize_output_language
+    from quality.batch_replacement import normalize_file_default_traditional_rules
+
+    if normalize_output_language(target_lang) == 'simplified':
+        return filepath, None
+    ext = filepath.suffix.lower()
+    if ext not in ('.epub', '.txt'):
+        return filepath, None
+
+    owned_dir = None
+    target_dir = work_dir
+    if target_dir is None:
+        owned_dir = Path(tempfile.mkdtemp(prefix='ktale_dl_norm_'))
+        target_dir = owned_dir
+
+    tmp_copy = target_dir / f"norm_{len(list(target_dir.iterdir())):03d}{ext}"
+    shutil.copy2(str(filepath), str(tmp_copy))
+    try:
+        changed = normalize_file_default_traditional_rules(str(tmp_copy), target_lang=target_lang)
+    except Exception:
+        changed = False
+    if changed:
+        return tmp_copy, owned_dir
+    try:
+        tmp_copy.unlink(missing_ok=True)
+    except OSError:
+        pass
+    if owned_dir is not None:
+        shutil.rmtree(owned_dir, ignore_errors=True)
+    return filepath, None
+
+
 @projects_bp.route('/api/download-result/<task_id>', methods=['GET'])
 def download_result(task_id):
     """Download the translated result file by task_id or project_id"""
@@ -187,11 +242,19 @@ def download_result(task_id):
     if not _is_safe_download_path(filepath) or not filepath.exists():
         return jsonify({'status': 'error', 'error': '文件不存在'}), 404
 
-    return send_file(
-        str(filepath),
+    target_lang = _resolve_task_target_lang(task_id, user_uid=user_uid)
+    send_path, owned_norm_dir = _prepare_normalized_download_copy(filepath, target_lang)
+    resp = send_file(
+        str(send_path),
         as_attachment=True,
         download_name=_build_zh_download_filename(source_name or filepath.name, filepath),
     )
+    if owned_norm_dir is not None:
+        @after_this_request
+        def _cleanup_dl_norm(response):
+            shutil.rmtree(owned_norm_dir, ignore_errors=True)
+            return response
+    return resp
 
 
 def _locate_downloadable_result(task_id: str, user_uid):
@@ -289,18 +352,22 @@ def download_batch_zip():
             arc_name = f"{stem} ({used_arc_names[dl_name]}){zh_tag}{p_name.suffix}"
         else:
             used_arc_names[arc_name] = 1
-        resolved_items.append((filepath, arc_name))
+        resolved_items.append((tid, filepath, arc_name))
 
     if not resolved_items:
         return jsonify({'status': 'error', 'error': '找不到可下載的翻譯文件'}), 404
 
+    tmp_norm_dir = Path(tempfile.mkdtemp(prefix='ktale_zip_norm_'))
     fd, tmp_zip_path = tempfile.mkstemp(suffix='.zip')
     os.close(fd)
     try:
         with zipfile.ZipFile(tmp_zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-            for filepath, arc_name in resolved_items:
-                zf.write(str(filepath), arcname=arc_name)
+            for tid, filepath, arc_name in resolved_items:
+                tlang = _resolve_task_target_lang(tid, user_uid=user_uid)
+                norm_path, _ = _prepare_normalized_download_copy(filepath, tlang, work_dir=tmp_norm_dir)
+                zf.write(str(norm_path), arcname=arc_name)
     except Exception as exc:
+        shutil.rmtree(tmp_norm_dir, ignore_errors=True)
         if os.path.exists(tmp_zip_path):
             try:
                 os.remove(tmp_zip_path)
@@ -310,6 +377,7 @@ def download_batch_zip():
 
     @after_this_request
     def _cleanup_tmp_zip(response):
+        shutil.rmtree(tmp_norm_dir, ignore_errors=True)
         try:
             if os.path.exists(tmp_zip_path):
                 os.remove(tmp_zip_path)
@@ -323,7 +391,7 @@ def download_batch_zip():
         if cand_title:
             cand_title = re.sub(r'\s*[\(（]\s*1\s*[～~\-]\s*\d+\s*卷\s*[\)）]$', '', cand_title).strip() or cand_title
         else:
-            first_arc = resolved_items[0][1]
+            first_arc = resolved_items[0][2]
             stem = Path(first_arc).stem
             if stem.lower().endswith('.zh'):
                 stem = stem[:-3]
@@ -1134,6 +1202,18 @@ def api_merge_epub():
             cover_filename=cover_filename,
             strip_fonts=strip_fonts,
         )
+        from language.traditional_converter import normalize_output_language
+        from quality.batch_replacement import normalize_file_default_traditional_rules
+
+        merge_target_lang = output_language
+        first_proj_id = next(
+            (s.get('id') for s in items_spec if isinstance(s, dict) and s.get('type') == 'project' and s.get('id')),
+            None,
+        )
+        if first_proj_id and not request.values.get('output_language') and not (request.is_json and (request.get_json(silent=True) or {}).get('output_language')):
+            merge_target_lang = _resolve_task_target_lang(str(first_proj_id), user_uid=user_uid, fallback=merge_target_lang or 'zh-HK')
+        if normalize_output_language(merge_target_lang or 'zh-HK') != 'simplified':
+            normalize_file_default_traditional_rules(str(merged_out), target_lang=merge_target_lang or 'zh-HK')
         default_stem = f"{first_label}_合集" if first_label else "merged_book"
         dl_filename = build_merged_download_filename(
             raw_filename or effective_title or meta.get('title') or first_label,

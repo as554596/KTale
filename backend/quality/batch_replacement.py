@@ -18,7 +18,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import unquote
 
 from bs4 import BeautifulSoup, CData, Comment, Declaration, Doctype, NavigableString, ProcessingInstruction
@@ -596,6 +596,21 @@ def _atomic_write_bytes(path: str, data: bytes) -> None:
                 pass
 
 
+def _apply_transform_to_slots(
+    slots: List[Tuple[str, str]],
+    slot_transform: Callable[[str], str],
+) -> Tuple[List[str], int]:
+    """Transform each slot string cleanly and return (new_texts, changed_slot_count)."""
+    new_texts: List[str] = []
+    changed_count = 0
+    for _, raw_val in slots:
+        updated = slot_transform(raw_val) if raw_val else raw_val
+        if updated != raw_val:
+            changed_count += 1
+        new_texts.append(updated)
+    return new_texts, changed_count
+
+
 def replace_txt_file(
     file_path: str,
     rules: Sequence[ReplacementRule],
@@ -603,33 +618,44 @@ def replace_txt_file(
     dry_run: bool = False,
     capture_occurrences: bool = True,
     display_name: Optional[str] = None,
+    slot_transform: Optional[Callable[[str], str]] = None,
 ) -> FileReplacementResult:
-    """Apply rules to a TXT file (preserving original encoding / BOM)."""
+    """Apply rules (or a direct slot_transform) to a TXT file (preserving original encoding / BOM)."""
     fname = display_name or os.path.basename(file_path)
     text, encoding, has_bom = _read_text_preserving_encoding(file_path)
-    res = apply_rules(
-        text,
-        rules,
-        capture_occurrences=capture_occurrences,
-        file_name=fname,
-        location="TXT",
-    )
-    changed = (res.text != text) and res.replacement_count > 0
+    if slot_transform is not None:
+        new_text = slot_transform(text)
+        rep_count = 1 if new_text != text else 0
+        errs: List[str] = []
+        occs: List[ReplacementOccurrence] = []
+    else:
+        res = apply_rules(
+            text,
+            rules,
+            capture_occurrences=capture_occurrences,
+            file_name=fname,
+            location="TXT",
+        )
+        new_text = res.text
+        rep_count = res.replacement_count
+        errs = res.errors
+        occs = res.occurrences
+    changed = (new_text != text) and rep_count > 0
     if not dry_run and changed:
         out_enc = "utf-8-sig" if (has_bom and encoding.lower() in ("utf-8", "utf-8-sig")) else encoding
         try:
-            encoded = res.text.encode(out_enc)
+            encoded = new_text.encode(out_enc)
         except UnicodeEncodeError:
-            encoded = res.text.encode("utf-8-sig" if has_bom else "utf-8")
+            encoded = new_text.encode("utf-8-sig" if has_bom else "utf-8")
         _atomic_write_bytes(file_path, encoded)
 
     return FileReplacementResult(
         file_path=file_path,
         file_name=fname,
-        replacement_count=res.replacement_count,
+        replacement_count=rep_count,
         changed=changed,
-        errors=res.errors,
-        occurrences=res.occurrences,
+        errors=errs,
+        occurrences=occs,
     )
 
 
@@ -655,6 +681,7 @@ def _replace_xhtml_markup(
     file_name: str,
     internal_path: str,
     occ_counts: Dict[int, int],
+    slot_transform: Optional[Callable[[str], str]] = None,
 ) -> Tuple[str, int, List[ReplacementOccurrence], List[str], bool]:
     # Preserve exact leading XML declaration / DOCTYPE header untouched if present.
     header_match = re.match(
@@ -680,13 +707,17 @@ def _replace_xhtml_markup(
     if not nodes:
         return markup, 0, [], [], False
 
-    new_texts, count, occs, errors = _apply_rules_to_slots(
-        slots,
-        compiled,
-        capture_occurrences=capture_occurrences,
-        file_name=file_name,
-        occ_counts=occ_counts,
-    )
+    if slot_transform is not None:
+        new_texts, count = _apply_transform_to_slots(slots, slot_transform)
+        occs, errors = [], []
+    else:
+        new_texts, count, occs, errors = _apply_rules_to_slots(
+            slots,
+            compiled,
+            capture_occurrences=capture_occurrences,
+            file_name=file_name,
+            occ_counts=occ_counts,
+        )
     if count <= 0:
         return markup, 0, [], errors, False
 
@@ -710,6 +741,7 @@ def _replace_ncx_markup(
     file_name: str,
     internal_path: str,
     occ_counts: Dict[int, int],
+    slot_transform: Optional[Callable[[str], str]] = None,
 ) -> Tuple[str, int, List[ReplacementOccurrence], List[str], bool]:
     slots: List[Tuple[str, str]] = []
     matches = list(_NCX_TEXT_RE.finditer(markup))
@@ -720,13 +752,17 @@ def _replace_ncx_markup(
     if not slots:
         return markup, 0, [], [], False
 
-    new_texts, count, occs, errors = _apply_rules_to_slots(
-        slots,
-        compiled,
-        capture_occurrences=capture_occurrences,
-        file_name=file_name,
-        occ_counts=occ_counts,
-    )
+    if slot_transform is not None:
+        new_texts, count = _apply_transform_to_slots(slots, slot_transform)
+        occs, errors = [], []
+    else:
+        new_texts, count, occs, errors = _apply_rules_to_slots(
+            slots,
+            compiled,
+            capture_occurrences=capture_occurrences,
+            file_name=file_name,
+            occ_counts=occ_counts,
+        )
     if count <= 0:
         return markup, 0, [], errors, False
 
@@ -826,22 +862,27 @@ def replace_epub_file(
     dry_run: bool = False,
     capture_occurrences: bool = True,
     display_name: Optional[str] = None,
+    slot_transform: Optional[Callable[[str], str]] = None,
+    member_gate: Optional[Callable[[str], bool]] = None,
 ) -> FileReplacementResult:
     """
     Apply replacement rules sequentially across an EPUB's text slots without damaging
     CSS, inline HTML/ruby tags, whitespace, XML declarations, DOCTYPE, or archive packaging.
     """
     fname = display_name or os.path.basename(file_path)
-    compiled, errors = _prepare_rules(rules)
-    if not compiled:
-        return FileReplacementResult(
-            file_path=file_path,
-            file_name=fname,
-            replacement_count=0,
-            changed=False,
-            errors=errors,
-            occurrences=[],
-        )
+    compiled: List[Tuple[int, ReplacementRule, re.Pattern[str]]] = []
+    errors: List[str] = []
+    if slot_transform is None:
+        compiled, errors = _prepare_rules(rules)
+        if not compiled:
+            return FileReplacementResult(
+                file_path=file_path,
+                file_name=fname,
+                replacement_count=0,
+                changed=False,
+                errors=errors,
+                occurrences=[],
+            )
 
     occ_counts: Dict[int, int] = {}
     all_occurrences: List[ReplacementOccurrence] = []
@@ -854,6 +895,8 @@ def replace_epub_file(
         for member in xhtml_targets:
             raw = zf.read(member)
             text = raw.decode("utf-8", errors="replace")
+            if member_gate is not None and not member_gate(text):
+                continue
             new_text, c, occs, errs, changed = _replace_xhtml_markup(
                 text,
                 compiled,
@@ -861,6 +904,7 @@ def replace_epub_file(
                 file_name=fname,
                 internal_path=member,
                 occ_counts=occ_counts,
+                slot_transform=slot_transform,
             )
             total_count += c
             all_occurrences.extend(occs)
@@ -873,6 +917,8 @@ def replace_epub_file(
         for member in ncx_targets:
             raw = zf.read(member)
             text = raw.decode("utf-8", errors="replace")
+            if member_gate is not None and not member_gate(text):
+                continue
             new_text, c, occs, errs, changed = _replace_ncx_markup(
                 text,
                 compiled,
@@ -880,6 +926,7 @@ def replace_epub_file(
                 file_name=fname,
                 internal_path=member,
                 occ_counts=occ_counts,
+                slot_transform=slot_transform,
             )
             total_count += c
             all_occurrences.extend(occs)
@@ -938,6 +985,61 @@ def replace_epub_file(
         errors=errors,
         occurrences=all_occurrences,
     )
+
+
+_CJK_IDEOGRAPH_RE = re.compile(r"[\u4e00-\u9fff]")
+_HANGUL_CHAR_RE = re.compile(r"[\uac00-\ud7af]")
+
+
+def _looks_like_chinese_content(raw_markup_or_text: str) -> bool:
+    """Return True only when text contains Chinese characters and is not predominantly Hangul."""
+    zh_count = len(_CJK_IDEOGRAPH_RE.findall(raw_markup_or_text or ""))
+    if zh_count == 0:
+        return False
+    ko_count = len(_HANGUL_CHAR_RE.findall(raw_markup_or_text or ""))
+    return zh_count >= ko_count
+
+
+def normalize_file_default_traditional_rules(
+    file_path: str,
+    target_lang: str = "zh-HK",
+    *,
+    dry_run: bool = False,
+) -> bool:
+    """
+    Apply default Traditional Chinese symbol normalization in-place on an EPUB/TXT file.
+    Skips non-Chinese chapters/files cleanly and returns True if any changes were written.
+    """
+    from language.traditional_converter import apply_default_traditional_rules, normalize_output_language
+
+    if normalize_output_language(target_lang) == "simplified":
+        return False
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext not in (".epub", ".txt") or not os.path.exists(file_path):
+        return False
+
+    def _transform(val: str) -> str:
+        return apply_default_traditional_rules(val, target_lang=target_lang)
+
+    if ext == ".epub":
+        res = replace_epub_file(
+            file_path,
+            (),
+            dry_run=dry_run,
+            capture_occurrences=False,
+            slot_transform=_transform,
+            member_gate=_looks_like_chinese_content,
+        )
+        return bool(res.changed)
+
+    res = replace_txt_file(
+        file_path,
+        (),
+        dry_run=dry_run,
+        capture_occurrences=False,
+        slot_transform=lambda txt: _transform(txt) if _looks_like_chinese_content(txt) else txt,
+    )
+    return bool(res.changed)
 
 
 def replace_file(

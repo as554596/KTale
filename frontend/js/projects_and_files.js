@@ -1041,7 +1041,8 @@ function renderSavedProjects() {
                             ? `<button class="btn btn-primary btn-sm" onclick="event.stopPropagation(); openProjectForExtraction('${pid}')">前往 02 術語提取</button>`
                             : `${p.status !== 'completed' ? `<button class="btn btn-primary btn-sm" onclick="event.stopPropagation(); resumeProject('${pid}')">繼續翻譯</button>` : ''}
                                <button class="btn btn-secondary btn-sm" onclick="event.stopPropagation(); openProjectForExtraction('${pid}')">前往 02 術語提取</button>
-                               ${p.status === 'completed' ? `<button class="btn btn-secondary btn-sm" onclick="event.stopPropagation(); openProjectQuality('${pid}')">校對</button>` : ''}`
+                               ${p.status === 'completed' ? `<button class="btn btn-secondary btn-sm" onclick="event.stopPropagation(); openProjectQuality('${pid}')">校對</button>` : ''}
+                               <button class="btn btn-secondary btn-sm" onclick="event.stopPropagation(); openProjectInAssistant('${pid}')">AI 閱讀助手</button>`
                         }
                         <button class="btn btn-danger-outline btn-sm" onclick="event.stopPropagation(); deleteSavedProject('${pid}')">刪除</button>
                     </div>
@@ -1120,6 +1121,7 @@ function renderSavedProjects() {
                             : `${p.status !== 'completed' ? `<button class="btn btn-primary btn-sm" onclick="resumeProject('${pid}')">繼續翻譯</button>` : ''}
                                <button class="btn btn-secondary btn-sm" onclick="openProjectForExtraction('${pid}')">前往 02 術語提取</button>
                                ${p.status === 'completed' ? `<button class="btn btn-secondary btn-sm" onclick="openProjectQuality('${pid}')">漏翻校對</button>` : ''}
+                               <button class="btn btn-secondary btn-sm" onclick="openProjectInAssistant('${pid}')">AI 閱讀助手</button>
                                ${meta.result_file ? `<button class="btn btn-secondary btn-sm" onclick="downloadProjectResult('${pid}')">下載</button>` : ''}`
                         }
                         <button class="btn btn-danger-outline btn-sm" onclick="deleteSavedProject('${pid}')">刪除</button>
