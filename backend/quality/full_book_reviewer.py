@@ -268,7 +268,7 @@ def survey_book_cast(
         '你是小說全書校對的前置人物普查員（第一階段）。請根據均勻抽樣段落與高頻術語：\n'
         '1. 列出主要人物與常見配角（name 譯名、src 原文名、aliases 固定別名）。\n'
         '2. 將換個場景或說話人可能指不同人的臨場稱呼（如老師、閣下、兄長、先生、大人）單獨放進 addresses，勿當成固定姓名。\n'
-        '3. 整理全書敘事人稱與視角（narration）。\n'
+        '3. 整理全書敘事人稱與視角（narration，明確標註為第一人稱「我」或第三人稱「他／她」），供後續校對抓出旁白人稱突變（如第三人稱誤譯為「我」）。\n'
         '4. 列出最多 20 個原文/譯文中能直接判斷人物性別或親屬關係的檢索線索詞（clues，如 그녀/그/小姐/皇子/姊姊）。\n'
         '只輸出合法 JSON：\n'
         '{\n'
@@ -757,6 +757,12 @@ def run_full_book_review_agent(
         custom_parts.append(f'【使用者本次校對重點要求】\n{str(focus).strip()}')
     if allowed_issues:
         custom_parts.append(f'【本次只報告這些問題類型】{", ".join(sorted(allowed_issues))}')
+    if not allowed_issues or 'pronoun' in allowed_issues:
+        custom_parts.append(
+            '【旁白人稱與指代必查項目】請結合前後文敘事視角檢查：非對話引號內的旁白是否出現人稱突變'
+            '（例如第三人稱敘事把韓文 자신／자기／제／저 誤譯成「我」，或書面「당신」誤譯成「你」），'
+            '若有請以 issue="pronoun" 提出修正為「他／她／自己」。'
+        )
     custom_brief = '\n\n'.join(custom_parts)
 
     existing_seg_keys = {s.get('segment_id') for s in suggestions if s.get('segment_id')}

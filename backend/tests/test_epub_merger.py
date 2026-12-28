@@ -1498,6 +1498,10 @@ def test_save_epub_project_meta_updates_title_author_cover_on_series(client, tmp
             "project_ids": json.dumps([p1["id"], p2["id"]]),
             "title": "兔湯 토끼탕",
             "author": "tokki 新筆名",
+            "chapters_titles": json.dumps([
+                {"source_href": "OEBPS/Text/ch_001.xhtml", "title": "第1話 新標題", "source_project_id": p1["id"]},
+                {"source_href": "OEBPS/Text/ch_001.xhtml", "title": "第2話 新標題", "source_project_id": p2["id"]},
+            ]),
             "cover": (io.BytesIO(png_bytes), "new_cover.png"),
         },
         content_type="multipart/form-data",
@@ -1517,13 +1521,15 @@ def test_save_epub_project_meta_updates_title_author_cover_on_series(client, tmp
     assert u1["meta"]["author"] == "tokki 新筆名"
     assert Path(u1["meta"]["cover_path"]).exists()
 
-    # Rebuilt EPUBs reflect updated OPF title, author, and PNG cover
+    # Rebuilt EPUBs reflect updated OPF title, author, PNG cover, and chapter TOC titles in-place
     insp1 = inspect_chapters_from_file(ep1)
     assert insp1["title"] == "兔湯 토끼탕"
     assert insp1["author"] == "tokki 新筆名"
     assert insp1["has_cover"] is True
-    with zipfile.ZipFile(ep1, "r") as z1:
+    assert insp1["chapters"][0]["title"] == "第1話 新標題"
+    with zipfile.ZipFile(ep1, "r") as z1, zipfile.ZipFile(ep2, "r") as z2:
         assert "OEBPS/Images/cover.png" in z1.namelist()
+        assert "第2話 新標題" in z2.read("OEBPS/nav.xhtml").decode("utf-8")
 
 
 

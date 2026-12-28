@@ -2123,32 +2123,55 @@ def _resolve_cover_payload(
     return cover_bytes, cover_filename, explicit
 
 
+def _schedule_toc_quality_rescan(target_pids: list, user_uid: Optional[str]) -> None:
+    """Rescan project quality reports in the background after EPUB TOC/meta edits (synchronous under TESTING)."""
+    if not target_pids or not user_uid:
+        return
+    try:
+        from flask import current_app
+        from routes.quality_bp import _authorize_and_locate_report, _rescan_task_report
+    except Exception:
+        return
+
+    def _run():
+        for pid in target_pids:
+            try:
+                ctx, _ = _authorize_and_locate_report(pid, user_uid=user_uid, flask_response=False)
+                if ctx:
+                    _rescan_task_report(ctx, pid)
+            except Exception:
+                pass
+
+    if current_app.config.get('TESTING'):
+        _run()
+    else:
+        import threading
+        threading.Thread(target=_run, daemon=True).start()
+
+
 @projects_bp.route('/api/epub/save-project-meta', methods=['POST'])
 def api_save_epub_project_meta():
-    """Save edited book title, author, and cover back to saved single/series projects without needing full chapter upload."""
-    from epub.epub_builder import inspect_chapters_from_file, rebuild_epub_chapters
-    from language.traditional_converter import normalize_output_language, resolve_post_replace_config
-    from quality.batch_replacement import normalize_file_default_traditional_rules
+    """Save edited book title, author, cover, and optional chapter TOC titles in-place (instant, zero full-book rebuild)."""
+    from epub.toc_unifier import rewrite_epub_toc_and_title_inplace
 
     if not g.current_user:
         return jsonify({'status': 'error', 'error': '請先登入以儲存變更回原專案'}), 401
     user_uid = g.current_user['uid']
-    tmp_dir = Path(tempfile.mkdtemp(prefix='ktale_meta_save_'))
     try:
+        chapters_titles = []
         if request.is_json:
             body = request.get_json(silent=True) or {}
             title = str(body.get('title') or '').strip()
             author = body.get('author')
-            language = str(body.get('language') or 'zh-TW').strip()
             project_id = str(body.get('project_id') or '').strip()
             raw_project_ids = body.get('project_ids') or []
             cover_url = str(body.get('cover_url') or '').strip()
             cover_palette = str(body.get('cover_palette') or '').strip()
+            chapters_titles = body.get('chapters_titles') or []
             cover_file = None
         else:
             title = str(request.form.get('title') or '').strip()
             author = request.form.get('author')
-            language = str(request.form.get('language') or 'zh-TW').strip()
             project_id = str(request.form.get('project_id') or '').strip()
             raw_pids_str = request.form.get('project_ids') or ''
             raw_project_ids = []
@@ -2159,6 +2182,14 @@ def api_save_epub_project_meta():
                         raw_project_ids = parsed_pids
                 except ValueError:
                     raw_project_ids = [s.strip() for s in raw_pids_str.split(',') if s.strip()]
+            raw_ct = request.form.get('chapters_titles') or ''
+            if raw_ct:
+                try:
+                    parsed_ct = json.loads(raw_ct)
+                    if isinstance(parsed_ct, list):
+                        chapters_titles = parsed_ct
+                except ValueError:
+                    chapters_titles = []
             cover_url = str(request.form.get('cover_url') or '').strip()
             cover_palette = str(request.form.get('cover_palette') or '').strip()
             cover_file = request.files.get('cover')
@@ -2180,7 +2211,6 @@ def api_save_epub_project_meta():
         cover_bytes, cover_filename, explicit_cover = _resolve_cover_payload(
             cover_file, cover_url, primary_pid, user_uid
         )
-        effective_palette = cover_palette or 'pine'
         _persist_project_book_meta(
             target_project_ids,
             user_uid,
@@ -2193,46 +2223,49 @@ def api_save_epub_project_meta():
             has_explicit_cover=explicit_cover or bool(cover_palette),
         )
 
-        try:
-            from routes.quality_bp import _authorize_and_locate_report, _rescan_task_report
-        except Exception:
-            _authorize_and_locate_report = None
-            _rescan_task_report = None
-        pr_cfg = resolve_post_replace_config(user_uid=user_uid)
+        # Group optional chapter title edits by target project_id
+        by_pid_titles: Dict[str, List[Dict[str, Any]]] = {pid: [] for pid in target_project_ids}
+        fallback_pid = target_project_ids[-1]
+        if isinstance(chapters_titles, list):
+            for entry in chapters_titles:
+                if not isinstance(entry, dict):
+                    continue
+                spid = str(entry.get('source_project_id') or '').strip()
+                dest_pid = spid if spid in by_pid_titles else fallback_pid
+                by_pid_titles[dest_pid].append(entry)
 
         updated_epubs = 0
-        for idx, pid in enumerate(target_project_ids, start=1):
+        rescan_pids = []
+        for pid in target_project_ids:
             proj = db.get_project(pid, user_uid=user_uid) or {}
             pmeta = proj.get('meta') or {}
             res_path = pmeta.get('result_file') or ''
-            if res_path and str(res_path).lower().endswith('.epub') and os.path.exists(res_path):
-                info = inspect_chapters_from_file(res_path, fallback_title=title or Path(res_path).stem)
-                vol_chs = info.get('chapters') or []
-                if vol_chs:
-                    vol_out = tmp_dir / f'meta_{idx:03d}.epub'
-                    rebuild_epub_chapters(
-                        vol_chs,
-                        vol_out,
-                        source_epub_path=Path(res_path),
-                        title=title or None,
-                        author=(str(author).strip() if author is not None else None),
-                        language=language or 'zh-TW',
-                        cover_bytes=cover_bytes,
-                        cover_filename=cover_filename,
-                        cover_palette=effective_palette,
-                    )
-                    vol_lang = _resolve_task_target_lang(pid, user_uid=user_uid)
-                    if pr_cfg is not None or normalize_output_language(vol_lang) != 'simplified':
-                        normalize_file_default_traditional_rules(str(vol_out), target_lang=vol_lang, post_replace_config=pr_cfg)
-                    shutil.copy2(str(vol_out), res_path)
-                    updated_epubs += 1
-                    if _authorize_and_locate_report and _rescan_task_report:
-                        try:
-                            ctx, _ = _authorize_and_locate_report(pid, user_uid=user_uid, flask_response=False)
-                            if ctx:
-                                _rescan_task_report(ctx, pid)
-                        except Exception:
-                            pass
+            if res_path and str(res_path).lower().endswith('.epub') and os.path.exists(res_path) and zipfile.is_zipfile(res_path):
+                vol_entries = by_pid_titles.get(pid) or []
+                href_map = {
+                    str(ch.get('source_href') or '').lstrip('./'): str(ch.get('title') or '').strip()
+                    for ch in vol_entries
+                    if ch.get('source_href') and str(ch.get('title') or '').strip()
+                }
+                ordered_titles = [
+                    str(ch.get('title') or '').strip()
+                    for ch in vol_entries
+                    if str(ch.get('title') or '').strip()
+                ]
+                rewrite_epub_toc_and_title_inplace(
+                    res_path,
+                    new_book_title=title or None,
+                    new_author=(str(author).strip() if author is not None else None),
+                    cover_bytes=(cover_bytes if explicit_cover else None),
+                    cover_filename=(cover_filename if explicit_cover else None),
+                    chapter_title_by_href=href_map or None,
+                    chapter_titles_ordered=ordered_titles or None,
+                )
+                updated_epubs += 1
+                rescan_pids.append(pid)
+
+        if rescan_pids:
+            _schedule_toc_quality_rescan(rescan_pids, user_uid)
 
         return jsonify({
             'status': 'success',
@@ -2248,8 +2281,6 @@ def api_save_epub_project_meta():
         return jsonify({'status': 'error', 'error': str(exc)}), 400
     except Exception as exc:
         return jsonify({'status': 'error', 'error': f'儲存專案設定失敗: {exc}'}), 500
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 @projects_bp.route('/api/epub/rebuild-chapters', methods=['POST'])
@@ -2398,13 +2429,7 @@ def api_rebuild_epub_chapters():
                         shutil.copy2(str(out_epub), str(dest_res))
                         db.update_project(pid_only, user_uid=user_uid, meta={'result_file': str(dest_res)})
                     saved_count = 1
-                    if _authorize_and_locate_report and _rescan_task_report:
-                        try:
-                            ctx, _ = _authorize_and_locate_report(pid_only, user_uid=user_uid, flask_response=False)
-                            if ctx:
-                                _rescan_task_report(ctx, pid_only)
-                        except Exception:
-                            pass
+                    _schedule_toc_quality_rescan([pid_only], user_uid)
             else:
                 chapters_by_pid = {pid: [] for pid in target_project_ids}
                 fallback_pid = target_project_ids[-1]
@@ -2415,6 +2440,7 @@ def api_rebuild_epub_chapters():
                     else:
                         chapters_by_pid[fallback_pid].append(ch)
 
+                rebuilt_pids = []
                 for vol_idx, vol_pid in enumerate(target_project_ids, start=1):
                     vol_chs = chapters_by_pid.get(vol_pid) or []
                     if not vol_chs or db.check_project_ownership(vol_pid, user_uid) != 'ok':
@@ -2450,13 +2476,9 @@ def api_rebuild_epub_chapters():
                         shutil.copy2(str(vol_out), str(dest_res))
                         db.update_project(vol_pid, user_uid=user_uid, meta={'result_file': str(dest_res)})
                     saved_count += 1
-                    if _authorize_and_locate_report and _rescan_task_report:
-                        try:
-                            ctx, _ = _authorize_and_locate_report(vol_pid, user_uid=user_uid, flask_response=False)
-                            if ctx:
-                                _rescan_task_report(ctx, vol_pid)
-                        except Exception:
-                            pass
+                    rebuilt_pids.append(vol_pid)
+                if rebuilt_pids:
+                    _schedule_toc_quality_rescan(rebuilt_pids, user_uid)
 
         if save_only:
             saved_title = title or meta.get('title') or 'edited_book'

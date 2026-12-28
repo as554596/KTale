@@ -1215,3 +1215,67 @@ def test_full_review_default_batch30_and_configurable_max_tokens(tmp_path, monke
     assert 8192 in seen_max_tokens
 
 
+def test_full_review_includes_narration_pronoun_drift_check_and_accepts_pronoun_fix(tmp_path, monkeypatch):
+    import quality.full_book_reviewer as fbr
+
+    test_db = str(tmp_path / 'ktale_pov_check.db')
+    db.init_db(test_db)
+    monkeypatch.setenv('DB_PATH', test_db)
+
+    uid = 'user-pov-1'
+    pid = 'pov-vol-1'
+    db.upsert_user(uid, email='pov@example.com')
+    db.create_project(uid, 'pov.txt', 'txt', project_id=pid)
+    db.upsert_chunk(
+        pid, 0, 0,
+        '이든은 자신에게 무릎을 꿇은 하위 신관들을 무시한 채 검사실을 나왔다.',
+        '伊登無視那些向我跪下的下級神官，徑自走出了檢查室。',
+        status='completed', user_uid=uid,
+    )
+    db.upsert_chunk(
+        pid, 0, 1,
+        '이어 그는 사제복 사이에 숨겨 두었던 목걸이를 꺼냈다.',
+        '接著，他取出了一條原本藏在祭司服之間的項鍊。',
+        status='completed', user_uid=uid,
+    )
+
+    seen_prompts = []
+
+    class _PovCompletions:
+        def create(self, **kwargs):
+            seen_prompts.append(kwargs.get('messages') or [])
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=(
+                    '{"id": "0", "old": "向我跪下的下級神官", "new": "向他跪下的下級神官", '
+                    '"issue": "pronoun", "reason": "第三人稱敘事中 자신 應譯為「他」或「自己」，非「我」"}'
+                )))],
+                usage=SimpleNamespace(total_tokens=45),
+            )
+
+    monkeypatch.setattr(
+        fbr,
+        '_build_openai_client',
+        lambda *a, **kw: SimpleNamespace(chat=SimpleNamespace(completions=_PovCompletions())),
+    )
+
+    snap = fbr.run_full_book_review_agent(
+        job_id='job-pov-1',
+        user_uid=uid,
+        project_ids=[pid],
+        api_key='sk-test',
+        base_url='https://api.deepseek.com',
+        model='deepseek-chat',
+        batch_size=30,
+        concurrency=1,
+    )
+    assert snap['status'] == 'completed'
+    assert len(seen_prompts) >= 1
+    sys_msg = seen_prompts[0][0]['content']
+    assert '자신' in sys_msg
+    assert '旁白人稱' in sys_msg
+    assert len(snap['suggestions']) == 1
+    sg = snap['suggestions'][0]
+    assert sg['issue'] == 'pronoun'
+    assert '向他跪下的下級神官' in sg['suggested_dst']
+
+

@@ -1144,7 +1144,8 @@ def _collect_toc_titles_map(zf: zipfile.ZipFile, opf_path: str, opf_root: ET.Ele
             nav_dir = os.path.dirname(entry).replace("\\", "/")
             for a in soup.select("nav a[href]"):
                 t = _clean_text(a.get_text(" ", strip=True))
-                target = _resolve_epub_href(nav_dir, a.get("href") or "")
+                raw_href = (a.get("href") or "").split("#", 1)[0]
+                target = _resolve_epub_href(nav_dir, raw_href)
                 if target and t and target not in titles:
                     titles[target] = t
 
@@ -1169,7 +1170,8 @@ def _collect_toc_titles_map(zf: zipfile.ZipFile, opf_path: str, opf_root: ET.Ele
                             content_el = child
                     if label_el is not None and content_el is not None:
                         t = _clean_text(label_el.text or "")
-                        src = _resolve_epub_href(ncx_dir, content_el.attrib.get("src") or "")
+                        raw_src = (content_el.attrib.get("src") or "").split("#", 1)[0]
+                        src = _resolve_epub_href(ncx_dir, raw_src)
                         if src and t and src not in titles:
                             titles[src] = t
             except Exception:

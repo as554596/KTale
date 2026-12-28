@@ -25,6 +25,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+from urllib.parse import unquote
 from bs4 import BeautifulSoup
 
 from epub.epub_merger import _find_archive_entry, _local_name, _resolve_epub_href
@@ -382,21 +383,34 @@ def rewrite_epub_toc_and_title_inplace(
     epub_path: Union[str, Path],
     *,
     new_book_title: Optional[str] = None,
+    new_author: Optional[str] = None,
+    cover_bytes: Optional[bytes] = None,
+    cover_filename: Optional[str] = None,
     chapter_title_by_href: Optional[Dict[str, str]] = None,
     chapter_titles_ordered: Optional[Sequence[str]] = None,
 ) -> int:
     """
-    Update `<dc:title>` in OPF plus titles in `toc.ncx` and `nav.xhtml` inside an existing EPUB,
-    leaving 100% of body XHTML, CSS, fonts, images, and `mimetype` `ZIP_STORED` untouched.
+    Update `<dc:title>`, `<dc:creator>`, cover image in OPF plus titles in `toc.ncx` and
+    `nav.xhtml` inside an existing EPUB, leaving 100% of body XHTML, CSS, fonts, and
+    `mimetype` `ZIP_STORED` untouched.
     """
     epub_p = Path(epub_path)
     if not epub_p.exists() or not zipfile.is_zipfile(epub_p):
         raise FileNotFoundError(f"EPUB 檔案不存在或格式無效: {epub_p}")
 
-    href_map = {str(k).lstrip("./"): str(v) for k, v in (chapter_title_by_href or {}).items() if str(v or "").strip()}
+    href_map: Dict[str, str] = {}
+    for k, v in (chapter_title_by_href or {}).items():
+        val = str(v or "").strip()
+        if not val:
+            continue
+        clean_k = str(k).split("#", 1)[0].lstrip("./")
+        if clean_k:
+            href_map[clean_k] = val
+            href_map[unquote(clean_k)] = val
     ordered_titles = [str(x or "").strip() for x in (chapter_titles_ordered or [])]
 
     replacements: Dict[str, bytes] = {}
+    skip_members: set = set()
     updates_made = 0
 
     with zipfile.ZipFile(epub_p, "r") as zin:
@@ -417,12 +431,24 @@ def rewrite_epub_toc_and_title_inplace(
 
         if opf_entry:
             opf_raw = zin.read(opf_entry).decode("utf-8", errors="replace")
+            opf_changed = False
             opf_root = ET.fromstring(opf_raw)
             opf_dir = os.path.dirname(opf_entry).replace("\\", "/")
 
+            cover_meta_id = ""
+            for elem in opf_root.iter():
+                ln = _local_name(elem.tag).lower()
+                if ln == "meta" and (elem.attrib.get("name") or "").lower() == "cover" and elem.attrib.get("content"):
+                    cover_meta_id = elem.attrib["content"]
+                    break
+
+            existing_cover_id = ""
+            existing_cover_href = ""
+            existing_cover_entry = ""
             for elem in opf_root.iter():
                 if _local_name(elem.tag).lower() != "item":
                     continue
+                iid = elem.attrib.get("id") or ""
                 href = elem.attrib.get("href") or ""
                 mtype = (elem.attrib.get("media-type") or "").lower()
                 props = (elem.attrib.get("properties") or "").split()
@@ -431,10 +457,13 @@ def rewrite_epub_toc_and_title_inplace(
                     nav_entry = _find_archive_entry(zin, resolved) or ""
                 if (mtype == "application/x-dtbncx+xml" or resolved.lower().endswith(".ncx")) and not ncx_entry:
                     ncx_entry = _find_archive_entry(zin, resolved) or ""
+                if not existing_cover_entry and (("cover-image" in props) or (cover_meta_id and iid == cover_meta_id)):
+                    existing_cover_id = iid
+                    existing_cover_href = href
+                    existing_cover_entry = _find_archive_entry(zin, resolved) or ""
 
             if new_book_title and str(new_book_title).strip():
                 title_val = str(new_book_title).strip()
-                # Preserve original XML namespaces by targeting <dc:title ...>...</dc:title>
                 escaped_title = (
                     title_val.replace("&", "&amp;")
                     .replace("<", "&lt;")
@@ -448,8 +477,104 @@ def rewrite_epub_toc_and_title_inplace(
                     flags=re.DOTALL | re.IGNORECASE,
                 )
                 if n_subs and new_opf != opf_raw:
-                    replacements[opf_entry] = new_opf.encode("utf-8")
+                    opf_raw = new_opf
+                    opf_changed = True
                     updates_made += 1
+
+            if new_author is not None:
+                author_val = str(new_author or "").strip()
+                escaped_author = (
+                    author_val.replace("&", "&amp;")
+                    .replace("<", "&lt;")
+                    .replace(">", "&gt;")
+                )
+                new_opf, n_subs = re.subn(
+                    r"(<(?:dc:)?creator\b[^>]*>)(.*?)(</(?:dc:)?creator>)",
+                    lambda m: f"{m.group(1)}{escaped_author}{m.group(3)}",
+                    opf_raw,
+                    count=1,
+                    flags=re.DOTALL | re.IGNORECASE,
+                )
+                if n_subs and new_opf != opf_raw:
+                    opf_raw = new_opf
+                    opf_changed = True
+                    updates_made += 1
+                elif not n_subs and author_val:
+                    new_opf, n_ins = re.subn(
+                        r"(</(?:opf:)?metadata>)",
+                        lambda m: f"  <dc:creator>{escaped_author}</dc:creator>\n{m.group(1)}",
+                        opf_raw,
+                        count=1,
+                        flags=re.IGNORECASE,
+                    )
+                    if n_ins:
+                        opf_raw = new_opf
+                        opf_changed = True
+                        updates_made += 1
+
+            if cover_bytes:
+                ext_mime_map = {
+                    ".jpg": "image/jpeg",
+                    ".jpeg": "image/jpeg",
+                    ".png": "image/png",
+                    ".gif": "image/gif",
+                    ".webp": "image/webp",
+                    ".svg": "image/svg+xml",
+                }
+                cext = Path(cover_filename or "cover.jpg").suffix.lower()
+                if cext not in ext_mime_map:
+                    cext = ".jpg"
+                cmime = ext_mime_map[cext]
+                cov_rel = f"Images/cover{cext}"
+                cov_zip = f"{opf_dir}/{cov_rel}".lstrip("/")
+
+                if existing_cover_entry and existing_cover_entry != cov_zip:
+                    skip_members.add(existing_cover_entry)
+                replacements[cov_zip] = cover_bytes
+                updates_made += 1
+
+                if existing_cover_id:
+                    def _replace_cover_item(m):
+                        tag = m.group(0)
+                        if not re.search(rf'\bid=["\']{re.escape(existing_cover_id)}["\']', tag):
+                            return tag
+                        return f'<item id="{existing_cover_id}" href="{cov_rel}" media-type="{cmime}" properties="cover-image"/>'
+                    new_opf, n_item = re.subn(r"<item\b[^>]*/?>", _replace_cover_item, opf_raw)
+                    if n_item and new_opf != opf_raw:
+                        opf_raw = new_opf
+                        opf_changed = True
+                else:
+                    if not cover_meta_id:
+                        opf_raw, _ = re.subn(
+                            r"(</(?:opf:)?metadata>)",
+                            lambda m: f'  <meta name="cover" content="cover_img"/>\n{m.group(1)}',
+                            opf_raw,
+                            count=1,
+                            flags=re.IGNORECASE,
+                        )
+                    opf_raw, n_man = re.subn(
+                        r"(</(?:opf:)?manifest>)",
+                        lambda m: f'  <item id="cover_img" href="{cov_rel}" media-type="{cmime}" properties="cover-image"/>\n{m.group(1)}',
+                        opf_raw,
+                        count=1,
+                        flags=re.IGNORECASE,
+                    )
+                    if n_man:
+                        opf_changed = True
+
+                # Update cover.xhtml image reference if an existing cover page pointed to the old href
+                if existing_cover_href and existing_cover_href != cov_rel:
+                    old_base = posixpath.basename(existing_cover_href)
+                    new_base = posixpath.basename(cov_rel)
+                    if old_base and new_base and old_base != new_base:
+                        for cname in names:
+                            if cname.lower().endswith(("cover.xhtml", "cover.html")):
+                                craw = zin.read(cname).decode("utf-8", errors="replace")
+                                if old_base in craw:
+                                    replacements[cname] = craw.replace(old_base, new_base).encode("utf-8")
+
+            if opf_changed:
+                replacements[opf_entry] = opf_raw.encode("utf-8")
 
         if not ncx_entry:
             ncx_entry = next((n for n in names if n.lower().endswith(".ncx")), "")
@@ -460,21 +585,57 @@ def rewrite_epub_toc_and_title_inplace(
             soup = BeautifulSoup(ncx_raw, "xml")
             ncx_changed = False
             np_idx = 0
+            matched_ncx_hrefs = set()
+            max_play_order = 0
             for np in soup.find_all("navPoint"):
+                try:
+                    po = int(np.get("playOrder") or 0)
+                    if po > max_play_order:
+                        max_play_order = po
+                except (TypeError, ValueError):
+                    pass
                 nav_label = np.find("navLabel")
                 text_el = nav_label.find("text") if nav_label else None
                 content_el = np.find("content")
                 if not text_el:
                     continue
                 target_title = ""
+                resolved_src = ""
                 if content_el and content_el.get("src"):
-                    resolved_src = _resolve_epub_href(ncx_dir, content_el["src"].split("#", 1)[0])
-                    target_title = href_map.get(resolved_src.lstrip("./"), "")
+                    resolved_src = _resolve_epub_href(ncx_dir, content_el["src"].split("#", 1)[0]).lstrip("./")
+                    target_title = href_map.get(resolved_src) or href_map.get(unquote(resolved_src), "")
+                    if target_title:
+                        matched_ncx_hrefs.add(resolved_src)
+                        matched_ncx_hrefs.add(unquote(resolved_src))
                 if not target_title and np_idx < len(ordered_titles):
                     target_title = ordered_titles[np_idx]
                 np_idx += 1
                 if target_title and (text_el.string or "") != target_title:
                     text_el.string = target_title
+                    ncx_changed = True
+                    updates_made += 1
+            # Append any chapter from chapter_title_by_href that was absent from toc.ncx
+            nav_map = soup.find("navMap")
+            if nav_map and chapter_title_by_href:
+                for raw_h, raw_t in chapter_title_by_href.items():
+                    clean_h = str(raw_h or "").split("#", 1)[0].lstrip("./")
+                    clean_t = str(raw_t or "").strip()
+                    if not clean_h or not clean_t:
+                        continue
+                    if clean_h in matched_ncx_hrefs or unquote(clean_h) in matched_ncx_hrefs:
+                        continue
+                    max_play_order += 1
+                    rel_src = posixpath.relpath(clean_h, ncx_dir or ".") if ncx_dir else clean_h
+                    np_tag = soup.new_tag("navPoint", id=f"navPoint-{max_play_order}", playOrder=str(max_play_order))
+                    nl_tag = soup.new_tag("navLabel")
+                    tx_tag = soup.new_tag("text")
+                    tx_tag.string = clean_t
+                    nl_tag.append(tx_tag)
+                    ct_tag = soup.new_tag("content", src=rel_src)
+                    np_tag.append(nl_tag)
+                    np_tag.append(ct_tag)
+                    nav_map.append(np_tag)
+                    matched_ncx_hrefs.add(clean_h)
                     ncx_changed = True
                     updates_made += 1
             if ncx_changed:
@@ -494,17 +655,40 @@ def rewrite_epub_toc_and_title_inplace(
             if nav_el is None:
                 nav_el = soup.find("nav") or soup
             a_idx = 0
+            matched_nav_hrefs = set()
             for a_tag in nav_el.find_all("a"):
                 href_raw = (a_tag.get("href") or "").split("#", 1)[0]
                 target_title = ""
                 if href_raw:
-                    resolved_href = _resolve_epub_href(nav_dir, href_raw)
-                    target_title = href_map.get(resolved_href.lstrip("./"), "")
+                    resolved_href = _resolve_epub_href(nav_dir, href_raw).lstrip("./")
+                    target_title = href_map.get(resolved_href) or href_map.get(unquote(resolved_href), "")
+                    if target_title:
+                        matched_nav_hrefs.add(resolved_href)
+                        matched_nav_hrefs.add(unquote(resolved_href))
                 if not target_title and a_idx < len(ordered_titles):
                     target_title = ordered_titles[a_idx]
                 a_idx += 1
                 if target_title and a_tag.get_text(strip=True) != target_title:
                     a_tag.string = target_title
+                    nav_changed = True
+                    updates_made += 1
+            # Append any chapter from chapter_title_by_href that was absent from nav.xhtml
+            ol_el = nav_el.find("ol")
+            if ol_el and chapter_title_by_href:
+                for raw_h, raw_t in chapter_title_by_href.items():
+                    clean_h = str(raw_h or "").split("#", 1)[0].lstrip("./")
+                    clean_t = str(raw_t or "").strip()
+                    if not clean_h or not clean_t:
+                        continue
+                    if clean_h in matched_nav_hrefs or unquote(clean_h) in matched_nav_hrefs:
+                        continue
+                    rel_href = posixpath.relpath(clean_h, nav_dir or ".") if nav_dir else clean_h
+                    li_tag = soup.new_tag("li")
+                    a_new = soup.new_tag("a", href=rel_href)
+                    a_new.string = clean_t
+                    li_tag.append(a_new)
+                    ol_el.append(li_tag)
+                    matched_nav_hrefs.add(clean_h)
                     nav_changed = True
                     updates_made += 1
             if nav_changed:
@@ -523,7 +707,7 @@ def rewrite_epub_toc_and_title_inplace(
                             zout.writestr("mimetype", zin.read("mimetype"), compress_type=zipfile.ZIP_STORED)
                             break
                     for info in infos:
-                        if info.filename == "mimetype":
+                        if info.filename == "mimetype" or info.filename in skip_members:
                             continue
                         data = replacements.get(info.filename)
                         if data is None:
@@ -533,6 +717,9 @@ def rewrite_epub_toc_and_title_inplace(
                             zipfile.ZIP_DEFLATED if info.compress_type != zipfile.ZIP_STORED else zipfile.ZIP_STORED
                         )
                         zout.writestr(new_info, data)
+                    for extra_name, extra_bytes in replacements.items():
+                        if extra_name not in names and extra_name != "mimetype":
+                            zout.writestr(extra_name, extra_bytes, compress_type=zipfile.ZIP_DEFLATED)
                 tmp_zip_to_replace = tmp_zip
             except Exception:
                 if os.path.exists(tmp_zip):

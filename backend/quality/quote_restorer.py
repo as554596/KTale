@@ -403,7 +403,7 @@ def _align_ko_to_zh_indices(
     ko_ends = [_end_sig(p) for p in ko_paras]
     zh_ends = [_end_sig(p) for p in zh_paras]
 
-    band = min(max(14, abs(n - m) + 10), 80)
+    band = max(14, abs(n - m) + 10)
     scale = n / max(m, 1)
     inf = 1e9
     skip_cost = 0.55

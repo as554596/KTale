@@ -4614,6 +4614,7 @@ const _tocState = {
     localFile: null,
     chapters: [], // { uid, title, body_html, paragraphs, paragraph_count, preview, checked }
     chaptersDirty: false,
+    structureDirty: false,
     dragUid: null,
     busy: false,
 };
@@ -4748,6 +4749,8 @@ function onTocSourceProjectChanged() {
     _tocState.localFile = null;
     _tocState.chapters = [];
     _tocState.chaptersDirty = false;
+    _tocState.structureDirty = false;
+    _tocState.structureDirty = false;
     document.getElementById('tocChaptersCard')?.classList.add('hidden');
     _setTocEditorStatus('');
     _setTocTopStatus('');
@@ -4786,6 +4789,7 @@ function _applyInspectedChaptersToUI(data, titleOverride = '', preserveMeta = fa
         checked: false,
     }));
     _tocState.chaptersDirty = false;
+    _tocState.structureDirty = false;
     _tocState.onlyIssues = false;
     _tocState.tocAudit = data.toc_audit || null;
     if (!preserveMeta) {
@@ -5035,28 +5039,29 @@ async function saveTocCardToProject(downloadFile = false) {
         _tocState.sourceProjectId = projectIds[0];
     }
 
-    if (downloadFile) {
-        if (!_tocState.chapters.length) {
-            const ok = await loadProjectIntoTocEditor(true);
-            if (!ok || !_tocState.chapters.length) return;
-        }
-        return exportEditedTocEpub(true, true);
-    }
-
-    if (_tocState.chapters.length && _tocState.chaptersDirty) {
-        return exportEditedTocEpub(true, false);
+    if (_tocState.chapters.length && _tocState.structureDirty) {
+        return exportEditedTocEpub(true, downloadFile);
     }
 
     _tocState.busy = true;
     const title = document.getElementById('tocBookTitleInput')?.value.trim() || '書籍';
     const author = document.getElementById('tocBookAuthorInput')?.value.trim() || '';
-    _setTocTopStatus('正在儲存書名、作者與封面設定回原專案...', 'info');
+    _setTocTopStatus(downloadFile ? '正在快速儲存設定並準備下載 EPUB...' : '正在儲存書名、作者與封面設定回原專案...', 'info');
+    _setTocEditorStatus(downloadFile ? '正在快速儲存目錄與設定並準備下載...' : '正在快速更新目錄與中繼資料回原專案（不下載）...', 'info');
     try {
         const fd = new FormData();
         fd.append('title', title);
         fd.append('author', author);
         fd.append('project_ids', JSON.stringify(projectIds));
         if (_tocState.sourceProjectId) fd.append('project_id', _tocState.sourceProjectId);
+        if (_tocState.chapters.length && _tocState.chaptersDirty) {
+            const ct = _tocState.chapters.map(c => ({
+                source_href: c.source_href || '',
+                title: c.title,
+                source_project_id: c.source_project_id || '',
+            }));
+            fd.append('chapters_titles', JSON.stringify(ct));
+        }
         const cov = _coverState.toc || {};
         if (cov.file) fd.append('cover', cov.file, cov.file.name);
         else if (cov.url) fd.append('cover_url', cov.url);
@@ -5067,6 +5072,8 @@ async function saveTocCardToProject(downloadFile = false) {
         if (!resp.ok || data.status !== 'success') {
             throw new Error(data.error || '儲存失敗');
         }
+        _tocState.chaptersDirty = false;
+        _tocState.structureDirty = false;
         await loadSavedProjects();
         if (typeof renderAssistantScopePicker === 'function') renderAssistantScopePicker();
         const covStatusEl = document.getElementById('tocCoverStatus');
@@ -5075,6 +5082,31 @@ async function saveTocCardToProject(downloadFile = false) {
         }
         const nVols = Number(data.saved_count || projectIds.length || 1);
         const updatedEpubs = Number(data.updated_epubs || 0);
+
+        if (downloadFile) {
+            if (updatedEpubs >= projectIds.length) {
+                if (projectIds.length === 1) {
+                    await downloadProjectResult(projectIds[0]);
+                    _setTocTopStatus(`已儲存並開始下載「${title}」EPUB`, 'success');
+                    _setTocEditorStatus(`已儲存並開始下載「${title}」EPUB`, 'success');
+                    showToast(`已儲存並下載「${title}」`);
+                    return;
+                }
+                if (target && target.kind === 'series' && _quoteRestoreSeriesCanMerge(target.seriesId)) {
+                    await loadSeriesIntoEpubMerger(target.seriesId, true);
+                    _setTocTopStatus(`已儲存並合併下載「${title}」EPUB`, 'success');
+                    _setTocEditorStatus(`已儲存並合併下載「${title}」EPUB`, 'success');
+                    return;
+                }
+            }
+            _tocState.busy = false;
+            if (!_tocState.chapters.length) {
+                const ok = await loadProjectIntoTocEditor(true);
+                if (!ok || !_tocState.chapters.length) return;
+            }
+            return exportEditedTocEpub(false, true);
+        }
+
         const detail = updatedEpubs > 0
             ? `（已同步更新 ${updatedEpubs} 份 EPUB 檔案）`
             : `（已更新 ${nVols} 個專案設定，翻譯或匯出時將套用）`;
@@ -5083,6 +5115,7 @@ async function saveTocCardToProject(downloadFile = false) {
         showToast(`已儲存「${title}」至原專案`);
     } catch (e) {
         _setTocTopStatus(e.message || '儲存失敗', 'error');
+        _setTocEditorStatus(e.message || '儲存失敗', 'error');
         showToast('儲存失敗：' + e.message);
     } finally {
         _tocState.busy = false;
@@ -5115,6 +5148,7 @@ function clearTocEditor() {
     _tocState.localFile = null;
     _tocState.chapters = [];
     _tocState.chaptersDirty = false;
+    _tocState.structureDirty = false;
     const sel = document.getElementById('tocSourceProjectSelect');
     if (sel) sel.value = '';
     const titleEl = document.getElementById('tocBookTitleInput');
@@ -5222,6 +5256,7 @@ function moveTocChapter(uid, delta) {
     const [item] = _tocState.chapters.splice(idx, 1);
     _tocState.chapters.splice(next, 0, item);
     _tocState.chaptersDirty = true;
+    _tocState.structureDirty = true;
     _renderTocChapters();
 }
 
@@ -5241,6 +5276,7 @@ function _onTocDrop(event, targetUid) {
     const [moved] = _tocState.chapters.splice(sIdx, 1);
     _tocState.chapters.splice(tIdx, 0, moved);
     _tocState.chaptersDirty = true;
+    _tocState.structureDirty = true;
     _renderTocChapters();
 }
 
@@ -5251,6 +5287,7 @@ function deleteTocChapter(uid) {
     }
     _tocState.chapters = _tocState.chapters.filter(c => c.uid !== uid);
     _tocState.chaptersDirty = true;
+    _tocState.structureDirty = true;
     _renderTocChapters();
 }
 
@@ -5267,6 +5304,7 @@ function addBlankTocChapter() {
         checked: false,
     });
     _tocState.chaptersDirty = true;
+    _tocState.structureDirty = true;
     _renderTocChapters();
 }
 
@@ -5291,14 +5329,19 @@ function mergeSelectedTocChapters() {
     _tocState.chapters[indices[0]] = merged;
     _tocState.chapters = _tocState.chapters.filter((_c, idx) => !keepSet.has(idx));
     _tocState.chaptersDirty = true;
+    _tocState.structureDirty = true;
     _renderTocChapters();
     showToast(`已將 ${indices.length} 個章節合併為「${merged.title}」`);
 }
 
 async function exportEditedTocEpub(saveToProject = false, downloadFile = true) {
     if (_tocState.busy || !_tocState.chapters.length) return;
-    _tocState.busy = true;
     const saveOnly = Boolean(saveToProject && !downloadFile);
+    const hasSrcProj = Boolean(!_tocState.localFile && (_tocState.sourceProjectId || (_tocState.sourceProjectIds && _tocState.sourceProjectIds.length)));
+    if (saveToProject && hasSrcProj && !_tocState.structureDirty) {
+        return saveTocCardToProject(downloadFile);
+    }
+    _tocState.busy = true;
     const title = document.getElementById('tocBookTitleInput')?.value.trim() || '書籍';
     const author = document.getElementById('tocBookAuthorInput')?.value.trim() || '';
     _setTocEditorStatus(saveOnly ? '正在重建並儲存回原專案（不下載）...' : '正在重建 EPUB（重寫 nav.xhtml 與 toc.ncx 目錄）...', 'info');
@@ -5334,6 +5377,7 @@ async function exportEditedTocEpub(saveToProject = false, downloadFile = true) {
         if (saveOnly) {
             const saveData = await resp.json().catch(() => ({}));
             _tocState.chaptersDirty = false;
+            _tocState.structureDirty = false;
             await loadSavedProjects();
             if (typeof renderAssistantScopePicker === 'function') renderAssistantScopePicker();
             const nVols = Number(saveData.saved_count || 0);
@@ -5355,6 +5399,7 @@ async function exportEditedTocEpub(saveToProject = false, downloadFile = true) {
         setTimeout(() => URL.revokeObjectURL(url), 1000);
         if (saveToProject) {
             _tocState.chaptersDirty = false;
+            _tocState.structureDirty = false;
             await loadSavedProjects();
             if (typeof renderAssistantScopePicker === 'function') renderAssistantScopePicker();
         }
