@@ -55,6 +55,100 @@ _CHAPTER_HEADING_RE = re.compile(
     re.IGNORECASE,
 )
 
+TXT_CHAPTER_REGEX_PRESETS: List[Dict[str, str]] = [
+    {
+        "id": "auto",
+        "label": "預設綜合全能（推薦）",
+        "example": "第1章 / Day 1 / Chapter 1 / 제1화 / 【標題】",
+        "pattern": _CHAPTER_HEADING_RE.pattern,
+    },
+    {
+        "id": "zh_chapter",
+        "label": "中文章節（第X章 / 回 / 節 / 序 / 番外）",
+        "example": "第1章 啟程 / 第十二回 / 序章 / 番外 1",
+        "pattern": (
+            r"^(?:第\s*[一二三四五六七八九十百千萬零〇兩两\d]+\s*[章回節节篇話话卷集部]"
+            r"(?:[\s：:\-—·.].{0,60})?"
+            r"|(?:序章|楔子|前言|引子|尾聲|尾声|後記|后记|番外|外傳|外传|終章|终章)"
+            r"(?:[\s：:\-—·.\d].{0,50})?)$"
+        ),
+    },
+    {
+        "id": "day_ep",
+        "label": "Day / Episode / Part",
+        "example": "Day 1 / Day 02: 雨夜 / Episode 3 / Part 1",
+        "pattern": r"^(?:Day|Episode|Ep\.?|Part|Act|Scene)\s*\d+(?:[\s：:\-—·.].{0,60})?$",
+    },
+    {
+        "id": "en_chapter",
+        "label": "英文章節（Chapter / Prologue / Epilogue）",
+        "example": "Chapter 1 / Ch. 12 / Prologue / Epilogue",
+        "pattern": r"^(?:Chapter|Ch\.?|Prologue|Epilogue|Interlude)(?:\s+\d+(?:[\s：:\-—·.].{0,60})?|[\s：:\-—·.].{0,50}|$)$",
+    },
+    {
+        "id": "ko_chapter",
+        "label": "韓文章節（1화 / 제1장 / 프롤로그 / 외전）",
+        "example": "제1장 / 12화. 각성 / 프롤로그 / 외전 1",
+        "pattern": (
+            r"^(?:제\s*\d+\s*[장화회권편부](?:.{0,60})"
+            r"|\d{1,4}\s*[화회편장](?:[\s.:：\-—].{0,50})?"
+            r"|(?:프롤로그|에필로그|외전|번외|작가의\s*말)(?:[\s.:：\-—\d].{0,50})?)$"
+        ),
+    },
+    {
+        "id": "num_dot",
+        "label": "數字點號標題（1. 標題 / (1) 標題）",
+        "example": "1. 開端 / 02、重逢 / (3) 決裂",
+        "pattern": r"^(?:\d{1,4}[\.．、]\s*[^\d\s].{0,60}|[\(（\[【]\d{1,4}[\)）\]】]\s*[^\s].{0,60})$",
+    },
+    {
+        "id": "num_only",
+        "label": "純數字單行分章（1 / 001 / - 1 -）",
+        "example": "1 / 012 / (3) / - 4 -",
+        "pattern": r"^(?:\d{1,4}|[\(（\[【]\d{1,4}[\)）\]】]|[=\-─━*~•]+\s*\d{1,4}\s*[=\-─━*~•]+)$",
+    },
+    {
+        "id": "brackets",
+        "label": "括號標籤（【標題】 / [標題] / 《標題》）",
+        "example": "【第1幕】 / [轉折點] / 《終焉》",
+        "pattern": r"^(?:【[^【】\n]{1,40}】|\[[^\[\]\n]{1,40}\]|《[^《》\n]{1,40}》|<[^<>\n]{1,40}>)$",
+    },
+    {
+        "id": "title_num",
+        "label": "書名＋數字編號（書名. 1 / 標題 - 02）",
+        "example": "百老匯藍調. 1 / 惡役騎士 - 12",
+        "pattern": r"^.{1,36}[\s·.\-—_:：]+\d{1,4}(?:\s*[\(（].{0,20}[\)）])?$",
+    },
+    {
+        "id": "symbol_div",
+        "label": "分隔線／符號標題（=== / *** / ◆ 標題）",
+        "example": "=== 第一節 === / *** / ◆ 新篇章",
+        "pattern": r"^(?:={3,}|-{3,}|─{3,}|━{3,}|\*{3,}|※{2,}|[◆●■★☆◈◇▶]\s*.{0,50})$",
+    },
+    {
+        "id": "markdown_heading",
+        "label": "Markdown / 星號包裹標題（# 標題 / *標題*）",
+        "example": "# 第一章 / ## Epilogue / *幕間*",
+        "pattern": r"^(?:#{1,3}\s+\S.{0,60}|\*{1,3}\s*[^*\n]{1,40}\s*\*{1,3}|〈[^〈〉\n]{1,40}〉)$",
+    },
+]
+
+_TXT_PRESET_BY_ID: Dict[str, str] = {p["id"]: p["pattern"] for p in TXT_CHAPTER_REGEX_PRESETS}
+
+
+def compile_chapter_regex(chapter_regex: Optional[str] = None) -> Tuple[re.Pattern, Optional[str]]:
+    """Compile a preset ID or custom regex string safely for single-line TXT headings."""
+    raw = str(chapter_regex or "").strip()
+    if not raw or raw.lower() == "auto":
+        return _CHAPTER_HEADING_RE, None
+    resolved = _TXT_PRESET_BY_ID.get(raw, raw)
+    if len(resolved) > 500:
+        raise ValueError("章節正則表達式過長（上限 500 字元）")
+    try:
+        return re.compile(resolved, re.IGNORECASE), resolved
+    except re.error as exc:
+        raise ValueError(f"正則表達式語法錯誤: {exc}") from exc
+
 _COVER_PALETTES: Dict[str, Dict[str, str]] = {
     "pine": {
         "name": "松林暖綠",
@@ -234,7 +328,7 @@ def _extract_og_image_url(html_bytes: bytes, page_url: str) -> Optional[str]:
 
 def fetch_cover_from_url(url: str, max_bytes: int = 8 * 1024 * 1024, _depth: int = 0) -> Tuple[bytes, str]:
     """Download an image cover from a safe public HTTP(S) URL (or extract og:image from a book webpage)."""
-    clean_url = str(url or "").strip()
+    clean_url = urllib.parse.urldefrag(str(url or "").strip())[0].strip()
     if not clean_url:
         raise ValueError("封面圖片網址不可為空")
     if clean_url.startswith("data:image/"):
@@ -598,21 +692,23 @@ def read_txt_content(path: Union[str, Path]) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def split_txt_into_chapters(
+def split_txt_with_stats(
     text: str,
     fallback_title: str = "正文",
     *,
     auto_chunk_paragraphs: int = 100,
-) -> List[Dict[str, Any]]:
-    """
-    Split raw TXT content into logical chapters using headings such as
-    'Day 1', 'Chapter X', '第X章', '序章', '番外', etc.
-    Falls back to balanced chunks when no headings exist in long books.
-    """
+    chapter_regex: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Split raw TXT content into logical chapters and return match counts + titles."""
+    heading_re, custom_pat = compile_chapter_regex(chapter_regex)
+    max_len = 120 if custom_pat else 72
+
     lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
     chapters: List[Dict[str, Any]] = []
     cur_title = ""
     cur_paras: List[str] = []
+    matched_count = 0
+    matched_titles: List[str] = []
 
     def _flush():
         nonlocal cur_title, cur_paras
@@ -621,6 +717,7 @@ def split_txt_into_chapters(
             chapters.append({
                 "title": cur_title or (fallback_title if not chapters else f"{fallback_title} ({len(chapters) + 1})"),
                 "paragraphs": cleaned,
+                "matched": bool(cur_title),
             })
         cur_paras = []
 
@@ -628,23 +725,34 @@ def split_txt_into_chapters(
         stripped = raw_line.strip()
         if not stripped:
             continue
-        if len(stripped) <= 72 and _CHAPTER_HEADING_RE.match(stripped):
+        is_heading = False
+        if len(stripped) <= max_len:
+            is_heading = bool(heading_re.search(stripped) if custom_pat else heading_re.match(stripped))
+        if is_heading:
             if cur_paras:
                 _flush()
-            elif cur_title and not cur_paras:
-                # Consecutive heading lines: append subtitle or keep latest
-                pass
-            cur_title = stripped.strip("=─━ ").strip()
+            cleaned_title = stripped.strip("=─━* ").strip()
+            if not cleaned_title:
+                cleaned_title = f"{fallback_title} · 第 {matched_count + 1} 節"
+            cur_title = cleaned_title
+            matched_count += 1
+            matched_titles.append(cleaned_title)
         else:
             cur_paras.append(stripped)
 
     _flush()
 
     if not chapters:
-        return [{"title": fallback_title, "paragraphs": ["（空白內容）"]}]
+        return {
+            "chapters": [{"title": fallback_title, "paragraphs": ["（空白內容）"], "matched": False}],
+            "matched_count": 0,
+            "matched_titles": [],
+            "used_fallback": False,
+        }
 
     # If zero headings matched (single huge block) and book is long, split cleanly into readable parts
-    if len(chapters) == 1 and not cur_title and len(chapters[0]["paragraphs"]) > max(120, auto_chunk_paragraphs):
+    used_fallback = False
+    if len(chapters) == 1 and matched_count == 0 and len(chapters[0]["paragraphs"]) > max(120, auto_chunk_paragraphs):
         all_p = chapters[0]["paragraphs"]
         parted: List[Dict[str, Any]] = []
         for idx in range(0, len(all_p), auto_chunk_paragraphs):
@@ -652,10 +760,301 @@ def split_txt_into_chapters(
             parted.append({
                 "title": f"{fallback_title} · 第 {part_num} 部分",
                 "paragraphs": all_p[idx: idx + auto_chunk_paragraphs],
+                "matched": False,
             })
-        return parted
+        chapters = parted
+        used_fallback = True
 
-    return chapters
+    return {
+        "chapters": chapters,
+        "matched_count": matched_count,
+        "matched_titles": matched_titles,
+        "used_fallback": used_fallback,
+    }
+
+
+def split_txt_into_chapters(
+    text: str,
+    fallback_title: str = "正文",
+    *,
+    auto_chunk_paragraphs: int = 100,
+    chapter_regex: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Split raw TXT content into logical chapters using headings such as
+    'Day 1', 'Chapter X', '第X章', '序章', '番外', or a user-supplied regex.
+    Falls back to balanced chunks when no headings exist in long books.
+    """
+    res = split_txt_with_stats(
+        text,
+        fallback_title=fallback_title,
+        auto_chunk_paragraphs=auto_chunk_paragraphs,
+        chapter_regex=chapter_regex,
+    )
+    return [{"title": ch["title"], "paragraphs": ch["paragraphs"]} for ch in res["chapters"]]
+
+
+def evaluate_txt_regex_presets(
+    volumes: Sequence[Tuple[str, str]],
+    *,
+    custom_regex: Optional[str] = None,
+    max_preview_chapters: int = 300,
+) -> Dict[str, Any]:
+    """Evaluate all built-in TXT chapter regex presets plus an optional active/custom regex."""
+    prepared: List[Tuple[str, str, List[str]]] = []
+    for idx, (label, text) in enumerate(volumes, start=1):
+        clean_lbl = str(label or f"第 {idx} 卷").strip()
+        raw = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+        short_lines = [ln.strip() for ln in raw.split("\n") if 0 < len(ln.strip()) <= 120]
+        prepared.append((clean_lbl, raw, short_lines))
+
+    preset_results: List[Dict[str, Any]] = []
+    for preset in TXT_CHAPTER_REGEX_PRESETS:
+        pat = re.compile(preset["pattern"], re.IGNORECASE)
+        total_matches = 0
+        matched_vols = 0
+        samples: List[str] = []
+        for _lbl, _raw, short_lines in prepared:
+            vol_hits = 0
+            for ln in short_lines:
+                if pat.match(ln):
+                    vol_hits += 1
+                    if len(samples) < 6:
+                        samples.append(ln.strip("=─━* ").strip() or ln)
+            if vol_hits > 0:
+                matched_vols += 1
+            total_matches += vol_hits
+        preset_results.append({
+            "id": preset["id"],
+            "label": preset["label"],
+            "example": preset["example"],
+            "pattern": preset["pattern"],
+            "matched_count": total_matches,
+            "matched_volumes": matched_vols,
+            "sample_titles": samples,
+        })
+
+    # Active regex evaluation
+    active_raw = str(custom_regex or "").strip()
+    active_preview: Dict[str, Any] = {
+        "pattern": active_raw or _CHAPTER_HEADING_RE.pattern,
+        "valid": True,
+        "error": "",
+        "matched_count": 0,
+        "total_chapters": 0,
+        "used_fallback": False,
+        "volumes": [],
+        "chapters": [],
+        "truncated": False,
+    }
+    try:
+        compile_chapter_regex(active_raw or None)
+    except ValueError as exc:
+        active_preview["valid"] = False
+        active_preview["error"] = str(exc)
+        return {"presets": preset_results, "active_preview": active_preview}
+
+    all_chapters_out: List[Dict[str, Any]] = []
+    vol_summaries: List[Dict[str, Any]] = []
+    total_matched = 0
+    total_ch = 0
+    any_fallback = False
+
+    for clean_lbl, raw, _short_lines in prepared:
+        stats = split_txt_with_stats(raw, fallback_title=clean_lbl, chapter_regex=active_raw or None)
+        chs = stats["chapters"]
+        total_matched += stats["matched_count"]
+        total_ch += len(chs)
+        if stats["used_fallback"]:
+            any_fallback = True
+        vol_summaries.append({
+            "label": clean_lbl,
+            "matched_count": stats["matched_count"],
+            "chapter_count": len(chs),
+            "used_fallback": stats["used_fallback"],
+        })
+        for ch in chs:
+            if len(all_chapters_out) < max_preview_chapters:
+                paras = ch.get("paragraphs") or []
+                all_chapters_out.append({
+                    "volume": clean_lbl,
+                    "title": ch.get("title") or clean_lbl,
+                    "paragraph_count": len(paras),
+                    "matched": bool(ch.get("matched", True)),
+                    "preview": (paras[0][:70] if paras else ""),
+                })
+
+    active_preview["matched_count"] = total_matched
+    active_preview["total_chapters"] = total_ch
+    active_preview["used_fallback"] = any_fallback
+    active_preview["volumes"] = vol_summaries
+    active_preview["chapters"] = all_chapters_out
+    active_preview["truncated"] = total_ch > len(all_chapters_out)
+
+    return {"presets": preset_results, "active_preview": active_preview}
+
+
+def extract_txt_heading_samples_for_ai(
+    volumes: Sequence[Tuple[str, str]],
+    *,
+    max_positives: int = 24,
+    max_negatives: int = 6,
+) -> Dict[str, Any]:
+    """
+    Build a compact ~200-350 token sample of likely heading lines and short body
+    non-heading counter-examples across volumes for lowest-token AI regex inference.
+    """
+    total_lines = 0
+    all_cands: List[Tuple[str, bool, int]] = []  # (line, after_blank, shape_freq)
+    negatives: List[str] = []
+    seen_neg = set()
+    shape_counts: Dict[str, int] = {}
+
+    def _shape_sig(line: str) -> str:
+        # Collapse digit runs to '#' and long word runs to keep structural clusters tight
+        s = re.sub(r"\d+", "#", line.strip())
+        s = re.sub(r"[가-힣]{2,}", "KO", s)
+        s = re.sub(r"[\u4e00-\u9fff]{2,}", "ZH", s)
+        s = re.sub(r"[A-Za-z]{3,}", "EN", s)
+        return s[:40]
+
+    for _lbl, text in volumes:
+        raw_lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        prev_blank = True
+        for raw_ln in raw_lines:
+            s = raw_ln.strip()
+            if not s:
+                prev_blank = True
+                continue
+            total_lines += 1
+            if len(s) <= 58:
+                starts_quote = s[0] in "\"“‘「『'—-"
+                ends_sentence = len(s) > 12 and s[-1] in "。！？!?…”』”\""
+                if starts_quote or ends_sentence:
+                    if 6 <= len(s) <= 36 and len(negatives) < max_negatives and s not in seen_neg:
+                        seen_neg.add(s)
+                        negatives.append(s)
+                else:
+                    sig = _shape_sig(s)
+                    shape_counts[sig] = shape_counts.get(sig, 0) + 1
+                    all_cands.append((s, prev_blank, 0))
+            prev_blank = False
+
+    # Prioritize candidates whose structural signature repeats (>=2) or follow blank lines
+    scored: List[Tuple[int, int, str]] = []
+    for idx, (line, after_blank, _z) in enumerate(all_cands):
+        sig = _shape_sig(line)
+        freq = shape_counts.get(sig, 1)
+        has_num = 1 if re.search(r"\d", line) else 0
+        score = (3 if after_blank else 0) + min(freq, 8) * 2 + has_num * 2 - (len(line) // 25)
+        scored.append((score, idx, line))
+
+    # Pick diverse lines: top clusters + evenly spaced high-score samples without repeating exact lines
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    positives: List[str] = []
+    seen_pos = set()
+    sig_seen_count: Dict[str, int] = {}
+
+    # Pass 1: up to 3 samples per repeated structural shape so AI sees number variation & prologue/side-story variants
+    for _sc, _idx, line in scored:
+        sig = _shape_sig(line)
+        if sig_seen_count.get(sig, 0) >= 3:
+            continue
+        if line not in seen_pos:
+            seen_pos.add(line)
+            sig_seen_count[sig] = sig_seen_count.get(sig, 0) + 1
+            positives.append(line)
+            if len(positives) >= max_positives:
+                break
+
+    return {
+        "total_lines": total_lines,
+        "volume_count": len(volumes),
+        "positives": positives,
+        "negatives": negatives,
+    }
+
+
+def generate_txt_chapter_regex_with_ai(
+    volumes: Sequence[Tuple[str, str]],
+    *,
+    client: Any,
+    model: str,
+) -> Dict[str, Any]:
+    """Infer an accurate Python single-line chapter heading regex with minimal tokens."""
+    if client is None or not model:
+        raise ValueError("尚未設定可用的 AI 模型或 API 金鑰")
+
+    samples = extract_txt_heading_samples_for_ai(volumes)
+    positives = samples["positives"]
+    negatives = samples["negatives"]
+    if not positives:
+        return {
+            "regex": _CHAPTER_HEADING_RE.pattern,
+            "reason": "文稿中無短行候選標題，沿用預設全能正則",
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "sample_count": 0,
+        }
+
+    pos_block = "\n".join(positives)
+    neg_block = "\n".join(negatives) if negatives else "（無）"
+    sys_prompt = (
+        "你是 Python re 章節標題正則專家。根據候選短行與非標題反例，"
+        "寫一個精準匹配章節／序章／番外標題行的單行正則（用於對每行 strip() 後 re.search），"
+        "必須用 ^ 與 $ 錨定整行且不可誤傷反例或對話。僅輸出 JSON："
+        '{"regex":"...","reason":"一句繁體中文說明"}'
+    )
+    user_prompt = (
+        f"共{samples['volume_count']}卷/{samples['total_lines']}行，抽取候選行：\n"
+        f"{pos_block}\n"
+        f"反例（勿匹配）：\n{neg_block}"
+    )
+
+    resp = client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0.1,
+        max_tokens=260,
+    )
+    usage_obj = getattr(resp, "usage", None)
+    usage = {
+        "prompt_tokens": int(getattr(usage_obj, "prompt_tokens", 0) or 0),
+        "completion_tokens": int(getattr(usage_obj, "completion_tokens", 0) or 0),
+        "total_tokens": int(getattr(usage_obj, "total_tokens", 0) or 0),
+    }
+
+    raw_out = (resp.choices[0].message.content or "").strip()
+    raw_out = re.sub(r"<think>.*?</think>", "", raw_out, flags=re.IGNORECASE | re.DOTALL).strip()
+    # Extract JSON block cleanly
+    json_match = re.search(r"\{[\s\S]*\}", raw_out)
+    regex_str = ""
+    reason = ""
+    if json_match:
+        try:
+            parsed = json.loads(json_match.group(0))
+            regex_str = str(parsed.get("regex") or "").strip()
+            reason = str(parsed.get("reason") or "").strip()
+        except ValueError:
+            pass
+    if not regex_str:
+        # Fallback if model returned raw regex line wrapped in backticks
+        cleaned = raw_out.strip("` \n")
+        if cleaned and "\n" not in cleaned and len(cleaned) <= 400:
+            regex_str = cleaned
+            reason = "AI 直接推斷之章節正則"
+    if not regex_str:
+        raise ValueError("AI 未回傳有效的正則表達式")
+
+    compile_chapter_regex(regex_str)
+    return {
+        "regex": regex_str,
+        "reason": reason or "依樣本結構推斷的章節標題正則",
+        "usage": usage,
+        "sample_count": len(positives),
+    }
 
 
 def _paragraphs_to_body_html(paragraphs: Sequence[str]) -> str:
@@ -780,6 +1179,7 @@ def inspect_chapters_from_file(
     file_path: Union[str, Path],
     *,
     fallback_title: str = "書籍",
+    chapter_regex: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Inspect chapters & metadata from an existing .epub or .txt file for the TOC/Chapter Editor.
@@ -789,7 +1189,7 @@ def inspect_chapters_from_file(
     if ext == ".txt":
         raw_txt = read_txt_content(path)
         clean_title = re.sub(r"^(?:\d{10,16}[_-]+)+", "", path.stem).strip() or fallback_title
-        split = split_txt_into_chapters(raw_txt, fallback_title=clean_title)
+        split = split_txt_into_chapters(raw_txt, fallback_title=clean_title, chapter_regex=chapter_regex)
         chapters = []
         for idx, ch in enumerate(split):
             paras = ch["paragraphs"]
@@ -911,6 +1311,7 @@ def _write_epub_package(
     cover_bytes: Optional[bytes] = None,
     cover_filename: Optional[str] = None,
     cover_palette: str = "pine",
+    include_cover: bool = True,
     extra_assets: Optional[Sequence[Tuple[str, str, bytes]]] = None,
     css_text: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -928,6 +1329,9 @@ def _write_epub_package(
     book_author = str(author or "未知作者").strip() or "未知作者"
     book_lang = str(language or "zh-TW").strip() or "zh-TW"
 
+    cov_bytes: Optional[bytes] = None
+    cov_mime = ""
+    cov_href = ""
     if cover_bytes:
         cext = Path(cover_filename or "cover.jpg").suffix.lower()
         if cext not in _IMAGE_MIME_BY_EXT:
@@ -935,7 +1339,7 @@ def _write_epub_package(
         cov_bytes = cover_bytes
         cov_mime = _IMAGE_MIME_BY_EXT[cext]
         cov_href = f"Images/cover{cext}"
-    else:
+    elif include_cover:
         cov_bytes = generate_svg_cover(book_title, author=book_author, palette=cover_palette)
         cov_mime = "image/svg+xml"
         cov_href = "Images/cover.svg"
@@ -944,11 +1348,14 @@ def _write_epub_package(
         ("css_main", "Styles/main.css", "text/css", ""),
         ("nav", "nav.xhtml", "application/xhtml+xml", "nav"),
         ("ncx", "toc.ncx", "application/x-dtbncx+xml", ""),
-        ("cover_img", cov_href, cov_mime, "cover-image"),
-        ("cover_page", "Text/cover.xhtml", "application/xhtml+xml", "svg" if cov_mime == "image/svg+xml" else ""),
     ]
-    spine_refs: List[Tuple[str, str]] = [("cover_page", "yes")]
-    nav_entries: List[Tuple[str, str]] = [("封面", "Text/cover.xhtml")]
+    spine_refs: List[Tuple[str, str]] = []
+    nav_entries: List[Tuple[str, str]] = []
+    if cov_bytes is not None:
+        manifest_items.append(("cover_img", cov_href, cov_mime, "cover-image"))
+        manifest_items.append(("cover_page", "Text/cover.xhtml", "application/xhtml+xml", "svg" if cov_mime == "image/svg+xml" else ""))
+        spine_refs.append(("cover_page", "yes"))
+        nav_entries.append(("封面", "Text/cover.xhtml"))
 
     written_chapters: List[Tuple[str, str, bytes]] = []
     for idx, ch in enumerate(chapters, start=1):
@@ -1045,14 +1452,14 @@ def _write_epub_package(
         f'<itemref idref="{_xml_escape(iid)}" linear="{_xml_escape(lin)}"/>'
         for iid, lin in spine_refs
     )
+    meta_cover_line = '\n    <meta name="cover" content="cover_img"/>' if cov_bytes is not None else ""
     content_opf = f"""<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid" xml:lang="{_xml_escape(book_lang)}">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:identifier id="bookid">{_xml_escape(book_uuid)}</dc:identifier>
     <dc:title>{_xml_escape(book_title)}</dc:title>
     <dc:creator>{_xml_escape(book_author)}</dc:creator>
-    <dc:language>{_xml_escape(book_lang)}</dc:language>
-    <meta name="cover" content="cover_img"/>
+    <dc:language>{_xml_escape(book_lang)}</dc:language>{meta_cover_line}
   </metadata>
   <manifest>
     {manifest_xml}
@@ -1079,8 +1486,9 @@ def _write_epub_package(
         zout.writestr("OEBPS/nav.xhtml", nav_xhtml, compress_type=zipfile.ZIP_DEFLATED)
         zout.writestr("OEBPS/toc.ncx", toc_ncx, compress_type=zipfile.ZIP_DEFLATED)
         zout.writestr("OEBPS/Styles/main.css", (css_text or _DEFAULT_EPUB_CSS).encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
-        zout.writestr(f"OEBPS/{cov_href}", cov_bytes, compress_type=zipfile.ZIP_DEFLATED)
-        zout.writestr("OEBPS/Text/cover.xhtml", cover_xhtml, compress_type=zipfile.ZIP_DEFLATED)
+        if cov_bytes is not None:
+            zout.writestr(f"OEBPS/{cov_href}", cov_bytes, compress_type=zipfile.ZIP_DEFLATED)
+            zout.writestr("OEBPS/Text/cover.xhtml", cover_xhtml, compress_type=zipfile.ZIP_DEFLATED)
         for ch_path, _t, ch_bytes in written_chapters:
             zout.writestr(ch_path, ch_bytes, compress_type=zipfile.ZIP_DEFLATED)
         for asset_path, asset_bytes in extra_entries:
@@ -1104,6 +1512,8 @@ def build_epub_from_txt_volumes(
     cover_bytes: Optional[bytes] = None,
     cover_filename: Optional[str] = None,
     cover_palette: str = "pine",
+    include_cover: bool = True,
+    chapter_regex: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Convert 1 or multiple ordered TXT files into a single EPUB with auto-split chapters,
@@ -1122,7 +1532,7 @@ def build_epub_from_txt_volumes(
         if not first_label:
             first_label = clean_vol
         raw_txt = read_txt_content(src_path)
-        split = split_txt_into_chapters(raw_txt, fallback_title=clean_vol)
+        split = split_txt_into_chapters(raw_txt, fallback_title=clean_vol, chapter_regex=chapter_regex)
         for ch in split:
             ch_title = f"{clean_vol} · {ch['title']}" if (multi and len(split) > 1 and not ch["title"].startswith(clean_vol)) else ch["title"]
             combined_chapters.append({
@@ -1140,6 +1550,7 @@ def build_epub_from_txt_volumes(
         cover_bytes=cover_bytes,
         cover_filename=cover_filename,
         cover_palette=cover_palette,
+        include_cover=include_cover,
     )
 
 
@@ -1200,9 +1611,10 @@ def rebuild_epub_chapters(
                     if not entry:
                         continue
                     is_cov = ("cover-image" in props) or (iid == cover_id)
-                    if is_cov and not inherited_cover_bytes and mtype in _EXT_BY_IMAGE_MIME:
-                        inherited_cover_bytes = zf.read(entry)
-                        inherited_cover_name = Path(entry).name
+                    if is_cov:
+                        if not inherited_cover_bytes and mtype in _EXT_BY_IMAGE_MIME:
+                            inherited_cover_bytes = zf.read(entry)
+                            inherited_cover_name = Path(entry).name
                         continue
                     if mtype.startswith("image/") or mtype in ("text/css", "font/ttf", "font/otf", "font/woff", "font/woff2"):
                         extra_assets.append((resolved, mtype, zf.read(entry)))

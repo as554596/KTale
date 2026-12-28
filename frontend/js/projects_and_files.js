@@ -117,6 +117,9 @@ function navigateTo(page) {
         if (typeof _refreshQuoteRestoreProjectSelect === 'function') {
             _refreshQuoteRestoreProjectSelect();
         }
+        if (typeof _autoSelectLoadedPostReplaceMode === 'function') {
+            _autoSelectLoadedPostReplaceMode();
+        }
         if (typeof loadPostReplaceConfig === 'function' && !_batchReplaceState.configLoaded) {
             loadPostReplaceConfig();
         }
@@ -1333,7 +1336,10 @@ function renderSavedProjects() {
                     { label: '02 全部提取術語', onclick: `openSeriesForExtraction('${sid}')` },
                 ];
                 if (!allDone) seriesMenuItems.push({ label: '04 連續翻譯剩餘卷', onclick: `resumeSeriesTranslation('${sid}')` });
-                if (doneCount > 0) seriesMenuItems.push({ label: '05 一次校對所有卷', onclick: `openSeriesQuality('${sid}')` });
+                if (doneCount > 0) {
+                    seriesMenuItems.push({ label: '05 一次校對所有卷', onclick: `openSeriesQuality('${sid}')` });
+                    seriesMenuItems.push({ label: '譯後整理 / 補對話引號', onclick: `openSeriesInPostReplace('${sid}', 'quotes')` });
+                }
                 seriesMenuItems.push({ label: 'AI 閱讀與全書助手', onclick: `openSeriesInAssistant('${sid}')` });
                 seriesMenuItems.push({ label: '編輯目錄 / 轉 EPUB', onclick: `openSeriesInTocEditor('${sid}')` });
                 if (vols.length >= 2) seriesMenuItems.push({ label: '調整卷序', onclick: `toggleSeriesOrderEditor('${sid}')` });
@@ -1389,6 +1395,9 @@ function renderSavedProjects() {
                 projMenuItems.push({ label: '05 漏翻與質量校對', onclick: `openProjectQuality('${pid}')` });
             } else {
                 projMenuItems.push({ label: '04 繼續翻譯', onclick: `resumeProject('${pid}')` });
+            }
+            if (p.status === 'completed' || meta.result_file) {
+                projMenuItems.push({ label: '譯後整理 / 補對話引號', onclick: `openProjectInPostReplace('${pid}', 'quotes')` });
             }
             projMenuItems.push({ label: 'AI 閱讀與全書助手', onclick: `openProjectInAssistant('${pid}')` });
             projMenuItems.push({ label: '目錄 / 封面 / 轉 EPUB', onclick: `openProjectInTocEditor('${pid}')` });
@@ -2571,6 +2580,7 @@ function _loadVolumesIntoEpubMerger(vols, suggestedTitle, autoRun = false) {
         uid: `p_${v.id}_${Math.random().toString(36).slice(2, 6)}`,
         type: 'project',
         name: v.original_filename || v.filename || v.id,
+        fileType: v.file_type || '',
         size: 0,
         projectId: v.id,
     }));
@@ -2657,18 +2667,50 @@ function _setEpubMergeStatus(msg, variant = '') {
     el.textContent = msg;
 }
 
+const _txtRegexState = {
+    previewToken: '',
+    lastSignature: '',
+    presets: [],
+    selectedPresetId: 'auto',
+    activePreview: null,
+    busy: false,
+    debounceTimer: null,
+};
+
+function _isTxtMergeItem(item) {
+    if (!item) return false;
+    if (String(item.fileType || '').toLowerCase() === 'txt') return true;
+    return /\.txt$/i.test(String(item.name || ''));
+}
+
+function _getTxtQueueSignature() {
+    return (_epubMergeState.items || [])
+        .filter(_isTxtMergeItem)
+        .map(it => `${it.uid}:${it.name}`)
+        .join('|');
+}
+
 function _renderEpubMergeQueue() {
     const wrap = document.getElementById('epubMergeQueueWrap');
     const list = document.getElementById('epubMergeQueueList');
     const countEl = document.getElementById('epubMergeQueueCount');
     const clearBtn = document.getElementById('btnClearEpubMergeQueue');
     const mergeBtn = document.getElementById('btnStartEpubMerge');
+    const txtSec = document.getElementById('epubMergeTxtRegexSection');
     const items = _epubMergeState.items;
+    const hasTxt = items.some(_isTxtMergeItem);
+    const allTxt = items.length > 0 && items.every(_isTxtMergeItem);
 
-    if (countEl) countEl.textContent = `已選 ${items.length} 本 EPUB`;
+    if (countEl) countEl.textContent = `已選 ${items.length} 本${allTxt ? ' TXT' : (hasTxt ? ' 書籍' : ' EPUB')}`;
     if (wrap) wrap.classList.toggle('hidden', items.length === 0);
     if (clearBtn) clearBtn.classList.toggle('hidden', items.length === 0);
-    if (mergeBtn) mergeBtn.disabled = _epubMergeState.isMerging || items.length < 2;
+    if (mergeBtn) {
+        const canSubmit = items.length >= 2 || (items.length === 1 && hasTxt);
+        mergeBtn.disabled = _epubMergeState.isMerging || !canSubmit;
+        mergeBtn.textContent = (allTxt && items.length === 1)
+            ? '轉為並下載 EPUB'
+            : (allTxt ? '多卷 TXT 合併轉為 EPUB' : '合併並下載 EPUB');
+    }
 
     const titleInput = document.getElementById('epubMergeTitleInput');
     if (titleInput && items.length === 0) {
@@ -2679,34 +2721,54 @@ function _renderEpubMergeQueue() {
         if (firstClean) titleInput.value = firstClean;
     }
 
-    if (!list) return;
-    list.innerHTML = items.map((item, idx) => {
-        const uid = escapeHtml(item.uid);
-        const tag = item.type === 'project' ? '已保存專案' : '本地 EPUB';
-        const sizeLabel = item.size > 0 ? ` (${formatFileSize(item.size)})` : '';
-        const cleanItemName = _cleanDisplayProjectTitle(item.name);
-        return `
-            <div class="epub-merge-item"
-                 draggable="${!_epubMergeState.isMerging}"
-                 data-uid="${uid}"
-                 ondragstart="_onEpubMergeDragStart(event, '${uid}')"
-                 ondragover="_onEpubMergeDragOver(event)"
-                 ondrop="_onEpubMergeDrop(event, '${uid}')"
-                 ondragend="_onEpubMergeDragEnd()">
-                <div class="epub-merge-item-left">
-                    <span class="epub-merge-drag-handle" title="拖拽排序">::</span>
-                    <span class="epub-merge-index">#${idx + 1}</span>
-                    <span class="epub-merge-name" title="${escapeHtml(item.name)}">${escapeHtml(cleanItemName)}${escapeHtml(sizeLabel)}</span>
-                    <span class="epub-merge-tag">${tag}</span>
+    if (list) {
+        list.innerHTML = items.map((item, idx) => {
+            const uid = escapeHtml(item.uid);
+            const isTxt = _isTxtMergeItem(item);
+            const tag = item.type === 'project'
+                ? (isTxt ? '已保存 TXT' : '已保存 EPUB')
+                : (isTxt ? '本地 TXT' : '本地 EPUB');
+            const sizeLabel = item.size > 0 ? ` (${formatFileSize(item.size)})` : '';
+            const cleanItemName = _cleanDisplayProjectTitle(item.name);
+            return `
+                <div class="epub-merge-item"
+                     draggable="${!_epubMergeState.isMerging}"
+                     data-uid="${uid}"
+                     ondragstart="_onEpubMergeDragStart(event, '${uid}')"
+                     ondragover="_onEpubMergeDragOver(event)"
+                     ondrop="_onEpubMergeDrop(event, '${uid}')"
+                     ondragend="_onEpubMergeDragEnd()">
+                    <div class="epub-merge-item-left">
+                        <span class="epub-merge-drag-handle" title="拖拽排序">::</span>
+                        <span class="epub-merge-index">#${idx + 1}</span>
+                        <span class="epub-merge-name" title="${escapeHtml(item.name)}">${escapeHtml(cleanItemName)}${escapeHtml(sizeLabel)}</span>
+                        <span class="epub-merge-tag">${tag}</span>
+                    </div>
+                    <div class="epub-merge-actions">
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="moveEpubMergeItem('${uid}', -1)" ${idx === 0 || _epubMergeState.isMerging ? 'disabled' : ''} title="上移">↑</button>
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="moveEpubMergeItem('${uid}', 1)" ${idx === items.length - 1 || _epubMergeState.isMerging ? 'disabled' : ''} title="下移">↓</button>
+                        <button type="button" class="btn btn-danger-outline btn-sm" onclick="removeEpubMergeItem('${uid}')" ${_epubMergeState.isMerging ? 'disabled' : ''} title="移除">×</button>
+                    </div>
                 </div>
-                <div class="epub-merge-actions">
-                    <button type="button" class="btn btn-secondary btn-sm" onclick="moveEpubMergeItem('${uid}', -1)" ${idx === 0 || _epubMergeState.isMerging ? 'disabled' : ''} title="上移">↑</button>
-                    <button type="button" class="btn btn-secondary btn-sm" onclick="moveEpubMergeItem('${uid}', 1)" ${idx === items.length - 1 || _epubMergeState.isMerging ? 'disabled' : ''} title="下移">↓</button>
-                    <button type="button" class="btn btn-danger-outline btn-sm" onclick="removeEpubMergeItem('${uid}')" ${_epubMergeState.isMerging ? 'disabled' : ''} title="移除">×</button>
-                </div>
-            </div>
-        `;
-    }).join('');
+            `;
+        }).join('');
+    }
+
+    if (txtSec) {
+        txtSec.classList.toggle('hidden', !hasTxt);
+        const sig = _getTxtQueueSignature();
+        if (!hasTxt) {
+            _txtRegexState.previewToken = '';
+            _txtRegexState.lastSignature = '';
+        } else if (sig !== _txtRegexState.lastSignature) {
+            _txtRegexState.previewToken = '';
+            _txtRegexState.lastSignature = sig;
+            clearTimeout(_txtRegexState.debounceTimer);
+            _txtRegexState.debounceTimer = setTimeout(() => {
+                scanTxtRegexPresets(true);
+            }, 180);
+        }
+    }
 }
 
 function _addLocalEpubFilesToMerge(fileList) {
@@ -2774,6 +2836,7 @@ function addSavedProjectToEpubMerger() {
         uid: `p_${pid}_${Math.random().toString(36).slice(2, 6)}`,
         type: 'project',
         name: label,
+        fileType: (proj && proj.file_type) || '',
         size: 0,
         projectId: pid,
     });
@@ -2896,10 +2959,300 @@ function clearEpubMergeCover() {
     if (candBox) candBox.classList.add('hidden');
 }
 
+function _getEffectiveTxtChapterRegex() {
+    const rawInput = (document.getElementById('txtChapterRegexInput')?.value || '').trim();
+    if (rawInput) return rawInput;
+    if (_txtRegexState.selectedPresetId && _txtRegexState.selectedPresetId !== 'auto') {
+        return _txtRegexState.selectedPresetId;
+    }
+    return '';
+}
+
+function _buildTxtQueueRequestBody(extraFields = {}) {
+    const useToken = Boolean(_txtRegexState.previewToken && _txtRegexState.lastSignature === _getTxtQueueSignature());
+    if (useToken) {
+        return {
+            isForm: false,
+            body: JSON.stringify({ preview_token: _txtRegexState.previewToken, ...extraFields }),
+            headers: { 'Content-Type': 'application/json' },
+        };
+    }
+    const fd = new FormData();
+    const specs = [];
+    let fileIdx = 0;
+    for (const item of _epubMergeState.items) {
+        if (!_isTxtMergeItem(item)) continue;
+        if (item.type === 'file' && item.file) {
+            fd.append('files', item.file, item.name);
+            specs.push({ type: 'file', file_index: fileIdx });
+            fileIdx += 1;
+        } else if (item.type === 'project' && item.projectId) {
+            specs.push({ type: 'project', id: item.projectId });
+        }
+    }
+    fd.append('items', JSON.stringify(specs));
+    Object.entries(extraFields).forEach(([k, v]) => {
+        if (v !== undefined && v !== null) fd.append(k, String(v));
+    });
+    return { isForm: true, body: fd, headers: {} };
+}
+
+function _setTxtRegexStatus(msg, variant = '') {
+    const el = document.getElementById('txtRegexStatusBar');
+    if (!el) return;
+    if (!msg) {
+        el.className = 'alert hidden';
+        el.textContent = '';
+        return;
+    }
+    el.className = variant === 'error'
+        ? 'alert alert-error'
+        : (variant === 'success' ? 'alert alert-success' : 'alert alert-info');
+    el.textContent = msg;
+}
+
+function _renderTxtRegexPresets() {
+    const grid = document.getElementById('txtRegexPresetGrid');
+    if (!grid) return;
+    const presets = _txtRegexState.presets || [];
+    if (!presets.length) {
+        grid.innerHTML = '<div style="font-size:12px;color:var(--text-muted);">正在分析 TXT 章節格式...</div>';
+        return;
+    }
+    const curInput = (document.getElementById('txtChapterRegexInput')?.value || '').trim();
+    grid.innerHTML = presets.map(p => {
+        const isActive = (!curInput && _txtRegexState.selectedPresetId === p.id) || (curInput && curInput === p.pattern);
+        const hits = Number(p.matched_count || 0);
+        return `
+            <button type="button" class="txt-regex-preset-btn${isActive ? ' active' : ''}" onclick="selectTxtRegexPreset('${escapeHtml(p.id)}')">
+                <div class="txt-regex-preset-top">
+                    <span class="txt-regex-preset-name">${escapeHtml(p.label)}</span>
+                    <span class="txt-regex-hit${hits > 0 ? ' has-hits' : ''}">${hits} 章</span>
+                </div>
+                <div class="txt-regex-preset-ex" title="${escapeHtml(p.pattern)}">${escapeHtml(p.example)}</div>
+            </button>
+        `;
+    }).join('');
+}
+
+function _renderTxtRegexPreview(preview) {
+    const box = document.getElementById('txtRegexPreviewBox');
+    const sumEl = document.getElementById('txtRegexPreviewSummary');
+    const listEl = document.getElementById('txtRegexChaptersPreview');
+    if (!box || !sumEl || !listEl) return;
+    if (!preview) {
+        box.classList.add('hidden');
+        return;
+    }
+    if (!preview.valid) {
+        box.classList.add('hidden');
+        _setTxtRegexStatus(preview.error || '正則表達式語法無效', 'error');
+        return;
+    }
+
+    const vols = Array.isArray(preview.volumes) ? preview.volumes : [];
+    const chs = Array.isArray(preview.chapters) ? preview.chapters : [];
+    const matchedCount = Number(preview.matched_count || 0);
+    const totalCh = Number(preview.total_chapters || 0);
+    const volBadges = vols.length > 1
+        ? vols.map(v => `<span class="badge" style="font-size:11px;padding:2px 6px;">${escapeHtml(v.label)}：${v.matched_count} 標題 / ${v.chapter_count} 章</span>`).join('')
+        : '';
+
+    sumEl.innerHTML = `
+        <span>${matchedCount > 0
+            ? `識別成功：共匹配 ${matchedCount} 個章節標題（將生成 ${totalCh} 章）`
+            : `未匹配到標題（將自動按段落切成 ${totalCh} 部分）`
+        }${preview.truncated ? ` · 以下顯示前 ${chs.length} 章` : ''}</span>
+        <span style="display:flex;gap:4px;flex-wrap:wrap;">${volBadges}</span>
+    `;
+    listEl.innerHTML = chs.map((ch, idx) => `
+        <div class="txt-regex-chapter-item">
+            <span class="txt-regex-chapter-item-main" title="${escapeHtml(ch.preview || '')}">
+                <strong>#${idx + 1}</strong>${vols.length > 1 ? ` · <span style="color:var(--text-muted);">${escapeHtml(ch.volume || '')}</span>` : ''} · ${escapeHtml(ch.title)}
+            </span>
+            <span class="txt-regex-chapter-item-meta">${ch.paragraph_count || 0} 段</span>
+        </div>
+    `).join('');
+    box.classList.remove('hidden');
+}
+
+async function scanTxtRegexPresets(forceRefresh = false) {
+    const hasTxt = (_epubMergeState.items || []).some(_isTxtMergeItem);
+    if (!hasTxt || _txtRegexState.busy) return;
+    if (forceRefresh) _txtRegexState.previewToken = '';
+    const customRegex = _getEffectiveTxtChapterRegex();
+    _txtRegexState.busy = true;
+    const scanBtn = document.getElementById('btnScanTxtRegex');
+    if (scanBtn) scanBtn.disabled = true;
+
+    try {
+        const req = _buildTxtQueueRequestBody({ custom_regex: customRegex });
+        const resp = await apiFetch('/api/epub/txt-regex-preview', {
+            method: 'POST',
+            headers: req.headers,
+            body: req.body,
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || 'TXT 章節識別失敗');
+        }
+        if (data.preview_token) _txtRegexState.previewToken = data.preview_token;
+        _txtRegexState.presets = data.presets || [];
+        _txtRegexState.activePreview = data.active_preview || null;
+        _renderTxtRegexPresets();
+        _renderTxtRegexPreview(_txtRegexState.activePreview);
+        if (_txtRegexState.activePreview && _txtRegexState.activePreview.valid) {
+            _setTxtRegexStatus('');
+        }
+    } catch (err) {
+        _setTxtRegexStatus(err.message || '掃描失敗', 'error');
+    } finally {
+        _txtRegexState.busy = false;
+        if (scanBtn) scanBtn.disabled = false;
+    }
+}
+
+async function selectTxtRegexPreset(presetId) {
+    const preset = (_txtRegexState.presets || []).find(p => p.id === presetId);
+    _txtRegexState.selectedPresetId = presetId || 'auto';
+    const input = document.getElementById('txtChapterRegexInput');
+    if (input) {
+        input.value = (presetId === 'auto' || !preset) ? '' : preset.pattern;
+    }
+    _renderTxtRegexPresets();
+    await previewCustomTxtRegex();
+}
+
+function _onTxtRegexInputChanged() {
+    clearTimeout(_txtRegexState.debounceTimer);
+    _txtRegexState.debounceTimer = setTimeout(() => {
+        previewCustomTxtRegex();
+    }, 350);
+}
+
+async function previewCustomTxtRegex() {
+    const hasTxt = (_epubMergeState.items || []).some(_isTxtMergeItem);
+    if (!hasTxt) return;
+    const customRegex = _getEffectiveTxtChapterRegex();
+    try {
+        const req = _buildTxtQueueRequestBody({ custom_regex: customRegex });
+        const resp = await apiFetch('/api/epub/txt-regex-preview', {
+            method: 'POST',
+            headers: req.headers,
+            body: req.body,
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || '測試正則失敗');
+        }
+        if (data.preview_token) _txtRegexState.previewToken = data.preview_token;
+        if (Array.isArray(data.presets) && data.presets.length) _txtRegexState.presets = data.presets;
+        _txtRegexState.activePreview = data.active_preview || null;
+        _renderTxtRegexPresets();
+        _renderTxtRegexPreview(_txtRegexState.activePreview);
+        if (_txtRegexState.activePreview && _txtRegexState.activePreview.valid) {
+            const cnt = _txtRegexState.activePreview.matched_count || 0;
+            _setTxtRegexStatus(
+                cnt > 0
+                    ? `正則已套用：共匹配 ${cnt} 個章節標題`
+                    : '此正則目前匹配 0 處標題（可改選其他預設或點「AI 自動寫正則」）',
+                cnt > 0 ? 'success' : ''
+            );
+        }
+    } catch (err) {
+        _setTxtRegexStatus(err.message || '測試正則失敗', 'error');
+    }
+}
+
+function resetTxtChapterRegex() {
+    _txtRegexState.selectedPresetId = 'auto';
+    const input = document.getElementById('txtChapterRegexInput');
+    if (input) input.value = '';
+    _renderTxtRegexPresets();
+    previewCustomTxtRegex();
+}
+
+async function generateTxtChapterRegexWithAi() {
+    const hasTxt = (_epubMergeState.items || []).some(_isTxtMergeItem);
+    if (!hasTxt || _txtRegexState.busy) return;
+    if (typeof hasAnyKeyForRole === 'function' && !hasAnyKeyForRole('translate')) {
+        showToast('請先設定翻譯 API 金鑰以呼叫 AI 生成正則');
+        if (typeof openAccessModal === 'function') openAccessModal('translate');
+        return;
+    }
+
+    const aiBtn = document.getElementById('btnAiGenTxtRegex');
+    _txtRegexState.busy = true;
+    if (aiBtn) {
+        aiBtn.disabled = true;
+        aiBtn.textContent = 'AI 分析中...';
+    }
+    _setTxtRegexStatus('正在僅抽取少量短行樣本請 AI 推斷最佳章節正則（極省 Token）...', 'info');
+
+    try {
+        const extra = {};
+        const settings = typeof loadSettings === 'function' ? loadSettings() : {};
+        const inlineKey = typeof getStageSessionKey === 'function' ? getStageSessionKey('translate') : '';
+        const selectCfgId = document.getElementById('translateApiConfigSelect')?.value || '';
+        const settingsCfgId = (settings.translate_api_config_id || '').trim();
+        const defaultCfg = Array.isArray(state.apiConfigs)
+            ? (state.apiConfigs.find(c => c.is_default) || state.apiConfigs[0])
+            : null;
+        const apiConfigId = inlineKey ? '' : (selectCfgId || settingsCfgId || (defaultCfg && defaultCfg.id) || '');
+        if (apiConfigId) {
+            extra.api_config_id = apiConfigId;
+        } else {
+            const baseUrl = document.getElementById('translateApiUrl')?.value.trim() || settings.translate_api_url || '';
+            const model = document.getElementById('translateApiModel')?.value.trim() || settings.translate_api_model || '';
+            if (baseUrl) extra.base_url = baseUrl;
+            if (model) extra.model = model;
+        }
+
+        const req = _buildTxtQueueRequestBody(extra);
+        const resp = await apiFetch('/api/epub/txt-regex-ai', {
+            method: 'POST',
+            headers: req.headers,
+            body: req.body,
+            byokRole: 'translate',
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || 'AI 生成正則失敗');
+        }
+        if (data.preview_token) _txtRegexState.previewToken = data.preview_token;
+        if (Array.isArray(data.presets) && data.presets.length) _txtRegexState.presets = data.presets;
+        _txtRegexState.selectedPresetId = '';
+
+        const input = document.getElementById('txtChapterRegexInput');
+        if (input) input.value = data.regex || '';
+
+        _txtRegexState.activePreview = data.active_preview || null;
+        _renderTxtRegexPresets();
+        _renderTxtRegexPreview(_txtRegexState.activePreview);
+
+        const tok = (data.usage && data.usage.total_tokens) ? `（僅耗用 ${data.usage.total_tokens} Tokens）` : '';
+        const hits = Number((data.active_preview && data.active_preview.matched_count) || 0);
+        _setTxtRegexStatus(
+            `AI 正則已生成並完成驗證${tok}：${data.reason || ''}｜共匹配 ${hits} 章`,
+            hits > 0 ? 'success' : 'info'
+        );
+    } catch (err) {
+        _setTxtRegexStatus(err.message || 'AI 生成正則失敗', 'error');
+        showToast(err.message || 'AI 生成正則失敗');
+    } finally {
+        _txtRegexState.busy = false;
+        if (aiBtn) {
+            aiBtn.disabled = false;
+            aiBtn.textContent = 'AI 自動寫正則';
+        }
+    }
+}
+
 async function runEpubMerge() {
     if (_epubMergeState.isMerging) return;
-    if (_epubMergeState.items.length < 2) {
-        _setEpubMergeStatus('請至少選擇 2 本 EPUB 檔案再進行合併。', 'error');
+    const hasTxt = (_epubMergeState.items || []).some(_isTxtMergeItem);
+    if (_epubMergeState.items.length < 2 && !(_epubMergeState.items.length === 1 && hasTxt)) {
+        _setEpubMergeStatus('請至少選擇 2 本 EPUB 檔案（或 1 本 TXT 檔案）再進行合併／轉檔。', 'error');
         return;
     }
 
@@ -2907,8 +3260,9 @@ async function runEpubMerge() {
     _renderEpubMergeQueue();
     const titleVal = (document.getElementById('epubMergeTitleInput')?.value || '').trim();
     const authorVal = (document.getElementById('epubMergeAuthorInput')?.value || '').trim();
-    _setEpubMergeStatus(`正在無損合併 ${_epubMergeState.items.length} 本 EPUB，請稍候...`, 'info');
-    showToast(`正在無損合併 ${_epubMergeState.items.length} 本 EPUB...`);
+    const chapterRegex = hasTxt ? _getEffectiveTxtChapterRegex() : '';
+    _setEpubMergeStatus(`正在${hasTxt && _epubMergeState.items.length === 1 ? '將 TXT 轉為 EPUB' : `無損合併 ${_epubMergeState.items.length} 本書籍`}，請稍候...`, 'info');
+    showToast(`正在處理 ${_epubMergeState.items.length} 本書籍...`);
 
     try {
         const fd = new FormData();
@@ -2926,6 +3280,7 @@ async function runEpubMerge() {
         fd.append('items', JSON.stringify(specs));
         if (titleVal) fd.append('title', titleVal);
         if (authorVal) fd.append('author', authorVal);
+        if (chapterRegex) fd.append('chapter_regex', chapterRegex);
         const mergeCov = _coverState.merge || {};
         if (_epubMergeState.coverFile) {
             fd.append('cover', _epubMergeState.coverFile, _epubMergeState.coverFile.name);
@@ -3274,7 +3629,9 @@ function _populateCompletedProjectSelect(selId) {
     const prev = sel.value;
     const entries = _groupProjectsIntoDisplayEntries(state.projects || []);
     const isCompletedTranslatable = p => {
-        if (!p || p.status !== 'completed') return false;
+        if (!p) return false;
+        const hasOutput = p.status === 'completed' || Boolean(p.meta && p.meta.result_file);
+        if (!hasOutput) return false;
         const name = String(p.original_filename || p.filename || '').toLowerCase();
         const ftype = String(p.file_type || '').toLowerCase();
         return ftype === 'epub' || ftype === 'txt' || name.endsWith('.epub') || name.endsWith('.txt');
@@ -3303,6 +3660,13 @@ function _populateCompletedProjectSelect(selId) {
     sel.innerHTML = html;
     if (prev && sel.querySelector(`option[value="${CSS.escape(prev)}"]`)) {
         sel.value = prev;
+    } else {
+        const activeKey = state.currentSeriesId
+            ? `series:${state.currentSeriesId}`
+            : (state.currentProjectId ? `project:${state.currentProjectId}` : '');
+        if (activeKey && sel.querySelector(`option[value="${CSS.escape(activeKey)}"]`)) {
+            sel.value = activeKey;
+        }
     }
 }
 
@@ -3312,6 +3676,7 @@ function _refreshBatchReplaceProjectSelect() {
 
 function _refreshQuoteRestoreProjectSelect() {
     _populateCompletedProjectSelect('quoteRestoreProjectSelect');
+    _syncQuoteRestoreLoadedProjectUI();
 }
 
 function handleBatchReplaceFileSelect(event) {
@@ -3587,6 +3952,142 @@ function _renderBatchReplaceReport(data, boxId = 'batchReplaceReportBox') {
 
 // ==================== 韓中對比補回對話標點符號 ====================
 
+function _getLoadedPostReplaceCandidateKey() {
+    const sel = document.getElementById('quoteRestoreProjectSelect');
+    const activeKey = state.currentSeriesId
+        ? `series:${state.currentSeriesId}`
+        : (state.currentProjectId ? `project:${state.currentProjectId}` : '');
+    if (activeKey && sel && sel.querySelector(`option[value="${CSS.escape(activeKey)}"]`)) {
+        const opt = sel.querySelector(`option[value="${CSS.escape(activeKey)}"]`);
+        return { key: activeKey, label: opt ? opt.textContent : activeKey };
+    }
+    return null;
+}
+
+function _onQuoteRestoreProjectChanged() {
+    document.getElementById('btnDownloadQuoteRestoredProject')?.classList.add('hidden');
+    _syncQuoteRestoreLoadedProjectUI();
+}
+
+function _syncQuoteRestoreLoadedProjectUI() {
+    const hintBox = document.getElementById('quoteLoadedProjectHint');
+    const hintText = document.getElementById('quoteLoadedProjectHintText');
+    const candidate = _getLoadedPostReplaceCandidateKey();
+    if (hintBox && hintText) {
+        if (candidate && _quoteRestoreState.mode === 'files') {
+            hintText.textContent = `目前已載入「${candidate.label}」，可直接改用伺服器內原韓文檔與已譯中文檔配對。`;
+            hintBox.classList.remove('hidden');
+        } else {
+            hintBox.classList.add('hidden');
+        }
+    }
+    const useBtn = document.getElementById('btnUseLoadedQuoteProj');
+    if (useBtn) useBtn.disabled = !candidate;
+
+    const sel = document.getElementById('quoteRestoreProjectSelect');
+    const infoEl = document.getElementById('quoteRestoreProjectPairInfo');
+    if (infoEl && sel) {
+        const val = sel.value || '';
+        if (!val) {
+            infoEl.textContent = '自動對比專案內原韓文檔與已翻譯中文檔，補回後將寫回並重掃質量報告。';
+        } else if (val.startsWith('series:')) {
+            const entry = _getSeriesEntry(val.slice('series:'.length));
+            const doneVols = entry ? entry.volumes.filter(v => v.status === 'completed' || (v.meta && v.meta.result_file)) : [];
+            infoEl.textContent = `✓ 已載入合集「${_cleanDisplayProjectTitle(entry?.title || '')}」（共 ${doneVols.length} 卷）：將逐卷自動對比原韓文檔 ↔ 已翻譯中文檔並寫回專案。`;
+        } else if (val.startsWith('project:')) {
+            const pid = val.slice('project:'.length);
+            const p = (state.projects || []).find(item => item.id === pid);
+            const name = _cleanDisplayProjectTitle(p?.original_filename || p?.filename || pid);
+            infoEl.textContent = `✓ 已載入專案「${name}」：將直接對比伺服器端已存的原韓文檔 ↔ 已翻譯中文檔並寫回專案。`;
+        }
+    }
+}
+
+function _autoSelectLoadedPostReplaceMode() {
+    const candidate = _getLoadedPostReplaceCandidateKey();
+    if (!candidate) return;
+    if (_quoteRestoreState.koFiles.length === 0 && _quoteRestoreState.zhFiles.length === 0) {
+        const qSel = document.getElementById('quoteRestoreProjectSelect');
+        if (qSel) qSel.value = candidate.key;
+        switchQuoteRestoreMode('projects');
+    }
+    if (_batchReplaceState.files.length === 0) {
+        const bSel = document.getElementById('batchReplaceProjectSelect');
+        if (bSel && bSel.querySelector(`option[value="${CSS.escape(candidate.key)}"]`)) {
+            bSel.value = candidate.key;
+        }
+    }
+}
+
+function useLoadedProjectInQuoteRestore() {
+    _refreshQuoteRestoreProjectSelect();
+    const candidate = _getLoadedPostReplaceCandidateKey();
+    const sel = document.getElementById('quoteRestoreProjectSelect');
+    if (candidate && sel) {
+        sel.value = candidate.key;
+        switchQuoteRestoreMode('projects');
+        _syncQuoteRestoreLoadedProjectUI();
+        showToast(`已載入「${candidate.label}」，可直接點擊預覽或補回對話符號`);
+        return;
+    }
+    if (sel && sel.options.length > 1) {
+        switchQuoteRestoreMode('projects');
+        showToast('請從下拉選單選擇已完成翻譯的專案或合集');
+        sel.focus();
+    } else {
+        showToast('目前尚無已載入或已完成的專案，請先在「1. 上傳與專案」載入或上傳韓中配對檔案');
+    }
+}
+
+function downloadQuoteRestoreTarget() {
+    const val = _quoteRestoreState.lastTargetVal || document.getElementById('quoteRestoreProjectSelect')?.value || '';
+    if (!val) {
+        showToast('請先選擇專案或合集');
+        return;
+    }
+    if (val.startsWith('series:')) {
+        downloadSeriesZip(val.slice('series:'.length));
+    } else if (val.startsWith('project:')) {
+        downloadProjectResult(val.slice('project:'.length));
+    }
+}
+
+function openProjectInPostReplace(projectId, subTab = 'quotes') {
+    const p = (state.projects || []).find(item => item.id === projectId);
+    if (p) {
+        state.currentProjectId = p.id;
+        state.currentSeriesId = null;
+    }
+    navigateTo('post-replace');
+    switchPostReplaceSubTab(subTab);
+    _refreshBatchReplaceProjectSelect();
+    _refreshQuoteRestoreProjectSelect();
+    const bSel = document.getElementById('batchReplaceProjectSelect');
+    if (bSel) bSel.value = `project:${projectId}`;
+    const qSel = document.getElementById('quoteRestoreProjectSelect');
+    if (qSel) qSel.value = `project:${projectId}`;
+    switchBatchReplaceMode('projects');
+    switchQuoteRestoreMode('projects');
+    _syncQuoteRestoreLoadedProjectUI();
+    closeSidebar();
+}
+
+function openSeriesInPostReplace(seriesId, subTab = 'quotes') {
+    state.currentSeriesId = seriesId;
+    navigateTo('post-replace');
+    switchPostReplaceSubTab(subTab);
+    _refreshBatchReplaceProjectSelect();
+    _refreshQuoteRestoreProjectSelect();
+    const bSel = document.getElementById('batchReplaceProjectSelect');
+    if (bSel) bSel.value = `series:${seriesId}`;
+    const qSel = document.getElementById('quoteRestoreProjectSelect');
+    if (qSel) qSel.value = `series:${seriesId}`;
+    switchBatchReplaceMode('projects');
+    switchQuoteRestoreMode('projects');
+    _syncQuoteRestoreLoadedProjectUI();
+    closeSidebar();
+}
+
 function switchQuoteRestoreMode(mode) {
     _quoteRestoreState.mode = mode === 'projects' ? 'projects' : 'files';
     const filesPane = document.getElementById('quoteFilesPane');
@@ -3604,6 +4105,7 @@ function switchQuoteRestoreMode(mode) {
         btnProj.classList.toggle('btn-primary', isProj);
         btnProj.classList.toggle('btn-secondary', !isProj);
     }
+    _syncQuoteRestoreLoadedProjectUI();
 }
 
 function handleQuoteRestoreFileSelect(side, event) {
@@ -3683,7 +4185,9 @@ async function runQuoteRestorerTool(dryRun) {
             let targetIds = [];
             if (val.startsWith('series:')) {
                 const entry = _getSeriesEntry(val.slice('series:'.length));
-                targetIds = entry ? entry.volumes.filter(v => v.status === 'completed').map(v => v.id) : [];
+                targetIds = entry
+                    ? entry.volumes.filter(v => v.status === 'completed' || (v.meta && v.meta.result_file)).map(v => v.id)
+                    : [];
             } else if (val.startsWith('project:')) {
                 targetIds = [val.slice('project:'.length)];
             }
@@ -3697,6 +4201,12 @@ async function runQuoteRestorerTool(dryRun) {
             data = await resp.json();
             if (!resp.ok || data.status !== 'success') throw new Error(data.error || '對比補回對話引號失敗');
             _renderBatchReplaceReport(data, 'quoteRestoreReportBox');
+            _quoteRestoreState.lastTargetVal = val;
+            const dlBtn = document.getElementById('btnDownloadQuoteRestoredProject');
+            if (dlBtn) {
+                dlBtn.classList.toggle('hidden', Boolean(dryRun));
+                dlBtn.textContent = val.startsWith('series:') ? '下載補回後全部 ZIP' : '下載補回後檔案';
+            }
             _setQuoteRestoreStatus(
                 dryRun
                     ? `預覽完成：共偵測 ${data.total_replacements || 0} 處遺失對話引號（尚未修改專案）`
@@ -4003,6 +4513,10 @@ function switchPostReplaceSubTab(tab) {
     document.getElementById('subTabBtnPrQuotes')?.classList.toggle('active', mode === 'quotes');
     document.getElementById('batchReplaceCard')?.classList.toggle('hidden', mode !== 'rules');
     document.getElementById('quoteRestorerCard')?.classList.toggle('hidden', mode !== 'quotes');
+    if (mode === 'quotes') {
+        _autoSelectLoadedPostReplaceMode();
+        _syncQuoteRestoreLoadedProjectUI();
+    }
 }
 
 function switchEpubToolsSubTab(tab) {
@@ -4568,7 +5082,9 @@ async function runBatchReplaceTool(dryRun) {
             let targetIds = [];
             if (val.startsWith('series:')) {
                 const entry = _getSeriesEntry(val.slice('series:'.length));
-                targetIds = entry ? entry.volumes.filter(v => v.status === 'completed').map(v => v.id) : [];
+                targetIds = entry
+                    ? entry.volumes.filter(v => v.status === 'completed' || (v.meta && v.meta.result_file)).map(v => v.id)
+                    : [];
             } else if (val.startsWith('project:')) {
                 targetIds = [val.slice('project:'.length)];
             }

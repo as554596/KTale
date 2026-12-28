@@ -326,6 +326,35 @@ class _LosslessEpubMerger:
                 }
             )
             self.primary_cover_id = "master_cover"
+
+            cover_page_href = "cover.xhtml"
+            while cover_page_href in self.files:
+                cover_page_href = f"master_{cover_page_href}"
+            cover_page_title = self.custom_title or self.derived_title or "封面"
+            cover_xhtml_bytes = (
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<!DOCTYPE html>\n'
+                '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-Hant">\n'
+                '<head><meta charset="utf-8"/>'
+                f'<title>{_xml_escape(cover_page_title)}</title>'
+                '<style type="text/css">body{margin:0;padding:0;text-align:center;}img{max-width:100%;max-height:100vh;}</style>'
+                '</head>\n'
+                f'<body><div><img src="{_xml_escape(_encode_href(cover_href))}" alt="{_xml_escape(cover_page_title)}"/></div></body>\n'
+                '</html>\n'
+            ).encode("utf-8")
+            self.files[cover_page_href] = cover_xhtml_bytes
+            self.manifest.append(
+                {
+                    "id": "master_cover_page",
+                    "href": cover_page_href,
+                    "media-type": "application/xhtml+xml",
+                    **({"properties": "svg"} if mime == "image/svg+xml" else {}),
+                }
+            )
+            self.spine.insert(0, ("master_cover_page", "yes"))
+            self.nav.insert(0, _NavEntry(title="封面", href=cover_page_href))
+            self.guide = [g for g in self.guide if g[0].lower() != "cover"]
+            self.guide.insert(0, ("cover", "封面", cover_page_href))
         elif self.fallback_cover_id:
             for item in self.manifest:
                 if item["id"] == self.fallback_cover_id:
@@ -552,6 +581,14 @@ class _LosslessEpubMerger:
                     manifest_entry["properties"] = " ".join(filtered_props)
 
                 raw_bytes = archive.read(entry_name)
+                if self.cover_bytes and (
+                    (entry_name.lower().endswith("cover.svg") and b"KTALE EDITION" in raw_bytes)
+                    or (entry_name.lower().endswith(("cover.xhtml", "cover.html")) and b"cover.svg" in raw_bytes)
+                ):
+                    orig_id_to_new_id.pop(item["id"], None)
+                    entry_to_new_href.pop(entry_name, None)
+                    continue
+
                 if self.strip_fonts and (
                     item["media-type"].lower() == "text/css"
                     or entry_name.lower().endswith(".css")

@@ -1018,5 +1018,264 @@ def test_toc_untranslated_detection_ai_unification_and_report_integration(client
         assert "百老匯藍調. 2" in zf.read("OEBPS/nav.xhtml").decode("utf-8")
 
 
+def test_txt_chapter_regex_presets_custom_preview_and_minimal_token_ai(client, tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    import crypto
+    import routes.projects_bp as projects_bp
+    from epub.epub_builder import extract_txt_heading_samples_for_ai
+
+    db.upsert_user("uid-epub-a", "epuba@example.com", "EPUB User A", "password")
+    db.create_api_config(
+        user_uid="uid-epub-a",
+        label="Default LLM",
+        provider="deepseek",
+        base_url="https://api.deepseek.com",
+        model_name="deepseek-chat",
+        api_key_encrypted=crypto.encrypt_secret("sk-test-regex"),
+        key_last4="egex",
+        is_default=True,
+    )
+    headers = {"Authorization": "Bearer token-epub-a"}
+
+    # Build 2 TXT volumes with an unusual custom heading format ("★ Ep.01 - 標題")
+    # plus long body prose and short dialogue lines that MUST NOT be matched or leaked to AI prompt.
+    body_noise_a = "\n".join([f"這是第一卷第{i}段很長的正文敘述，「這不是章節標題。」" for i in range(1, 35)])
+    body_noise_b = "\n".join([f"這是第二卷第{i}段正文內容，主角慢慢走過長街。" for i in range(1, 35)])
+    vol1_txt = (
+        f"★ Ep.01 - 序幕雨夜\n「你來了？」\n{body_noise_a}\n\n"
+        f"★ Ep.02 - 暗巷交易\n{body_noise_a}\n"
+    ).encode("utf-8")
+    vol2_txt = (
+        f"★ Ep.03 - 破曉黎明\n{body_noise_b}\n\n"
+        f"★ Ep.04 - 終局序曲\n{body_noise_b}\n"
+    ).encode("utf-8")
+
+    # 1. Preset scan returns all presets with counts & reusable preview_token
+    prev_resp = client.post(
+        "/api/epub/txt-regex-preview",
+        headers=headers,
+        data={
+            "items": '[{"type":"file","file_index":0},{"type":"file","file_index":1}]',
+            "files": [
+                (io.BytesIO(vol1_txt), "story_1.txt"),
+                (io.BytesIO(vol2_txt), "story_2.txt"),
+            ],
+        },
+        content_type="multipart/form-data",
+    )
+    assert prev_resp.status_code == 200
+    pdata = prev_resp.get_json()
+    token = pdata["preview_token"]
+    assert token
+    assert pdata["volume_count"] == 2
+    assert len(pdata["presets"]) >= 10
+    sym_preset = next(p for p in pdata["presets"] if p["id"] == "symbol_div")
+    assert sym_preset["matched_count"] == 4
+
+    # 2. Custom regex test via lightweight JSON preview_token
+    custom_resp = client.post(
+        "/api/epub/txt-regex-preview",
+        headers=headers,
+        json={"preview_token": token, "custom_regex": r"^★\s*Ep\.\d+\s*-\s*.+$"},
+    )
+    assert custom_resp.status_code == 200
+    cdata = custom_resp.get_json()
+    ap = cdata["active_preview"]
+    assert ap["valid"] is True
+    assert ap["matched_count"] == 4
+    assert [c["title"] for c in ap["chapters"]] == [
+        "★ Ep.01 - 序幕雨夜",
+        "★ Ep.02 - 暗巷交易",
+        "★ Ep.03 - 破曉黎明",
+        "★ Ep.04 - 終局序曲",
+    ]
+
+    # Invalid regex reports clean valid=False error
+    bad_resp = client.post(
+        "/api/epub/txt-regex-preview",
+        headers=headers,
+        json={"preview_token": token, "custom_regex": r"[unclosed("},
+    )
+    assert bad_resp.status_code == 200
+    assert bad_resp.get_json()["active_preview"]["valid"] is False
+
+    # 3. Minimum-token sampling excludes huge body prose and captures only compact heading candidates + negatives
+    samples = extract_txt_heading_samples_for_ai([("v1", vol1_txt.decode("utf-8")), ("v2", vol2_txt.decode("utf-8"))])
+    assert any("★ Ep.01" in ln for ln in samples["positives"])
+    assert "主角慢慢走過長街" not in "\n".join(samples["positives"])
+    assert len(samples["positives"]) <= 24
+
+    captured_prompts = []
+
+    class _RegexCompletions:
+        def create(self, **kwargs):
+            captured_prompts.append(kwargs["messages"])
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content='<think>ok</think>{"regex": "^★\\\\s*Ep\\\\.\\\\d+\\\\s*-\\\\s*.+$", "reason": "匹配 ★ Ep.編號 - 標題"}'
+                        )
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=180, completion_tokens=32, total_tokens=212),
+            )
+
+    monkeypatch.setattr(
+        projects_bp,
+        "_build_openai_client",
+        lambda *a, **kw: SimpleNamespace(chat=SimpleNamespace(completions=_RegexCompletions())),
+    )
+
+    ai_resp = client.post(
+        "/api/epub/txt-regex-ai",
+        headers=headers,
+        json={"preview_token": token},
+    )
+    assert ai_resp.status_code == 200
+    ai_json = ai_resp.get_json()
+    assert ai_json["regex"] == r"^★\s*Ep\.\d+\s*-\s*.+$"
+    assert ai_json["usage"]["total_tokens"] == 212
+    assert ai_json["active_preview"]["matched_count"] == 4
+    # Confirm compact prompt was tiny (< 1000 chars total) rather than sending the whole novel
+    prompt_chars = sum(len(m["content"]) for m in captured_prompts[0])
+    assert prompt_chars < 1000
+
+    # 4. Merging TXT volumes with custom chapter_regex splits EPUB nav.xhtml & toc.ncx cleanly (also supports single TXT -> EPUB)
+    with client.post(
+        "/api/epub/merge",
+        headers=headers,
+        data={
+            "title": "自訂正則合集",
+            "chapter_regex": ai_json["regex"],
+            "items": '[{"type":"file","file_index":0},{"type":"file","file_index":1}]',
+            "files": [
+                (io.BytesIO(vol1_txt), "story_1.txt"),
+                (io.BytesIO(vol2_txt), "story_2.txt"),
+            ],
+        },
+        content_type="multipart/form-data",
+    ) as merge_resp:
+        assert merge_resp.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(merge_resp.get_data()), "r") as zf:
+            nav = zf.read("OEBPS/nav.xhtml").decode("utf-8")
+            ncx = zf.read("OEBPS/toc.ncx").decode("utf-8")
+            for ch_name in ["★ Ep.01 - 序幕雨夜", "★ Ep.02 - 暗巷交易", "★ Ep.03 - 破曉黎明", "★ Ep.04 - 終局序曲"]:
+                assert ch_name in nav
+                assert ch_name in ncx
+
+    with client.post(
+        "/api/epub/merge",
+        headers=headers,
+        data={
+            "title": "單卷TXT轉EPUB",
+            "chapter_regex": ai_json["regex"],
+            "items": '[{"type":"file","file_index":0}]',
+            "files": [(io.BytesIO(vol1_txt), "story_1.txt")],
+        },
+        content_type="multipart/form-data",
+    ) as single_resp:
+        assert single_resp.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(single_resp.get_data()), "r") as zf:
+            nav = zf.read("OEBPS/nav.xhtml").decode("utf-8")
+            assert "★ Ep.01 - 序幕雨夜" in nav
+            assert "★ Ep.02 - 暗巷交易" in nav
+
+
+def test_selected_cover_never_falls_back_to_auto_svg_in_txt_or_epub_merge(client, tmp_path, monkeypatch):
+    import urllib.request
+    import epub.epub_builder as eb
+    from epub.epub_builder import build_epub_from_txt_volumes
+
+    db.upsert_user("uid-epub-a", "epuba@example.com", "EPUB User A", "password")
+    headers = {"Authorization": "Bearer token-epub-a"}
+
+    fake_ridi_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF_RIDI_COVER_BYTES\xff\xd9"
+    requested_urls = []
+
+    class _FakeImgResp:
+        headers = {"Content-Type": "image/jpeg"}
+
+        def read(self, _n=None):
+            return fake_ridi_jpg
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=8):
+        u = req.full_url if hasattr(req, "full_url") else str(req)
+        requested_urls.append(u)
+        return _FakeImgResp()
+
+    monkeypatch.setattr(eb, "_is_public_http_url", lambda _u: True)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    txt1 = tmp_path / "angel_v1.txt"
+    txt2 = tmp_path / "angel_v2.txt"
+    txt1.write_text("제1화\n第一卷內容。", encoding="utf-8")
+    txt2.write_text("제2화\n第二卷內容。", encoding="utf-8")
+
+    # 1. Multi-volume TXT with selected cover_url (including #1 fragment) -> ONLY JPG cover, ZERO cover.svg
+    with client.post(
+        "/api/epub/merge",
+        headers=headers,
+        data={
+            "title": "天使不會等待天秤傾斜",
+            "cover_url": "https://img.ridicdn.net/cover/102137374/xxlarge#1",
+            "items": '[{"type":"file","file_index":0},{"type":"file","file_index":1}]',
+            "files": [
+                (io.BytesIO(txt1.read_bytes()), "angel_v1.txt"),
+                (io.BytesIO(txt2.read_bytes()), "angel_v2.txt"),
+            ],
+        },
+        content_type="multipart/form-data",
+    ) as resp:
+        assert resp.status_code == 200
+        assert requested_urls[-1] == "https://img.ridicdn.net/cover/102137374/xxlarge"
+        with zipfile.ZipFile(io.BytesIO(resp.get_data()), "r") as zf:
+            names = zf.namelist()
+            assert not any(n.endswith(".svg") for n in names)
+            assert "OEBPS/Images/cover.jpg" in names
+            assert zf.read("OEBPS/Images/cover.jpg") == fake_ridi_jpg
+            assert "KTALE EDITION" not in zf.read("OEBPS/Text/cover.xhtml").decode("utf-8")
+
+    # 2. Legacy KTale TXT EPUBs (which already had KTALE EDITION cover.svg) merged with custom cover -> strips old SVG cover pages
+    ep_svg_1 = tmp_path / "legacy_svg_1.epub"
+    ep_svg_2 = tmp_path / "legacy_svg_2.epub"
+    build_epub_from_txt_volumes([(txt1, "卷一")], ep_svg_1, title="卷一")
+    build_epub_from_txt_volumes([(txt2, "卷二")], ep_svg_2, title="卷二")
+
+    with client.post(
+        "/api/epub/merge",
+        headers=headers,
+        data={
+            "title": "合集自訂封面",
+            "cover_url": "https://img.ridicdn.net/cover/102137374/xxlarge#1",
+            "items": '[{"type":"file","file_index":0},{"type":"file","file_index":1}]',
+            "files": [
+                (io.BytesIO(ep_svg_1.read_bytes()), "legacy_svg_1.epub"),
+                (io.BytesIO(ep_svg_2.read_bytes()), "legacy_svg_2.epub"),
+            ],
+        },
+        content_type="multipart/form-data",
+    ) as resp2:
+        assert resp2.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(resp2.get_data()), "r") as zf:
+            names = zf.namelist()
+            assert not any(n.endswith("cover.svg") for n in names)
+            assert "OEBPS/cover.jpg" in names
+            assert "OEBPS/cover.xhtml" in names
+            assert zf.read("OEBPS/cover.jpg") == fake_ridi_jpg
+            opf = ET.fromstring(zf.read("OEBPS/content.opf").decode("utf-8"))
+            spine_first = opf.find(".//{*}spine/{*}itemref")
+            assert spine_first is not None and spine_first.get("idref") == "master_cover_page"
+
+
+
+
 
 

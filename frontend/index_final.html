@@ -828,6 +828,10 @@
                     </div>
 
                     <div id="quoteFilesPane" class="br-target-pane">
+                        <div class="alert alert-info hidden" id="quoteLoadedProjectHint" style="margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                            <span id="quoteLoadedProjectHintText" style="font-size:12.5px;"></span>
+                            <button type="button" class="btn btn-primary btn-sm" onclick="useLoadedProjectInQuoteRestore()">改用已載入專案（免重傳）</button>
+                        </div>
                         <div class="grid grid-2" style="gap:12px;">
                             <div>
                                 <div class="epub-merge-toolbar" style="margin-bottom:6px;">
@@ -855,16 +859,18 @@
 
                     <div id="quoteProjectsPane" class="br-target-pane hidden">
                         <div class="epub-merge-project-picker">
-                            <select class="form-select" id="quoteRestoreProjectSelect" style="flex:1;min-width:220px;">
+                            <select class="form-select" id="quoteRestoreProjectSelect" style="flex:1;min-width:220px;" onchange="_onQuoteRestoreProjectChanged()">
                                 <option value="">選擇已完成的專案或合集...</option>
                             </select>
-                            <span style="font-size:12px;color:var(--text-muted);">自動對比專案內原韓文檔與譯文，補回後將寫回並重掃質量報告</span>
+                            <button type="button" class="btn btn-secondary btn-sm" id="btnUseLoadedQuoteProj" onclick="useLoadedProjectInQuoteRestore()">帶入目前載入專案</button>
                         </div>
+                        <div id="quoteRestoreProjectPairInfo" style="font-size:12px;color:var(--text-muted);margin-top:6px;">自動對比專案內原韓文檔與已翻譯中文檔，補回後將寫回並重掃質量報告。</div>
                     </div>
 
                     <div class="br-footer">
                         <button type="button" class="btn btn-secondary" id="btnPreviewQuoteRestore" onclick="runQuoteRestorerTool(true)">預覽將補回的對話引號</button>
                         <button type="button" class="btn btn-primary" id="btnApplyQuoteRestore" onclick="runQuoteRestorerTool(false)">立即補回對話符號並下載 / 更新</button>
+                        <button type="button" class="btn btn-secondary hidden" id="btnDownloadQuoteRestoredProject" onclick="downloadQuoteRestoreTarget()">下載補回後檔案</button>
                     </div>
 
                     <div class="alert hidden" id="quoteRestoreStatus" style="margin-top:12px;margin-bottom:0;"></div>
@@ -911,10 +917,41 @@
 
                     <div class="hidden" id="epubMergeQueueWrap">
                         <div class="epub-merge-queue-meta">
-                            <span id="epubMergeQueueCount">已選 0 本 EPUB</span>
+                            <span id="epubMergeQueueCount">已選 0 本書籍</span>
                             <span class="epub-merge-order-hint">可拖拽「::」或使用 ↑／↓ 調整每一卷順序</span>
                         </div>
                         <div class="epub-merge-list" id="epubMergeQueueList"></div>
+
+                        <div class="txt-regex-box hidden" id="epubMergeTxtRegexSection">
+                            <div class="txt-regex-header">
+                                <div>
+                                    <div class="txt-regex-title">TXT 章節自動識別與正則設定</div>
+                                    <div class="txt-regex-sub">點選預設正則可即時查看識別到的章節數；亦可手寫正則或讓 AI 抽取標題樣本推斷（極省 Token）。</div>
+                                </div>
+                                <div class="txt-regex-header-actions">
+                                    <button type="button" class="btn btn-secondary btn-sm" id="btnScanTxtRegex" onclick="scanTxtRegexPresets(true)">掃描各正則</button>
+                                    <button type="button" class="btn btn-primary btn-sm" id="btnAiGenTxtRegex" onclick="generateTxtChapterRegexWithAi()">AI 自動寫正則</button>
+                                </div>
+                            </div>
+
+                            <div class="txt-regex-presets" id="txtRegexPresetGrid"></div>
+
+                            <div class="txt-regex-custom-row">
+                                <input type="text" class="form-input txt-regex-input" id="txtChapterRegexInput"
+                                       placeholder="自訂正則（留空使用預設綜合全能），例如：^Day\s*\d+ 或 ^.{1,25}\.\s*\d+$"
+                                       oninput="_onTxtRegexInputChanged()"
+                                       onkeydown="if(event.key==='Enter'){event.preventDefault();previewCustomTxtRegex();}">
+                                <button type="button" class="btn btn-secondary btn-sm" id="btnTestCustomTxtRegex" onclick="previewCustomTxtRegex()">套用測試</button>
+                                <button type="button" class="btn btn-secondary btn-sm" onclick="resetTxtChapterRegex()">恢復預設</button>
+                            </div>
+
+                            <div class="alert hidden" id="txtRegexStatusBar" style="margin-top:8px;margin-bottom:0;font-size:12.5px;"></div>
+
+                            <div class="txt-regex-preview hidden" id="txtRegexPreviewBox">
+                                <div class="txt-regex-preview-summary" id="txtRegexPreviewSummary"></div>
+                                <div class="txt-regex-chapters-list" id="txtRegexChaptersPreview"></div>
+                            </div>
+                        </div>
 
                         <div class="grid grid-2" style="margin-top:14px;">
                             <div class="form-group" style="margin-bottom:0;">

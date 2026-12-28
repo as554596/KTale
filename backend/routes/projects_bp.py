@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+import time
 import uuid
 import zipfile
 
@@ -1115,6 +1116,7 @@ def api_merge_epub():
     """Losslessly merge 2+ EPUBs (or TXT volumes auto-converted with TOC & cover) in user-chosen order."""
     from epub.epub_builder import (
         build_epub_from_txt_volumes,
+        compile_chapter_regex,
         fetch_cover_from_url,
         generate_svg_cover,
     )
@@ -1148,6 +1150,7 @@ def api_merge_epub():
             output_language = str(body.get('output_language') or 'zh-TW').strip()
             cover_url = str(body.get('cover_url') or '').strip()
             cover_palette = str(body.get('cover_palette') or '').strip()
+            chapter_regex = str(body.get('chapter_regex') or '').strip()
             uploaded_files = []
             cover_file = None
         else:
@@ -1163,6 +1166,7 @@ def api_merge_epub():
             output_language = str(request.form.get('output_language') or 'zh-TW').strip()
             cover_url = str(request.form.get('cover_url') or '').strip()
             cover_palette = str(request.form.get('cover_palette') or '').strip()
+            chapter_regex = str(request.form.get('chapter_regex') or '').strip()
             uploaded_files = [
                 f for f in (request.files.getlist('files') or request.files.getlist('file'))
                 if f and getattr(f, 'filename', '')
@@ -1197,11 +1201,36 @@ def api_merge_epub():
                 + [{'type': 'project', 'id': str(pid).strip()} for pid in raw_project_ids if str(pid).strip()]
             )
 
-        if not isinstance(items_spec, list) or len(items_spec) < 2:
+        if not isinstance(items_spec, list) or len(items_spec) < 1:
             _cleanup()
-            return jsonify({'status': 'error', 'error': '請至少選擇 2 本檔案進行合併'}), 400
+            return jsonify({'status': 'error', 'error': '請至少選擇 2 本 EPUB 或 1 本 TXT 檔案'}), 400
+
+        if chapter_regex:
+            compile_chapter_regex(chapter_regex)
+
+        cover_bytes = None
+        cover_filename = None
+        if cover_file and getattr(cover_file, 'filename', ''):
+            cname = Path(cover_file.filename).name
+            cext = Path(cname).suffix.lower()
+            if cext not in ('.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg'):
+                _cleanup()
+                return jsonify({'status': 'error', 'error': '封面圖片僅支援 JPG、PNG、WEBP、GIF 或 SVG'}), 400
+            cover_bytes = cover_file.read()
+            if len(cover_bytes) > 10 * 1024 * 1024:
+                _cleanup()
+                return jsonify({'status': 'error', 'error': '封面圖片不可超過 10MB'}), 400
+            cover_filename = cname
+        elif cover_url:
+            try:
+                cover_bytes, cover_filename = fetch_cover_from_url(cover_url)
+            except Exception as cov_exc:
+                _cleanup()
+                return jsonify({'status': 'error', 'error': f'抓取封面圖片失敗: {cov_exc}'}), 400
 
         resolved_sources = []
+        raw_txt_sources = []
+        has_epub_source = False
         first_label = ''
         saved_uploads = {}
         had_txt_source = False
@@ -1233,6 +1262,7 @@ def api_merge_epub():
                 label = re.sub(r'(\.zh)?\.(epub|txt)$', '', dl_name, flags=re.IGNORECASE).strip() or fpath.stem
                 if ext == '.txt':
                     had_txt_source = True
+                    raw_txt_sources.append((fpath, label))
                     conv_epub = tmp_dir / f'proj_txt_{idx_spec:03d}.epub'
                     build_epub_from_txt_volumes(
                         [(fpath, label)],
@@ -1240,9 +1270,12 @@ def api_merge_epub():
                         title=label,
                         author=author or '',
                         language=language or 'zh-TW',
+                        include_cover=(cover_bytes is None),
+                        chapter_regex=chapter_regex or None,
                     )
                     resolved_sources.append((conv_epub, label))
                 else:
+                    has_epub_source = True
                     resolved_sources.append((fpath, label))
                 if not first_label:
                     first_label = label
@@ -1264,7 +1297,6 @@ def api_merge_epub():
                         return jsonify({'status': 'error', 'error': f'不支援的檔案格式：{orig_name}，僅支援 .epub 或 .txt'}), 400
                     clean_stem = re.sub(r'^(?:\d{10,16}[_-]+)+', '', Path(orig_name).stem).strip() or f'Book {fidx + 1}'
                     if low_name.endswith('.txt'):
-                        had_txt_source = True
                         raw_txt_path = tmp_dir / f'src_{fidx:03d}.txt'
                         up.save(str(raw_txt_path))
                         dest_path = tmp_dir / f'src_{fidx:03d}.epub'
@@ -1274,7 +1306,10 @@ def api_merge_epub():
                             title=clean_stem,
                             author=author or '',
                             language=language or 'zh-TW',
+                            include_cover=(cover_bytes is None),
+                            chapter_regex=chapter_regex or None,
                         )
+                        saved_uploads[fidx] = ('txt', raw_txt_path, dest_path, clean_stem)
                     else:
                         dest_path = tmp_dir / f'src_{fidx:03d}.epub'
                         up.save(str(dest_path))
@@ -1282,38 +1317,31 @@ def api_merge_epub():
                         if epub_err:
                             _cleanup()
                             return jsonify({'status': 'error', 'error': f'{orig_name}: {epub_err}'}), 400
-                    saved_uploads[fidx] = (dest_path, clean_stem)
-                resolved_sources.append(saved_uploads[fidx])
+                        saved_uploads[fidx] = ('epub', None, dest_path, clean_stem)
+                fkind, raw_txt_p, dest_p, clean_s = saved_uploads[fidx]
+                if fkind == 'txt':
+                    had_txt_source = True
+                    raw_txt_sources.append((raw_txt_p, clean_s))
+                else:
+                    has_epub_source = True
+                resolved_sources.append((dest_p, clean_s))
                 if not first_label:
-                    first_label = saved_uploads[fidx][1]
+                    first_label = clean_s
 
-        if len(resolved_sources) < 2:
+        min_required = 1 if had_txt_source else 2
+        if len(resolved_sources) < min_required:
             _cleanup()
-            return jsonify({'status': 'error', 'error': '請至少提供 2 本有效的 EPUB / TXT 檔案進行合併'}), 400
+            return jsonify({'status': 'error', 'error': '請至少提供 2 本有效的 EPUB 檔案（或 1 本 TXT 檔案）進行合併'}), 400
 
-        cover_bytes = None
-        cover_filename = None
-        if cover_file and getattr(cover_file, 'filename', ''):
-            cname = Path(cover_file.filename).name
-            cext = Path(cname).suffix.lower()
-            if cext not in ('.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg'):
-                _cleanup()
-                return jsonify({'status': 'error', 'error': '封面圖片僅支援 JPG、PNG、WEBP、GIF 或 SVG'}), 400
-            cover_bytes = cover_file.read()
-            if len(cover_bytes) > 10 * 1024 * 1024:
-                _cleanup()
-                return jsonify({'status': 'error', 'error': '封面圖片不可超過 10MB'}), 400
-            cover_filename = cname
-        elif cover_url or first_project_cover_url:
-            try:
-                cover_bytes, cover_filename = fetch_cover_from_url(cover_url or first_project_cover_url)
-            except Exception as cov_exc:
-                if cover_url:
-                    _cleanup()
-                    return jsonify({'status': 'error', 'error': f'抓取封面圖片失敗: {cov_exc}'}), 400
-        elif first_project_cover_path and os.path.exists(first_project_cover_path):
-            cover_bytes = Path(first_project_cover_path).read_bytes()
-            cover_filename = Path(first_project_cover_path).name
+        if not cover_bytes:
+            if first_project_cover_url:
+                try:
+                    cover_bytes, cover_filename = fetch_cover_from_url(first_project_cover_url)
+                except Exception:
+                    pass
+            elif first_project_cover_path and os.path.exists(first_project_cover_path):
+                cover_bytes = Path(first_project_cover_path).read_bytes()
+                cover_filename = Path(first_project_cover_path).name
 
         effective_title = title
         title_note = 'disabled'
@@ -1348,11 +1376,25 @@ def api_merge_epub():
             cover_filename = 'cover.svg'
 
         merged_out = tmp_dir / 'merged.epub'
-        meta = merge_epubs(
-            resolved_sources,
-            merged_out,
-            title=effective_title or None,
-            author=author or None,
+        if had_txt_source and not has_epub_source:
+            build_epub_from_txt_volumes(
+                raw_txt_sources,
+                merged_out,
+                title=effective_title or first_label or '文字合集',
+                author=author or '',
+                language=language or 'zh-TW',
+                cover_bytes=cover_bytes or None,
+                cover_filename=cover_filename,
+                cover_palette=cover_palette or 'pine',
+                chapter_regex=chapter_regex or None,
+            )
+            meta = {'title': effective_title or first_label or '文字合集', 'fonts_removed': 0}
+        else:
+            meta = merge_epubs(
+                resolved_sources,
+                merged_out,
+                title=effective_title or None,
+                author=author or None,
             language=language or None,
             cover_bytes=cover_bytes or None,
             cover_filename=cover_filename,
@@ -1412,6 +1454,223 @@ def api_epub_cover_candidates():
     resolved_query = query or _build_default_image_query(_clean_cover_search_title(title), author=author)
     candidates = search_cover_candidates(title, author=author, query_override=query)
     return jsonify({'status': 'success', 'query': resolved_query, 'candidates': candidates})
+
+
+_TXT_REGEX_CACHE_DIR = Path(tempfile.gettempdir()) / 'ktale_txt_regex_cache'
+_TXT_REGEX_CACHE_TTL = 1800  # 30 minutes
+
+
+def _purge_expired_txt_regex_cache():
+    if not _TXT_REGEX_CACHE_DIR.exists():
+        return
+    now = time.time()
+    for p in _TXT_REGEX_CACHE_DIR.glob('*.json'):
+        try:
+            if now - p.stat().st_mtime > _TXT_REGEX_CACHE_TTL:
+                p.unlink()
+        except OSError:
+            pass
+
+
+def _resolve_txt_volumes_for_regex_tools(user_uid: Optional[str]):
+    """Resolve ordered (label, raw_txt) pairs from preview_token or uploaded/saved TXT items."""
+    from epub.epub_builder import read_txt_content
+
+    _purge_expired_txt_regex_cache()
+    if request.is_json:
+        body = request.get_json(silent=True) or {}
+        preview_token = str(body.get('preview_token') or '').strip()
+        items_spec = body.get('items') or []
+        raw_project_ids = body.get('project_ids') or []
+        uploaded_files = []
+    else:
+        body = request.form
+        preview_token = str(request.form.get('preview_token') or '').strip()
+        raw_items = request.form.get('items') or ''
+        items_spec = []
+        if raw_items:
+            try:
+                items_spec = json.loads(raw_items)
+            except ValueError:
+                items_spec = []
+        raw_project_ids = []
+        for val in request.form.getlist('project_ids'):
+            s = str(val or '').strip()
+            if s:
+                raw_project_ids.extend([p.strip() for p in s.split(',') if p.strip()])
+        uploaded_files = [
+            f for f in (request.files.getlist('files') or request.files.getlist('file'))
+            if f and getattr(f, 'filename', '')
+        ]
+
+    if preview_token and re.fullmatch(r'[A-Za-z0-9_-]{8,64}', preview_token):
+        cache_path = _TXT_REGEX_CACHE_DIR / f'{preview_token}.json'
+        if cache_path.exists():
+            try:
+                cached = json.loads(cache_path.read_text(encoding='utf-8'))
+                if (cached.get('user_uid') or None) == user_uid and isinstance(cached.get('volumes'), list):
+                    vols = [(str(v.get('label') or ''), str(v.get('text') or '')) for v in cached['volumes']]
+                    return vols, preview_token, body, None
+            except Exception:
+                pass
+
+    if not items_spec:
+        items_spec = (
+            [{'type': 'file', 'file_index': idx} for idx in range(len(uploaded_files))]
+            + [{'type': 'project', 'id': str(pid).strip()} for pid in raw_project_ids if str(pid).strip()]
+        )
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix='ktale_txt_scan_'))
+    volumes = []
+    saved_upload_texts = {}
+    try:
+        for idx_spec, spec in enumerate(items_spec):
+            if not isinstance(spec, dict):
+                continue
+            kind = str(spec.get('type') or '').strip().lower()
+            if kind == 'project':
+                pid = str(spec.get('id') or '').strip()
+                if not pid:
+                    continue
+                fpath, dl_name, err = _locate_downloadable_result(pid, user_uid)
+                if err is not None and user_uid:
+                    proj = db.get_project(pid, user_uid=user_uid)
+                    if proj:
+                        src_p = (proj.get('meta') or {}).get('file_path')
+                        if src_p and Path(src_p).exists():
+                            fpath = Path(src_p)
+                            dl_name = proj.get('original_filename') or proj.get('filename') or fpath.name
+                            err = None
+                if err is not None or fpath is None:
+                    continue
+                if fpath.suffix.lower() != '.txt':
+                    continue
+                clean_lbl = re.sub(r'(\.zh)?\.txt$', '', dl_name or fpath.name, flags=re.IGNORECASE).strip() or fpath.stem
+                clean_lbl = re.sub(r'^(?:\d{10,16}[_-]+)+', '', clean_lbl).strip() or f'第 {idx_spec + 1} 卷'
+                volumes.append((clean_lbl, read_txt_content(fpath)))
+            elif kind == 'file':
+                try:
+                    fidx = int(spec.get('file_index', -1))
+                except (TypeError, ValueError):
+                    continue
+                if fidx < 0 or fidx >= len(uploaded_files):
+                    continue
+                up = uploaded_files[fidx]
+                orig_name = Path(up.filename or f'book_{fidx}.txt').name
+                if not orig_name.lower().endswith('.txt'):
+                    continue
+                if fidx not in saved_upload_texts:
+                    tmp_p = tmp_dir / f'txt_{fidx:03d}.txt'
+                    up.save(str(tmp_p))
+                    clean_lbl = re.sub(r'^(?:\d{10,16}[_-]+)+', '', Path(orig_name).stem).strip() or f'第 {fidx + 1} 卷'
+                    saved_upload_texts[fidx] = (clean_lbl, read_txt_content(tmp_p))
+                volumes.append(saved_upload_texts[fidx])
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    if not volumes:
+        return [], '', body, (jsonify({'status': 'error', 'error': '請至少選擇 1 個 .txt 檔案進行章節識別'}), 400)
+
+    new_token = uuid.uuid4().hex
+    try:
+        _TXT_REGEX_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        cache_file = _TXT_REGEX_CACHE_DIR / f'{new_token}.json'
+        cache_file.write_text(
+            json.dumps(
+                {
+                    'user_uid': user_uid,
+                    'volumes': [{'label': lbl, 'text': txt} for lbl, txt in volumes],
+                },
+                ensure_ascii=False,
+            ),
+            encoding='utf-8',
+        )
+    except Exception:
+        new_token = ''
+    return volumes, new_token, body, None
+
+
+@projects_bp.route('/api/epub/txt-regex-preview', methods=['POST'])
+def api_txt_regex_preview():
+    """Score all preset TXT chapter regexes and preview matches for custom regex."""
+    from epub.epub_builder import evaluate_txt_regex_presets
+
+    user_uid = g.current_user['uid'] if g.current_user else None
+    volumes, preview_token, body, err_resp = _resolve_txt_volumes_for_regex_tools(user_uid)
+    if err_resp is not None:
+        return err_resp
+
+    custom_regex = str(body.get('custom_regex') or body.get('chapter_regex') or '').strip()
+    result = evaluate_txt_regex_presets(volumes, custom_regex=custom_regex or None)
+    return jsonify({
+        'status': 'success',
+        'preview_token': preview_token,
+        'volume_count': len(volumes),
+        **result,
+    })
+
+
+@projects_bp.route('/api/epub/txt-regex-ai', methods=['POST'])
+def api_txt_regex_ai():
+    """Infer an optimal single-line chapter regex using compact candidate sampling (minimum tokens)."""
+    from epub.epub_builder import evaluate_txt_regex_presets, generate_txt_chapter_regex_with_ai
+
+    user_uid = g.current_user['uid'] if g.current_user else None
+    volumes, preview_token, body, err_resp = _resolve_txt_volumes_for_regex_tools(user_uid)
+    if err_resp is not None:
+        return err_resp
+
+    api_config_id = str(body.get('api_config_id') or '').strip()
+    base_url = str(body.get('base_url') or '').strip()
+    model = str(body.get('model') or '').strip()
+
+    has_inline_key = bool((request.headers.get('X-User-API-Key') or '').strip())
+    if user_uid and not api_config_id and not has_inline_key:
+        try:
+            user_settings = db.get_all_settings(user_uid) or {}
+            api_config_id = str(user_settings.get('translate_api_config_id') or '').strip()
+        except Exception:
+            pass
+
+    resolve_payload = {'api_config_id': api_config_id}
+    if has_inline_key or not user_uid:
+        resolve_payload['base_url'] = base_url
+        resolve_payload['model'] = model
+    else:
+        saved_default = (
+            db.get_api_config(api_config_id, user_uid, include_encrypted=False)
+            if api_config_id
+            else db.get_default_api_config(user_uid, include_encrypted=False)
+        )
+        if not saved_default:
+            resolve_payload['base_url'] = base_url
+            resolve_payload['model'] = model
+
+    try:
+        api_key, resolved_url, resolved_model = _resolve_llm_config(resolve_payload, user_uid=user_uid, role='translate')
+    except _ApiLookupError as exc:
+        return jsonify({'status': 'error', 'error': exc.message}), exc.status_code
+    if not api_key:
+        return jsonify({'status': 'error', 'error': '尚未設定 AI API 金鑰，請先於設定中填寫或儲存金鑰'}), 400
+
+    try:
+        client = _build_openai_client(api_key, resolved_url, max_concurrency=1)
+        ai_res = generate_txt_chapter_regex_with_ai(volumes, client=client, model=resolved_model)
+        eval_res = evaluate_txt_regex_presets(volumes, custom_regex=ai_res['regex'])
+        return jsonify({
+            'status': 'success',
+            'preview_token': preview_token,
+            'volume_count': len(volumes),
+            'regex': ai_res['regex'],
+            'reason': ai_res['reason'],
+            'usage': ai_res['usage'],
+            'sample_count': ai_res['sample_count'],
+            **eval_res,
+        })
+    except ValueError as exc:
+        return jsonify({'status': 'error', 'error': str(exc)}), 400
+    except Exception as exc:
+        return jsonify({'status': 'error', 'error': f'AI 生成正則失敗: {exc}'}), 500
 
 
 @projects_bp.route('/api/epub/inspect-chapters', methods=['POST'])
