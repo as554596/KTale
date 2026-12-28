@@ -422,9 +422,8 @@ class GlossaryReviewEngine:
         if lang == 'simplified':
             base = (
                 "你是专业的韩文翻译术语审查员。"
-                "请结合上下文语境准确审校术语译名，保持称号、人名和专有名词前后完全一致；"
-                "任何角色／人名／人物绝不可保留或输出斜线 `/` 多重译名，必须收敛为唯一单一译名；"
-                "若非人名术语在不同语境确有超过一个合理译名，可用半形斜线 / 分隔（如：公司内部/男子），让正文翻译 AI 依上下文自选；"
+                "请结合上下文语境准确审校术语译名，保持所有分类（人名、角色、组织、地名、称号职称、事件与专有名词）前后完全一致；"
+                "所有术语一律必须收敛为唯一单一译名，严禁保留或输出斜线 `/` 多重译名或近义词（如输入含「海柱/海週」「保镳/警卫」，必须选定唯一最准确译名并设为 modify；若属多义普通词不应锁定，可设为 drop 交由正文翻译依语境判断）；"
                 "仅当语境明确提及血缘/家庭兄弟姐妹关系时，在 sibling_note 简明标注手足关系。\n"
             )
         elif lang == 'zh-TW':
@@ -434,9 +433,9 @@ class GlossaryReviewEngine:
                 "1. 目標文體：自然、典雅的「繁體中文書面語」，符合台灣讀者的閱讀與文化習慣。\n"
                 "2. 嚴禁廣東話口語字（佢、係、啲、唔、嘅、喺、咗、咁、冇、乜、嘢、嚟），並避免中國內地專用詞與生硬直譯（例如：韓國「수능」依語境譯為「學測」「大考」或「大學入學試」而非「高考」；「원룸」譯為「套房」而非「單間套房」；「網路」「軟體」「資訊」採用台灣慣用寫法）。\n"
                 "3. 繁體字與英文縮寫規範：確保全部輸出皆為純正繁體中文（零簡體字殘留）；英文縮寫與中文之間（如 WS 系列詞條）在同組詞條中必須保持完全統一的空格與命名規則。\n"
-                "4. 不可擅自刪除詞條：若判斷某詞條為純普通名詞或非專有名詞建議移除，請設定 action 為 \"drop\"。\n"
+                "4. 不可擅自刪除詞條：若判斷某詞條為純普通名詞、隨語境變動的多義普通詞或非專有名詞建議移除，請設定 action 為 \"drop\"。\n"
                 "5. 兄弟姊妹偵測原則：僅當語境明確出現血緣／家庭兄弟姊妹線索時才填寫 sibling_note，禁止臆測或標記情侶／職場敬稱。\n"
-                "6. **人名嚴禁 `/` 與多譯名規範**：任何角色／人名／人物**絕不可**保留或輸出 `/` 多個譯名（如輸入含「海柱/海週/海宙」或「韓海週/韓海柱」，必須結合上下文與全名收斂為**唯一單一譯名**並將 action 設為 `modify`）；僅限非人名之多義詞條依語境確有多於一個合理譯名時，才可用半形斜線 `/` 分隔保留（例：公司內部/男子）。\n"
+                "6. **全分類單一譯名規範**：所有分類（人名／角色、組織、地名、稱號／職業、事件、設定詞等）**一律嚴禁保留或輸出 `/` 多個譯名或近義詞**；若輸入含 `/`（如「海柱/海週/海宙」「保鑣/警衛/護衛員」「老闆/社長」），必須結合上下文與關聯全名收斂為**唯一單一譯名**並將 action 設為 `modify`。\n"
             )
         else:
             base = (
@@ -446,9 +445,9 @@ class GlossaryReviewEngine:
                 "2. 嚴禁廣東話口語字：絕對不可使用「佢、係、啲、唔、嘅、喺、咗、咁、冇、乜、嘢、嚟」等粵語口語或方言用字。\n"
                 "3. 避免中國內地專用詞與生硬直譯：優先採用自然繁體書面語（例如：韓國「수능」避免譯作「高考」，應譯為「公開試」「大考」或「大學入學試」；「원룸」避免譯作「單間套房」，應譯為「開放式單位」或「套房」）。\n"
                 "4. 繁體字與英文縮寫規範：確保全部輸出皆為純正繁體中文（零簡體字殘留）；英文縮寫與中文之間（如 WS 系列詞條）在同組詞條中必須保持完全統一的空格與命名規則。\n"
-                "5. 不可擅自刪除詞條：若判斷某詞條為純普通名詞或非專有名詞建議移除，請設定 action 為 \"drop\"。\n"
+                "5. 不可擅自刪除詞條：若判斷某詞條為純普通名詞、隨語境變動的多義普通詞或非專有名詞建議移除，請設定 action 為 \"drop\"。\n"
                 "6. 兄弟姊妹偵測原則：僅當語境明確出現血緣／家庭兄弟姊妹線索時才填寫 sibling_note，禁止臆測或標記情侶／職場敬稱。\n"
-                "7. **人名嚴禁 `/` 與多譯名規範**：任何角色／人名／人物**絕不可**保留或輸出 `/` 多個譯名（如輸入含「海柱/海週/海宙」或「韓海週/韓海柱」，必須結合上下文與全名收斂為**唯一單一譯名**並將 action 設為 `modify`）；僅限非人名之多義詞條依語境確有多於一個合理譯名時，才可用半形斜線 `/` 分隔保留（例：公司內部/男子）。\n"
+                "7. **全分類單一譯名規範**：所有分類（人名／角色、組織、地名、稱號／職業、事件、設定詞等）**一律嚴禁保留或輸出 `/` 多個譯名或近義詞**；若輸入含 `/`（如「海柱/海週/海宙」「保鑣/警衛/護衛員」「老闆/社長」），必須結合上下文與關聯全名收斂為**唯一單一譯名**並將 action 設為 `modify`。\n"
             )
 
         if round_num == 1:
@@ -699,37 +698,33 @@ class GlossaryReviewEngine:
         return reviewed_glossary, modifications
 
     def _resolve_person_slashes_in_list(self, terms: List[Dict]) -> None:
-        """Deterministically collapse any leftover '/' options on person/character entries aligned with related full names."""
+        """Deterministically collapse any leftover '/' options across all categories, aligning related siblings."""
         if not terms:
             return
-        hangul_dsts: Dict[str, List[str]] = {}
+        sibling_dsts: Dict[str, List[str]] = {}
         for t in terms:
-            if not _is_person_entry(t):
-                continue
             src = str(t.get('src') or '').strip()
             dst = str(t.get('dst') or '').strip()
-            if re.fullmatch(r'[가-힣]{2,4}', src) and dst and not re.search(r'[|/／]', dst):
-                hangul_dsts.setdefault(src, []).append(dst)
+            if len(src) >= 2 and dst and not re.search(r'[|/／]', dst):
+                sibling_dsts.setdefault(src, []).append(dst)
 
         for t in terms:
             if t.get('review_action') == 'drop':
-                continue
-            if not _is_person_entry(t):
                 continue
             if bool(t.get('approved')) and not bool(t.get('is_new')):
                 continue
             cur_dst = str(t.get('dst') or '').strip()
             orig_dst = str(t.get('original_translation') or '').strip()
             candidate_pool = orig_dst if (
-                t.get('review_reason', '').endswith('人名僅保留單一統一譯名') and re.search(r'[|/／]', orig_dst)
+                '統一保留單一譯名' in str(t.get('review_reason') or '') and re.search(r'[|/／]', orig_dst)
             ) else cur_dst
             if not re.search(r'[|/／]', candidate_pool):
                 continue
             src = str(t.get('src') or '').strip()
             pref_sibs: List[str] = []
-            if re.fullmatch(r'[가-힣]{2,4}', src):
-                for other_src, other_dsts in hangul_dsts.items():
-                    if other_src != src and (other_src.endswith(src) or src.endswith(other_src)):
+            if len(src) >= 2:
+                for other_src, other_dsts in sibling_dsts.items():
+                    if other_src != src and (other_src.endswith(src) or src.endswith(other_src) or other_src in src or src in other_src):
                         pref_sibs.extend(other_dsts)
             resolved = _pick_single_person_dst(candidate_pool, preferred_siblings=pref_sibs)
             if resolved and resolved != cur_dst:
@@ -738,7 +733,7 @@ class GlossaryReviewEngine:
                 t['dst'] = resolved
                 t['review_action'] = 'modify'
                 cur_reason = str(t.get('review_reason') or '').strip()
-                note = '人名僅保留單一統一譯名'
+                note = '術語統一保留單一譯名'
                 if note not in cur_reason:
                     t['review_reason'] = f"{cur_reason}；{note}" if cur_reason else note
 
@@ -1028,7 +1023,7 @@ class GlossaryReviewEngine:
             return (
                 f"{bg_section}"
                 f"待審查術語：\n{compact_json}\n\n"
-                "依系統規則審查（權重等級 S/A 嚴保統一、C 謹慎；多義詞以 / 分隔）："
+                "依系統規則審查（權重等級 S/A 嚴保統一、C 謹慎；所有分類一律收斂為單一譯名，禁留 `/`）："
                 "僅回傳需 modify、drop 或含 sibling_note 的 JSON 陣列（無異動 keep 項可省略；全數保留回傳 []）。"
             )
 
@@ -1123,12 +1118,12 @@ class GlossaryReviewEngine:
             merged['category'] = orig_cat
 
         action = str(ai_result.get('action') or '').strip().lower()
-        forced_single_person = False
-        if action != 'drop' and _is_person_entry(merged) and re.search(r'[|/／]', new_dst):
+        forced_single_dst = False
+        if action != 'drop' and re.search(r'[|/／]', new_dst):
             collapsed = _pick_single_person_dst(new_dst)
             if collapsed and collapsed != new_dst:
                 new_dst = collapsed
-                forced_single_person = True
+                forced_single_dst = True
 
         if action not in ('keep', 'modify', 'drop'):
             if ai_result.get('should_delete', False):
@@ -1146,8 +1141,8 @@ class GlossaryReviewEngine:
         ).strip()
         if to_trad and raw_reason:
             raw_reason = advanced_to_traditional(raw_reason, target_lang=lang)
-        if forced_single_person and '單一' not in raw_reason:
-            raw_reason = f"{raw_reason}；人名僅保留單一統一譯名" if raw_reason else '人名僅保留單一統一譯名'
+        if forced_single_dst and '單一' not in raw_reason:
+            raw_reason = f"{raw_reason}；術語統一保留單一譯名" if raw_reason else '術語統一保留單一譯名'
 
         if 'sibling_note' in ai_result:
             sib_val = _clean_sibling_note(ai_result.get('sibling_note'))

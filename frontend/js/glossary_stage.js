@@ -795,9 +795,9 @@ function detectGlossaryConflicts(glossary) {
         if (!bySource.has(normSrc)) bySource.set(normSrc, []);
         bySource.get(normSrc).push({ idx, src, dst });
 
-        // 1b. Person/character entries must have ONE unified translation (no '/' alternatives)
-        if (_normalizeGlossaryCategoryGroup(term) === 'person' && /[\/／|]/.test(dst)) {
-            addConflict(idx, '人名含多個候選譯名（/），請統一為單一譯名');
+        // 1b. All categories default to ONE unified translation (flag '/' multi-options for cleanup)
+        if (/[\/／|]/.test(dst)) {
+            addConflict(idx, '譯名含多個候選（/），建議收斂為單一譯名');
         }
 
         // 2. Korean role/title pairs (e.g., "윤 과장" -> "尹課長" vs "과장님" -> "科長")

@@ -964,25 +964,27 @@ def test_multi_meaning_slash_glossary_across_extract_review_and_translate():
     from quality.quality_checker import ReviewItem, gate_proposal, parse_review_reply
     from quality.smart_translator import SmartTranslator
 
-    # 1. Extraction prompt + candidate merge with '/'
+    # 1. Extraction prompt & normalization converge ALL categories to a single unified translation (no '/')
     extractor = GlossaryExtractor(api_key='sk-test', model='deepseek-chat')
     ex_prompt = extractor.build_extract_prompt('사내에서 그 사내를 만났다.')
-    assert '/' in ex_prompt and '公司內部/男子' in ex_prompt
+    assert '單一' in ex_prompt
 
     merged = extractor._normalize_candidates([
+        {'src': '사내', 'dst': '男子', 'info': '其他'},
         {'src': '사내', 'dst': '男子', 'info': '其他'},
         {'src': '사내', 'dst': '公司內部', 'info': '其他'},
         {'src': '노아', 'dst': '諾亞', 'info': '男性人名'},
         {'src': '노아', 'dst': '諾阿', 'info': '男性人名'},
     ])
     by_src = {m['src']: m['dst'] for m in merged}
-    assert by_src['사내'] == '男子/公司內部'
-    assert by_src['노아'] == '諾亞'  # Person names stay single/unified
+    assert by_src['사내'] == '男子'
+    assert '/' not in by_src['사내']
+    assert by_src['노아'] == '諾亞'
 
-    # 2. Glossary Review prompt includes '/' rule
+    # 2. Glossary Review prompt enforces single unified translation across all categories
     eng = GlossaryReviewEngine(client=SimpleNamespace(), model='deepseek-chat')
     rev_prompt = eng._build_review_prompt([{'src': '사내', 'dst': '男子/公司內部', 'category': '其他', 'frequency': 5}], '', round_num=1)
-    assert '/' in rev_prompt and '多義詞' in rev_prompt
+    assert '單一譯名' in rev_prompt
 
     # 3. SmartTranslator dynamically injects '/' selection rule when matched term contains '/'
     translator = SmartTranslator(
@@ -1427,7 +1429,9 @@ def test_person_character_names_never_keep_slashes_and_align_with_full_name():
         {'src': '한해주', 'dst': '韓海週', 'info': '男性角色'},
         {'src': '신유진', 'dst': '申有真/申宥真/申裕真', 'info': '角色'},
         {'src': '경호원', 'dst': '保鑣', 'info': '稱號／職業'},
+        {'src': '경호원', 'dst': '保鑣', 'info': '稱號／職業'},
         {'src': '경호원', 'dst': '警衛', 'info': '稱號／職業'},
+        {'src': '수능', 'dst': '大學入學試/公開試', 'info': '關鍵事件／時期'},
     ])
     by_src = {m['src']: m['dst'] for m in merged}
     assert '/' not in by_src['해주']
@@ -1435,9 +1439,11 @@ def test_person_character_names_never_keep_slashes_and_align_with_full_name():
     assert by_src['한해주'] == '韓海週'
     assert '/' not in by_src['신유진']
     assert by_src['신유진'] == '申有真'
-    assert by_src['경호원'] == '保鑣/警衛'  # Non-person title/role keeps polysemy options
+    assert by_src['경호원'] == '保鑣'
+    assert '/' not in by_src['수능']
+    assert by_src['수능'] == '大學入學試'
 
-    # 2. Review engine automatically collapses leftover '/' on person/character terms
+    # 2. Review engine automatically collapses leftover '/' on ALL categories
     #    and aligns '해주' with '한해주' even when AI returns sparse [] / keep.
     class _SparseKeepCompletions:
         def create(self, **_kwargs):
@@ -1454,6 +1460,8 @@ def test_person_character_names_never_keep_slashes_and_align_with_full_name():
             {'src': '한해주', 'dst': '韓海週', 'category': '男性角色', 'frequency': 243},
             {'src': '해주', 'dst': '海柱/海週/海宙', 'category': '男性角色', 'frequency': 301},
             {'src': '신유진', 'dst': '申有真/申宥真/申裕真', 'category': '角色', 'frequency': 16},
+            {'src': '경호원', 'dst': '保鑣/警衛/護衛員', 'category': '稱號／職業', 'frequency': 76},
+            {'src': '수능', 'dst': '大學入學試/公開試', 'category': '關鍵事件／時期', 'frequency': 50},
         ],
         '',
         batch_size=10,
@@ -1462,8 +1470,10 @@ def test_person_character_names_never_keep_slashes_and_align_with_full_name():
     rev_by_src = {r['src']: r for r in reviewed}
     assert rev_by_src['해주']['dst'] == '海週'
     assert rev_by_src['해주']['review_action'] == 'modify'
-    assert '/' not in rev_by_src['신유진']['dst']
     assert rev_by_src['신유진']['dst'] == '申有真'
+    assert rev_by_src['경호원']['dst'] == '保鑣'
+    assert rev_by_src['경호원']['review_action'] == 'modify'
+    assert rev_by_src['수능']['dst'] == '大學入學試'
 
 
 

@@ -345,11 +345,11 @@ def _has_common_zh_substring(a: str, b: str, min_len: int = 2) -> bool:
 
 
 def _compute_has_mismatch(entries: List[Dict[str, Any]], reasons: List[str]) -> bool:
-    """Detect collisions, containment mismatch, slash-separated person names, spacing/language drift, numeral/tier/title/place mismatch."""
-    if '譯名撞名' in reasons or '同音姓氏／譯名分歧' in reasons or '人名含多個候選（/）' in reasons:
+    """Detect collisions, containment mismatch, slash-separated multi-options, spacing/language drift, numeral/tier/title/place mismatch."""
+    if '譯名撞名' in reasons or '同音姓氏／譯名分歧' in reasons or '人名含多個候選（/）' in reasons or '譯名含多個候選（/）' in reasons:
         return True
 
-    if any(_is_person_category(e.get('category', '')) and re.search(r'[|/／]', e.get('dst', '')) for e in entries):
+    if any(re.search(r'[|/／]', e.get('dst', '')) for e in entries):
         return True
 
     non_empty_dsts = [e['dst'] for e in entries if e['dst']]
@@ -823,7 +823,7 @@ def _build_unify_system_prompt(output_language: str = 'zh-HK') -> str:
         '5. 其他專有名詞（事件、活動、稱號、道具、技能、貴族家族、階位系列）與外語譯名：統一核心詞根、間隔號（·）與系列後綴格式（例如 크리스마스 소녀＋크리스마스의 작은 요정；발렌타인＋발렌타인 공작가；하급 포션＋상급 포션 → 統一後綴為 藥水）。\n'
         '6. 同系列數字／序號（1팀／2팀）：全系列強制統一一種數字表示法（全數採用 `設計一組／設計二組` 或全數採用 `設計1組／設計2組`，嚴禁混用）。\n'
         '7. 跨角色職稱統一：相同韓文職稱（如 윤 과장 尹課長＋김 과장 金科長＋과장님）須統一為同一個中文職稱（如全數統一為 課長）。\n'
-        '8. 解決譯名撞名與人名斜線多譯：若不同韓文詞條被誤譯成完全相同的中文（譯名撞名），須為不同角色區隔譯名；若任何角色／人名譯名含斜線 `/` 多選一（如「海柱/海週/海宙」或「韓海週/韓海柱」），必須收斂為**唯一單一譯名**並與關聯全名用字對齊。\n'
+        '8. 解決譯名撞名與斜線多譯：若不同韓文詞條被誤譯成完全相同的中文（譯名撞名），須為不同詞條區隔譯名；**所有分類**（人名、組織、地名、職稱、事件設定等）之譯名若含斜線 `/` 多選一（如「海柱/海週」「保鑣/警衛」「老闆/社長」），一律必須收斂為**唯一單一譯名**並與關聯詞條用字對齊。\n'
         '9. 嚴格保留原則與 JSON 輸出：絕不可刪除或遺漏任何韓文原文詞條；只返回確實需要更改譯名的項目，格式必須為 {"proposals": [...]}。'
     )
 
@@ -844,14 +844,13 @@ def unify_related_names(
     Never mutates or deletes input glossary entries; returns proposals for user approval.
     """
     clusters = find_related_name_clusters(glossary)
-    # Collect standalone person entries whose dst still contains '/' alternatives so unify_related_names also resolves them
+    # Collect standalone entries across all categories whose dst still contains '/' alternatives
     clustered_srcs = {e['src'] for c in clusters for e in c.get('entries', [])}
     slash_solo_entries = [
         _normalize_entry(item)
         for item in (glossary or [])
         if isinstance(item, dict)
         and (_normalize_entry(item)['src'] not in clustered_srcs)
-        and _is_person_category(_normalize_entry(item)['category'])
         and re.search(r'[|/／]', _normalize_entry(item)['dst'])
     ]
     if slash_solo_entries:
@@ -860,7 +859,7 @@ def unify_related_names(
             clusters.append({
                 'cluster_id': next_cid,
                 'has_mismatch': True,
-                'reasons': ['人名含多個候選（/）'],
+                'reasons': ['譯名含多個候選（/）'],
                 'entries': slash_solo_entries[start:start + 15],
             })
             next_cid += 1
@@ -1025,7 +1024,7 @@ def unify_related_names(
                 continue
             orig_dst = current_by_src[src]['dst']
             suggested = str(prop.get('suggested_translation') or '').strip()
-            if _is_person_category(current_by_src[src].get('category', '')) and re.search(r'[|/／]', suggested):
+            if re.search(r'[|/／]', suggested):
                 parts = [p.strip() for p in re.split(r'[|/／]+', suggested) if p.strip()]
                 suggested = parts[0] if parts else suggested
             if to_trad and suggested:

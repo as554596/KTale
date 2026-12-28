@@ -353,7 +353,7 @@ class GlossaryExtractor:
             protocol_section = f"""【強制輸出協議（不可覆蓋）】
 請嚴格返回 JSON 陣列格式的術語列表，每個術語包含：
 - src: 原文術語
-- dst: {effective_target_label}翻譯（**人名／角色／人物／固定專有名詞必須嚴格保持唯一單一譯名，絕不可使用 `/` 列出多個候選字**，例如不可寫成「海柱/海週/海宙」，只能選定唯一一個；僅限非人名之多義詞依不同語境存在 >1 個合理譯法時，才可用半形斜線 / 分隔列出，例如「公司內部/男子」，讓翻譯階段依前後文自行擇一）
+- dst: {effective_target_label}翻譯（**所有分類一律只填寫唯一單一的譯名，嚴禁使用 `/` 列出多個候選譯名或近義詞**；例如不可寫成「海柱/海週/海宙」、「保鑣/警衛」或「老闆/社長」，只能依上下文選定最適切的一個。若遇無需鎖定譯法的通用多義普通詞，請略過不提取）
 - info: 分類（**完全依照上方使用者自定義提示詞定義的分類名稱與規則填寫**，切勿擅自改成未指定的固定分類或強迫拆分性別）
 
 格式範例（`info` 值請完全依上方提示詞決定）：
@@ -364,7 +364,7 @@ class GlossaryExtractor:
 
 重要：
 - 嚴格遵守上方自定義提示詞對提取範圍與 `info` 分類名稱的定義
-- **所有角色／人物／人名只允許單一統一譯名**，禁止在 `dst` 內用 `/` 並存多個譯名；非人名多義詞才可用 `/` 分隔
+- **所有分類（人名、組織、地名、稱號職稱、事件設定等）一律只允許單一統一譯名**，禁止在 `dst` 內使用 `/` 並存多個譯名
 - 只返回合法的 JSON 陣列，不要 Markdown 表格或其他說明文字"""
         else:
             style_section = """提取規則：
@@ -382,7 +382,7 @@ class GlossaryExtractor:
             protocol_section = f"""【強制輸出協議（不可覆蓋）】
 請嚴格返回 JSON 陣列格式的術語列表，每個術語包含：
 - src: 原文術語
-- dst: {effective_target_label}翻譯（**人名／角色必須嚴格保持單一音譯／譯名，絕不可用 `/` 並存多個候選名**；僅限非人名多義術語依不同語境確實存在 >1 個合理譯法時，才以半形斜線 / 分隔列出，例如「公司內部/男子」，讓翻譯階段依前後文自行擇一）
+- dst: {effective_target_label}翻譯（**所有分類一律只填寫唯一單一的譯名，嚴禁使用 `/` 列出多個候選譯名或近義詞**；例如不可寫成「海柱/海週」或「保鑣/警衛」，只能依上下文選定最適切的一個。若遇隨語境改變含義的通用普通詞，請略過不提取）
 - info: 分類（**對於人名，必須標註性別：男性人名/女性人名/性別不明**；其他為：地名/專有名詞等）
 
 格式範例：
@@ -390,14 +390,13 @@ class GlossaryExtractor:
   {{"src": "노아", "dst": "諾亞", "info": "男性人名"}},
   {{"src": "소피아", "dst": "索菲亞", "info": "女性人名"}},
   {{"src": "갤러리", "dst": "畫廊", "info": "地名/場所"}},
-  {{"src": "사내", "dst": "公司內部/男子", "info": "其他"}},
   {{"src": "드래곤 길드", "dst": "龍之公會", "info": "組織"}}
 ]
 
 重要：
 - 人名必須判斷性別（根據文本中的代詞、描述、互動推斷）
 - 如果完全無法判斷性別，標註為「性別不明」
-- **人名／角色／單義詞禁止出現 `/` 多個候選譯名**；僅非人名多義詞才可用 `/` 分隔
+- **所有分類一律只允許單一統一譯名**，禁止在 `dst` 內使用 `/` 並存多個譯名
 - 只返回合法的 JSON 陣列，不要 Markdown 表格或其他說明文字"""
 
         return f"""請從使用者提供的{source_lang}文本中提取需要翻譯的術語，並提供{effective_target_label}翻譯。
@@ -550,11 +549,11 @@ class GlossaryExtractor:
 
     def _normalize_candidates(self, candidates):
         """
-        Normalize candidate terms (deduplicate, enforce single unified translation for person names,
-        align given-name variants with full names, and keep '/' polysemy only for non-person terms).
+        Normalize candidate terms (deduplicate and converge EVERY category to a single unified translation
+        via chunk voting and full-name/compound-stem alignment).
         """
         seen = {}
-        person_votes = {}  # src -> Counter of candidate single translations
+        term_votes = {}  # src -> Counter of candidate single translations
         order_counter = 0
 
         for item in candidates:
@@ -564,7 +563,6 @@ class GlossaryExtractor:
 
             raw_dst = str(item.get('dst', '') or '').strip()
             info = str(item.get('info', '') or item.get('category', '') or '').strip()
-            is_person = _is_person_category(info)
 
             if src not in seen:
                 order_counter += 1
@@ -573,40 +571,30 @@ class GlossaryExtractor:
                     'dst': '',
                     'info': info,
                     '_order': order_counter,
-                    '_is_person': is_person,
+                    '_is_person': _is_person_category(info),
                 }
             else:
                 if not seen[src]['info'] and info:
                     seen[src]['info'] = info
-                if is_person:
+                if _is_person_category(info):
                     seen[src]['_is_person'] = True
 
             if not raw_dst:
                 continue
 
-            if seen[src]['_is_person'] or _is_person_category(seen[src]['info']):
-                seen[src]['_is_person'] = True
-                votes = person_votes.setdefault(src, Counter())
-                parts = _split_slash_candidates(raw_dst)
-                if len(parts) == 1:
-                    votes[parts[0]] += 2  # Single decisive translation weighs higher than slash lists
-                else:
-                    for p in parts:
-                        votes[p] += 1
-                if not seen[src]['dst'] and parts:
-                    seen[src]['dst'] = parts[0]
+            votes = term_votes.setdefault(src, Counter())
+            parts = _split_slash_candidates(raw_dst)
+            if len(parts) == 1:
+                votes[parts[0]] += 2  # Single decisive translation weighs higher than slash lists
             else:
-                existing_parts = _split_slash_candidates(seen[src].get('dst', ''))
-                for part in _split_slash_candidates(raw_dst):
-                    if part and part not in existing_parts and len(existing_parts) < 3:
-                        existing_parts.append(part)
-                seen[src]['dst'] = '/'.join(existing_parts)
+                for p in parts:
+                    votes[p] += 1
+            if not seen[src]['dst'] and parts:
+                seen[src]['dst'] = parts[0]
 
-        # Pick single highest-voted translation for every person/character entry
+        # Pick single highest-voted translation for EVERY term across all categories
         for src, entry in seen.items():
-            if not entry['_is_person']:
-                continue
-            votes = person_votes.get(src)
+            votes = term_votes.get(src)
             if votes:
                 best_dst = max(votes.items(), key=lambda kv: (kv[1], 1 if kv[0] == entry['dst'] else 0))[0]
                 entry['dst'] = best_dst
@@ -622,8 +610,8 @@ class GlossaryExtractor:
             given_src = full_src[1:]
             if given_src not in seen or not seen[given_src]['_is_person']:
                 continue
-            full_votes = person_votes.get(full_src) or Counter({seen[full_src]['dst']: 1})
-            given_votes = person_votes.get(given_src) or Counter({seen[given_src]['dst']: 1})
+            full_votes = term_votes.get(full_src) or Counter({seen[full_src]['dst']: 1})
+            given_votes = term_votes.get(given_src) or Counter({seen[given_src]['dst']: 1})
             best_pair = None
             best_score = -1
             for f_cand, fv in full_votes.items():
@@ -640,6 +628,26 @@ class GlossaryExtractor:
             if best_pair and best_score >= 100:
                 seen[full_src]['dst'] = best_pair[0]
                 seen[given_src]['dst'] = best_pair[1]
+
+        # Also align non-person short <-> compound stems when multi-option votes exist (e.g. 한명 + 한명그룹)
+        all_srcs = list(seen.keys())
+        for short_src in all_srcs:
+            if len(short_src) < 2 or seen[short_src]['_is_person']:
+                continue
+            short_votes = term_votes.get(short_src)
+            if not short_votes or len(short_votes) <= 1:
+                continue
+            siblings = [
+                seen[long_src]['dst']
+                for long_src in all_srcs
+                if long_src != short_src and len(long_src) > len(short_src) and short_src in long_src and seen[long_src]['dst']
+            ]
+            if siblings:
+                best_cand = max(
+                    short_votes.items(),
+                    key=lambda kv: ((100 if any(kv[0] in sb for sb in siblings) else 0) + kv[1], 1 if kv[0] == seen[short_src]['dst'] else 0),
+                )[0]
+                seen[short_src]['dst'] = best_cand
 
         out = []
         for entry in sorted(seen.values(), key=lambda x: x['_order']):
