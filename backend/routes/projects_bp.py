@@ -9,6 +9,7 @@ import tempfile
 import time
 import uuid
 import zipfile
+from typing import Optional
 
 from flask import Blueprint, after_this_request, g, jsonify, request, send_file
 from werkzeug.utils import secure_filename
