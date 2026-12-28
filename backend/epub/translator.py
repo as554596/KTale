@@ -440,6 +440,56 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
 
         parser.translate_epub(epub_path, translated_nodes, output_path)
 
+        # Unify & translate any missed TOC chapter headings (toc.ncx / nav.xhtml) and <dc:title>
+        if not was_stopped and output_path and os.path.exists(output_path):
+            try:
+                from epub.epub_builder import inspect_chapters_from_file
+                from epub.toc_unifier import (
+                    audit_toc_and_title,
+                    rewrite_epub_toc_and_title_inplace,
+                    unify_toc_and_title_with_ai,
+                )
+
+                epub_info = inspect_chapters_from_file(output_path)
+                pre_audit = audit_toc_and_title(epub_info.get("title") or "", epub_info.get("chapters") or [])
+                if pre_audit.get("has_issues"):
+                    if callback:
+                        callback({
+                            'current': total_nodes,
+                            'total': total_nodes,
+                            'percent': 97,
+                            'message': '正在偵測並統一 EPUB 書名與章節目錄...'
+                        })
+                    toc_client = None
+                    if api_key:
+                        try:
+                            from app_state import _build_openai_client
+                            toc_client = _build_openai_client(api_key, base_url, max_concurrency=1)
+                        except Exception:
+                            toc_client = openai.OpenAI(api_key=api_key, base_url=base_url)
+                    unified = unify_toc_and_title_with_ai(
+                        epub_info.get("title") or "",
+                        epub_info.get("chapters") or [],
+                        client=toc_client,
+                        model=model,
+                        glossary=glossary if isinstance(glossary, list) else None,
+                        output_language=output_language or target_lang or "zh-HK",
+                    )
+                    by_href = {
+                        str(ch.get("source_href") or ""): str(ch.get("title") or "")
+                        for ch in unified.get("chapters", [])
+                        if ch.get("source_href") and ch.get("title")
+                    }
+                    ordered = [str(ch.get("title") or "") for ch in unified.get("chapters", [])]
+                    rewrite_epub_toc_and_title_inplace(
+                        output_path,
+                        new_book_title=unified.get("book_title") or "",
+                        chapter_title_by_href=by_href,
+                        chapter_titles_ordered=ordered,
+                    )
+            except Exception as toc_exc:
+                print(f"[EPUB TOC Unify] warning: {toc_exc}")
+
         if callback:
             callback({
                 'current': processed_count if was_stopped else total_nodes,

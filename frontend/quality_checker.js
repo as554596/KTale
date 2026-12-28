@@ -559,7 +559,7 @@ async function loadQualityReport(preserveDirty = false) {
             const sum = rep.summary || {};
             const fType = (data.file_type || rep.file_type || 'txt').toLowerCase();
             const title = _extractCleanBookTitle(rep.output_file, tid, volNum);
-            bookMetaByTaskId.set(tid, { volNum, title, fileType: fType });
+            bookMetaByTaskId.set(tid, { volNum, title, fileType: fType, tocAudit: rep.toc_audit || null });
             _syncAiSuggestionsFromReport(rep.ai_suggestions, tid);
 
             aggTotal += (data.total_items ?? rep.total_items ?? sum.total ?? 0);
@@ -790,6 +790,85 @@ function _populateBookFilter() {
     sel.style.display = 'inline-block';
 }
 
+function _renderQcTocAuditBanner() {
+    const banner = document.getElementById('qcTocAuditBanner');
+    const textEl = document.getElementById('qcTocAuditText');
+    if (!banner || !textEl) return;
+
+    const issueEntries = [];
+    if (isMultiBookMode) {
+        bookMetaByTaskId.forEach((meta, tid) => {
+            if (meta.fileType === 'epub' && meta.tocAudit && meta.tocAudit.has_issues) {
+                issueEntries.push({ tid, title: meta.title, audit: meta.tocAudit });
+            }
+        });
+    } else if (reportFileType === 'epub' && qualityReport && qualityReport.toc_audit && qualityReport.toc_audit.has_issues) {
+        issueEntries.push({ tid: currentTaskId, title: '', audit: qualityReport.toc_audit });
+    }
+
+    if (!issueEntries.length) {
+        banner.style.display = 'none';
+        return;
+    }
+    const totalUntrans = issueEntries.reduce((s, e) => s + (e.audit.untranslated_count || 0), 0);
+    const totalIncon = issueEntries.reduce((s, e) => s + (e.audit.inconsistent_count || 0), 0);
+    const titleUntransCount = issueEntries.filter(e => e.audit.book_title_untranslated).length;
+    const parts = [];
+    if (titleUntransCount) parts.push(`${titleUntransCount} 冊書名未翻譯`);
+    if (totalUntrans) parts.push(`目錄名漏翻共 ${totalUntrans} 章`);
+    if (totalIncon) parts.push(`目錄譯名／標點不統一 ${totalIncon} 章`);
+    textEl.textContent = `EPUB 目錄／書名檢查：${parts.join('、')}`;
+    banner.style.display = 'flex';
+}
+
+async function qcUnifyTocTitles() {
+    const btn = document.getElementById('btnQcUnifyToc');
+    const targets = [];
+    if (isMultiBookMode) {
+        bookMetaByTaskId.forEach((meta, tid) => {
+            if (meta.fileType === 'epub' && meta.tocAudit && meta.tocAudit.has_issues) {
+                targets.push(tid);
+            }
+        });
+    } else if (currentTaskId) {
+        targets.push(currentTaskId);
+    }
+    if (!targets.length) return;
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'AI 統一寫回中...';
+    }
+    try {
+        let totalUpdated = 0;
+        for (const tid of targets) {
+            const resp = await fetch('/api/epub/unify-toc-titles', {
+                method: 'POST',
+                headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ task_id: tid, apply_to_file: true }),
+            });
+            const data = await resp.json();
+            if (!resp.ok || data.status !== 'success') {
+                throw new Error(data.error || '目錄統一失敗');
+            }
+            totalUpdated += Number(data.changed_count || 0);
+            if (!isMultiBookMode && qualityReport) {
+                qualityReport.toc_audit = data.toc_audit;
+            } else if (bookMetaByTaskId.has(tid)) {
+                bookMetaByTaskId.get(tid).tocAudit = data.toc_audit;
+            }
+        }
+        _renderQcTocAuditBanner();
+        showToast(`已完成統一並寫回 EPUB（共更新 ${totalUpdated} 個章節目錄）`);
+    } catch (err) {
+        showToast('目錄統一失敗：' + (err.message || err));
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = 'AI 一鍵統一書名／目錄並寫回';
+        }
+    }
+}
+
 function onBookFilterChange(tidVal) {
     selectedBookTaskId = tidVal || '';
     applyFilter(currentFilter);
@@ -813,6 +892,7 @@ function displayReport() {
     document.getElementById('actionBar').style.display = 'flex';
 
     _updateFilterCounts();
+    _renderQcTocAuditBanner();
     _populateBookFilter();
     _populateChapterFilter();
 
@@ -1607,6 +1687,7 @@ function _recomputeLiveReportSummary() {
         }
     }
     _updateFilterCounts();
+    _renderQcTocAuditBanner();
 }
 
 function _setCardRetryBusy(uidKey, isBusy) {
@@ -3072,6 +3153,7 @@ async function startAiReview() {
     } finally {
         aiReviewRunning = false;
         _updateFilterCounts();
+    _renderQcTocAuditBanner();
         renderParagraphs();
     }
 }
@@ -3726,6 +3808,7 @@ async function sendQcAiAssist(mode = 'chat') {
             suggestions: allSuggs,
         });
         _updateFilterCounts();
+    _renderQcTocAuditBanner();
         _updateAiReviewBar();
         renderParagraphs();
         _renderQcAiAssistHistory();

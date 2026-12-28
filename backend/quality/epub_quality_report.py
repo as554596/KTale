@@ -819,6 +819,18 @@ def generate_epub_quality_report(
         rescore=True,
     )
 
+    if output_epub_path and os.path.exists(output_epub_path):
+        try:
+            from epub.toc_unifier import audit_epub_toc_file
+
+            toc_audit = audit_epub_toc_file(output_epub_path)
+            report["toc_audit"] = toc_audit
+            report["summary"]["toc_untranslated_count"] = int(toc_audit.get("untranslated_count") or 0)
+            report["summary"]["toc_inconsistent_count"] = int(toc_audit.get("inconsistent_count") or 0)
+            report["summary"]["book_title_untranslated"] = bool(toc_audit.get("book_title_untranslated"))
+        except Exception:
+            pass
+
     target_report_path = report_path or (
         f"{Path(output_epub_path).with_suffix('')}_quality_report.json" if output_epub_path else ""
     )

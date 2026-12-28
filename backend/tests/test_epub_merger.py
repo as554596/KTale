@@ -736,15 +736,17 @@ def test_txt_multi_volume_merge_toc_editor_cover_and_upload_inheritance(client, 
             assert nav.index("置頂章節") < nav.index("重命名第一天")
             assert "#632222" in zf.read("OEBPS/Images/cover.svg").decode("utf-8")
 
-    # 5. Cover candidates endpoint always includes editorial SVG previews & supports web image search + custom query
+    # 5. Cover candidates endpoint supports Ridibooks, web images, and og:image webpage URLs
     import json
     import urllib.request
     import html as _html
+    from epub.epub_builder import fetch_cover_from_url
 
     class _FakeResp:
-        def __init__(self, body: bytes):
+        def __init__(self, body: bytes, ctype: str = "text/html; charset=utf-8"):
             self._body = body
-        def read(self):
+            self.headers = {"Content-Type": ctype}
+        def read(self, _n=None):
             return self._body
         def __enter__(self):
             return self
@@ -760,20 +762,52 @@ def test_txt_multi_volume_merge_toc_editor_cover_and_upload_inheritance(client, 
         }))
         + '"></a>'
     ).encode("utf-8")
+    sample_ridi = (
+        '<html><script id="__NEXT_DATA__" type="application/json">'
+        + json.dumps({
+            "props": {"pageProps": {"books": [{"title": "브로드웨이 블루스", "thumbnail": {"xxlarge": "https://img.ridicdn.net/cover/6121000566/xxlarge#1"}}]}}
+        })
+        + "</script></html>"
+    ).encode("utf-8")
+    sample_aladin_page = (
+        '<!doctype html><html><head>'
+        '<meta property="og:image" content="https://image.aladin.co.kr/product/40593/37/cover500/test.jpg">'
+        "</head></html>"
+    ).encode("utf-8")
+    tiny_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
 
     def fake_urlopen(req, timeout=5):
         u = req.full_url if hasattr(req, "full_url") else str(req)
+        if "ridibooks.com/search" in u:
+            return _FakeResp(sample_ridi)
         if "bing.com/images/search" in u:
             return _FakeResp(sample_bing)
-        return _FakeResp(b"{}")
+        if "aladin.co.kr/m/mseriesitem.aspx" in u:
+            return _FakeResp(sample_aladin_page)
+        if "image.aladin.co.kr/product/" in u:
+            return _FakeResp(tiny_jpg, "image/jpeg")
+        return _FakeResp(b"{}", "application/json")
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-    cov_resp = client.post("/api/epub/cover-candidates", headers=headers, json={"title": "星塵物語", "query": "천사는 천칭 표지"})
+    cov_resp = client.post(
+        "/api/epub/cover-candidates",
+        headers=headers,
+        json={"title": "브로드웨이 블루스", "query": "브로드웨이 블루스 체심 표지"},
+    )
     assert cov_resp.status_code == 200
     cov_json = cov_resp.get_json()
-    assert cov_json["query"] == "천사는 천칭 표지"
-    assert any(c.get("kind") == "url" and c.get("url") == "https://cdn.example.com/angel_cover.jpg" and c.get("source") == "網頁圖片" for c in cov_json["candidates"])
-    assert any(c.get("kind") == "svg" for c in cov_json["candidates"])
+    assert cov_json["query"] == "브로드웨이 블루스 체심 표지"
+    cands = cov_json["candidates"]
+    assert any(c.get("source") == "Ridibooks" and "6121000566" in c.get("url", "") for c in cands)
+    assert any(c.get("source") == "網頁圖片" and c.get("url") == "https://cdn.example.com/angel_cover.jpg" for c in cands)
+    assert any(c.get("kind") == "svg" for c in cands)
+
+    # Pasting a book webpage URL automatically extracts og:image cover bytes
+    import epub.epub_builder as eb
+    monkeypatch.setattr(eb, "_is_public_http_url", lambda _u: True)
+    extracted_bytes, extracted_name = fetch_cover_from_url("https://www.aladin.co.kr/m/mseriesitem.aspx?SRID=1346124")
+    assert extracted_bytes == tiny_jpg
+    assert extracted_name == "cover.jpg"
 
     # 6. Progress endpoint returns live activity timestamp and step label
     import routes.translate_bp as translate_bp
@@ -793,3 +827,152 @@ def test_txt_multi_volume_merge_toc_editor_cover_and_upload_inheritance(client, 
         assert pj["step_label"] == "正文翻譯中"
     finally:
         translate_bp.tasks.pop("t_live_prog", None)
+
+
+def test_toc_untranslated_detection_ai_unification_and_report_integration(client, tmp_path, monkeypatch):
+    import json
+    from epub.toc_unifier import audit_epub_toc_file, audit_toc_and_title, unify_toc_and_title_with_ai
+    from quality.epub_quality_report import generate_epub_quality_report
+
+    # 1. Detect untranslated book title, untranslated chapters (78-79), and period/prefix inconsistencies
+    sample_chapters = [
+        {"title": "百老匯藍調。74", "preview": "百老匯藍調。74 / 「尤金。」"},
+        {"title": "百老滙藍調. 75", "preview": "百老匯藍調。75 / 「沒事吧？」"},
+        {"title": "百老匯藍調。76", "preview": "百老匯藍調。76 / 內容"},
+        {"title": "브로드웨이 블루스. 78", "preview": "百老匯藍調。78 / 「無法接受……」"},
+        {"title": "브로드웨이 블루스. 79", "preview": "百老匯藍調。79 / 把那件襯衫脫下。"},
+    ]
+    audit = audit_toc_and_title("브로드웨이 블루스", sample_chapters)
+    assert audit["book_title_untranslated"] is True
+    assert audit["untranslated_indices"] == [3, 4]
+    assert set(audit["inconsistent_indices"]) == {0, 1, 2}
+    assert audit["has_issues"] is True
+
+    # 2. Template-compressed AI unification + deterministic fallback
+    res_det = unify_toc_and_title_with_ai("브로드웨이 블루스", sample_chapters, client=None)
+    assert res_det["toc_audit"]["has_issues"] is False
+    assert res_det["chapters"][3]["title"] == "百老匯藍調. 78"
+    assert res_det["chapters"][0]["title"] == "百老匯藍調. 74"
+
+    # Mock OpenAI client to verify 1-call template AI unification
+    class _FakeMsg:
+        content = json.dumps({
+            "book_title": "百老匯藍調",
+            "chapter_templates": {
+                "百老匯藍調。{N}": "百老匯藍調. {N}",
+                "百老滙藍調. {N}": "百老匯藍調. {N}",
+                "브로드웨이 블루스. {N}": "百老匯藍調. {N}",
+            },
+        }, ensure_ascii=False)
+
+    class _FakeChoice:
+        message = _FakeMsg()
+
+    class _FakeResp:
+        choices = [_FakeChoice()]
+
+    class _FakeCompletions:
+        calls = 0
+        def create(self, **kwargs):
+            self.calls += 1
+            return _FakeResp()
+
+    class _FakeChat:
+        completions = _FakeCompletions()
+
+    class _FakeClient:
+        chat = _FakeChat()
+
+    fake_cli = _FakeClient()
+    res_ai = unify_toc_and_title_with_ai("브로드웨이 블루스", sample_chapters, client=fake_cli, model="test-model")
+    assert fake_cli.chat.completions.calls == 1
+    assert res_ai["book_title"] == "百老匯藍調"
+    assert [c["title"] for c in res_ai["chapters"]] == [
+        "百老匯藍調. 74",
+        "百老匯藍調. 75",
+        "百老匯藍調. 76",
+        "百老匯藍調. 78",
+        "百老匯藍調. 79",
+    ]
+    assert res_ai["toc_audit"]["has_issues"] is False
+
+    # 3. EPUB quality report includes toc_audit + POST /api/epub/unify-toc-titles rewrites EPUB cleanly
+    from epub.epub_builder import rebuild_epub_chapters
+
+    ep_src = tmp_path / "src_ko.epub"
+    ep_out = tmp_path / "translated_broken_toc.epub"
+    rebuild_epub_chapters(
+        [
+            {"title": "브로드웨이 블루스. 74", "paragraphs": ["브로드웨이 블루스. 74", "문장 1."]},
+            {"title": "브로드웨이 블루스. 78", "paragraphs": ["브로드웨이 블루스. 78", "문장 2."]},
+        ],
+        ep_src,
+        title="브로드웨이 블루스",
+    )
+    rebuild_epub_chapters(
+        [
+            {"title": "百老匯藍調。74", "paragraphs": ["百老匯藍調。74", "句子一。"]},
+            {"title": "브로드웨이 블루스. 78", "paragraphs": ["百老匯藍調。78", "句子二。"]},
+        ],
+        ep_out,
+        title="브로드웨이 블루스",
+    )
+    rep = generate_epub_quality_report(str(ep_src), str(ep_out))
+    assert rep["toc_audit"]["book_title_untranslated"] is True
+    assert rep["toc_audit"]["untranslated_count"] == 1
+    assert rep["summary"]["toc_untranslated_count"] == 1
+
+    db.upsert_user("uid-epub-a", "epuba@example.com", "EPUB User A", "password")
+    headers = {"Authorization": "Bearer token-epub-a"}
+    import routes.projects_bp as projects_bp
+    monkeypatch.setattr(projects_bp, "_is_safe_download_path", lambda _p: True)
+    proj = db.create_project(
+        "uid-epub-a",
+        "broadway.epub",
+        "epub",
+        target_lang="zh-HK",
+        status="completed",
+        meta={"file_path": str(ep_src), "result_file": str(ep_out)},
+    )
+
+    monkeypatch.setattr(projects_bp, "_build_openai_client", lambda *a, **kw: _FakeClient())
+    monkeypatch.setattr(projects_bp, "_resolve_llm_config", lambda *a, **kw: ("fake-k", "https://api.example.com", "test-model"))
+
+    resp = client.post(
+        "/api/epub/unify-toc-titles",
+        headers=headers,
+        json={"project_id": proj["id"], "apply_to_file": True},
+    )
+    assert resp.status_code == 200
+    rdata = resp.get_json()
+    assert rdata["book_title"] == "百老匯藍調"
+    assert rdata["toc_audit"]["has_issues"] is False
+
+    # Re-audit EPUB file on disk to confirm <dc:title>, toc.ncx, and nav.xhtml were all updated
+    after_audit = audit_epub_toc_file(ep_out)
+    assert after_audit["book_title"] == "百老匯藍調"
+    assert after_audit["has_issues"] is False
+    with zipfile.ZipFile(ep_out, "r") as zf:
+        assert zf.infolist()[0].filename == "mimetype"
+        assert zf.infolist()[0].compress_type == zipfile.ZIP_STORED
+        assert any("句子二。" in zf.read(n).decode("utf-8", errors="ignore") for n in zf.namelist() if n.endswith(".xhtml"))
+
+    # 4. Pure book-title cover cleaning strips author prefix, bundle suffix, and volume numbers
+    from epub.epub_builder import _build_default_image_query, _clean_cover_search_title
+    cleaned = _clean_cover_search_title("[유영하브] 입 벌린 밤 (2) 합본.epub")
+    assert cleaned == "입 벌린 밤"
+    assert _build_default_image_query(cleaned, author="작자미상") == "입 벌린 밤"
+
+    # 5. Series custom volume reordering persists volume_index in SQLite
+    p1 = db.create_project("uid-epub-a", "vol1.epub", "epub", meta={"series_id": "s_ord", "series_title": "Story", "volume_index": 1})
+    p2 = db.create_project("uid-epub-a", "vol2.epub", "epub", meta={"series_id": "s_ord", "series_title": "Story", "volume_index": 2})
+    reord = client.post(
+        "/api/projects/series/reorder",
+        headers=headers,
+        json={"series_id": "s_ord", "ordered_project_ids": [p2["id"], p1["id"]]},
+    )
+    assert reord.status_code == 200
+    assert (db.get_project(p2["id"], user_uid="uid-epub-a")["meta"] or {}).get("volume_index") == 1
+    assert (db.get_project(p1["id"], user_uid="uid-epub-a")["meta"] or {}).get("volume_index") == 2
+
+

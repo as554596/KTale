@@ -80,7 +80,7 @@ PUNCTUATION_FIX_RULES: Tuple[Dict[str, str], ...] = (
         "id": "comma_before_transition",
         "label": "轉折因果詞前補逗號",
         "description": "在空格隔開的「但／然而／不過／可是／卻／所以／因此／因而」前自動補全逗號",
-        "pattern": r"(?<![。！？，；：、「『\n\-—])([\u4e00-\u9fff])\s+(但|然而|不過|可是|卻|所以|因此|因而|不过|却)",
+        "pattern": r"(?<![。！？，；：、「『“‘\n\-—])([\u4e00-\u9fff])\s+(但|然而|不過|可是|卻|所以|因此|因而|不过|却)",
         "replacement": r"\1，\2",
         "example_before": "雖然已經很晚 但他還是出門了",
         "example_after": "雖然已經很晚，但他還是出門了",

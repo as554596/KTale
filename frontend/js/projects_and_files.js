@@ -48,11 +48,7 @@ function navigateTo(page) {
 
     document.querySelectorAll('.workflow-pill').forEach(pill => {
         pill.classList.remove('active');
-        const step = pill.dataset.step;
-        if (
-            step === page ||
-            (step === 'glossary-extract' && (page === 'glossary-extract' || page === 'glossary-review'))
-        ) {
+        if (pill.dataset.step === page) {
             pill.classList.add('active');
         }
     });
@@ -64,20 +60,21 @@ function navigateTo(page) {
     }
 
     const titles = {
-        'files': '專案與上傳',
+        'files': '上傳與專案',
         'glossary-extract': '術語提取',
         'glossary-review': '術語校對',
-        'translate': '翻譯與斷點進度',
+        'translate': '翻譯與進度',
         'quality-check': '校對與匯出',
-        'post-replace': '譯後替換',
-        'toc-editor': 'EPUB 目錄與封面',
-        'assistant': 'AI 閱讀與改名助手',
+        'post-replace': '譯後整理',
+        'toc-editor': 'EPUB 工具箱',
+        'assistant': 'AI 閱讀與全書助手',
         'prompts': '提示詞庫',
-        'settings': '已保存 API 與偏好'
+        'settings': 'API 與偏好設定'
     };
     if (titles[page]) {
         document.getElementById('pageTitle').textContent = titles[page];
     }
+    if (window.innerWidth <= 900) closeSidebar();
 
     if (page === 'quality-check') {
         const batchIds = Array.isArray(state.completedBatchTasks)
@@ -1113,14 +1110,35 @@ function renderSavedProjects() {
                 const gapBadge = gapCheck.missing.length > 0
                     ? `<span class="badge" style="background:var(--accent-amber-bg);color:#8A5414;border-color:#E5C896;" title="偵測到可能遺漏的卷號">⚠️ 疑缺第 ${gapCheck.missing.join('、')} 卷</span>`
                     : '';
-                const volsHtml = vols.map((v, idx) => {
-                    const vp = v.progress || {};
-                    const vpct = Number(vp.percent || 0);
-                    const vtag = v.status === 'completed' ? '✓ 完成' : (vpct > 0 ? `${vpct}%` : _statusLabel(v.status));
-                    const vInfo = _parseVolumeInfo(v.original_filename || v.filename || '');
-                    const vLabel = vInfo.volNum ? `第${vInfo.volNum}卷` : (vInfo.isSideStory ? vInfo.label : `第${idx + 1}卷`);
-                    return `<span class="badge ${v.status === 'completed' ? 'badge-completed' : ''}" style="font-size:11px;padding:3px 7px;" title="${escapeHtml(v.filename)}">${escapeHtml(vLabel)} · ${vtag}</span>`;
-                }).join('');
+                const volsHtml = (_editingSeriesOrderSid === entry.seriesId)
+                    ? `<div style="width:100%;display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+                        ${vols.map((v, idx) => {
+                            const vInfo = _parseVolumeInfo(v.original_filename || v.filename || '');
+                            const vLabel = vInfo.volNum ? `第${vInfo.volNum}卷` : (vInfo.isSideStory ? vInfo.label : `第${idx + 1}卷`);
+                            const cleanVName = _cleanDisplayProjectTitle(v.original_filename || v.filename || v.id);
+                            return `
+                                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;background:var(--bg-canvas);border:1px solid var(--border-hairline);border-radius:6px;">
+                                    <span style="font-size:12.5px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><strong>#${idx + 1}</strong> · ${escapeHtml(vLabel)} · ${escapeHtml(cleanVName)}</span>
+                                    <div style="display:flex;gap:4px;flex-shrink:0;">
+                                        <button type="button" class="btn btn-secondary btn-sm" style="padding:2px 8px;" onclick="moveSeriesVolume('${sid}', ${idx}, -1)" ${idx === 0 ? 'disabled' : ''}>↑</button>
+                                        <button type="button" class="btn btn-secondary btn-sm" style="padding:2px 8px;" onclick="moveSeriesVolume('${sid}', ${idx}, 1)" ${idx === vols.length - 1 ? 'disabled' : ''}>↓</button>
+                                    </div>
+                                </div>
+                            `;
+                        }).join('')}
+                        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:4px;">
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="toggleSeriesOrderEditor('${sid}', false)">取消</button>
+                            <button type="button" class="btn btn-primary btn-sm" onclick="saveSeriesVolumeOrder('${sid}')">儲存卷序</button>
+                        </div>
+                       </div>`
+                    : vols.map((v, idx) => {
+                        const vp = v.progress || {};
+                        const vpct = Number(vp.percent || 0);
+                        const vtag = v.status === 'completed' ? '✓ 完成' : (vpct > 0 ? `${vpct}%` : _statusLabel(v.status));
+                        const vInfo = _parseVolumeInfo(v.original_filename || v.filename || '');
+                        const vLabel = vInfo.volNum ? `第${vInfo.volNum}卷` : (vInfo.isSideStory ? vInfo.label : `第${idx + 1}卷`);
+                        return `<span class="badge ${v.status === 'completed' ? 'badge-completed' : ''}" style="font-size:11px;padding:3px 7px;" title="${escapeHtml(v.filename)}">${escapeHtml(vLabel)} · ${vtag}</span>`;
+                    }).join('');
 
                 return `
                     <div class="file-item project-card project-series-card">
@@ -1138,8 +1156,9 @@ function renderSavedProjects() {
                             ${doneCount > 0 ? `<button class="btn btn-secondary btn-sm" onclick="openSeriesQuality('${sid}')">一次校對所有卷</button>` : ''}
                             <button class="btn btn-secondary btn-sm" onclick="openSeriesInAssistant('${sid}')">AI 閱讀助手</button>
                             <button class="btn btn-secondary btn-sm" onclick="openSeriesInTocEditor('${sid}')">編輯目錄 / 轉 EPUB</button>
+                            ${vols.length >= 2 ? `<button class="btn btn-secondary btn-sm" onclick="toggleSeriesOrderEditor('${sid}')">調整卷序</button>` : ''}
                             ${hasAnyResult ? `<button class="btn btn-secondary btn-sm" onclick="downloadSeriesZip('${sid}')">下載全部 ZIP</button>` : ''}
-                            ${hasAnyResult && vols.filter(_isCompletedMergeableProject).length >= 2 ? `<button class="btn btn-secondary btn-sm" onclick="loadSeriesIntoEpubMerger('${sid}', true)">一鍵無損合併 EPUB</button>` : ''}
+                            ${hasAnyResult && vols.filter(_isCompletedMergeableProject).length >= 2 ? `<button class="btn btn-secondary btn-sm" onclick="loadSeriesIntoEpubMerger('${sid}', true)">一鍵無損合併 EPUB</button><button class="btn btn-secondary btn-sm" onclick="loadSeriesIntoEpubMerger('${sid}', false)">調順序後合併</button>` : ''}
                             <button class="btn btn-secondary btn-sm" onclick="ungroupSeries('${sid}')">拆分為單卷</button>
                             <button class="btn btn-danger-outline btn-sm" onclick="deleteSavedSeries('${sid}')">刪除</button>
                         </div>
@@ -1190,6 +1209,70 @@ function renderSavedProjects() {
     }
     _updateMergeToolbar();
     _refreshEpubMergeProjectSelect();
+}
+
+let _editingSeriesOrderSid = '';
+const _pendingSeriesOrderIds = {};
+
+function toggleSeriesOrderEditor(seriesId, forceOpen = null) {
+    const open = forceOpen !== null ? Boolean(forceOpen) : (_editingSeriesOrderSid !== seriesId);
+    if (!open) {
+        _editingSeriesOrderSid = '';
+        delete _pendingSeriesOrderIds[seriesId];
+        renderSavedProjectsList();
+        return;
+    }
+    const entry = _getSeriesEntry(seriesId);
+    if (!entry) return;
+    _editingSeriesOrderSid = seriesId;
+    _pendingSeriesOrderIds[seriesId] = entry.volumes.map(v => v.id);
+    renderSavedProjectsList();
+}
+
+function moveSeriesVolume(seriesId, idx, delta) {
+    const entry = _getSeriesEntry(seriesId);
+    if (!entry) return;
+    const ids = _pendingSeriesOrderIds[seriesId] || entry.volumes.map(v => v.id);
+    const next = idx + delta;
+    if (idx < 0 || next < 0 || next >= ids.length) return;
+    const [item] = ids.splice(idx, 1);
+    ids.splice(next, 0, item);
+    _pendingSeriesOrderIds[seriesId] = ids;
+    // Reflect tentative order on state.projects meta.volume_index for immediate re-render
+    ids.forEach((pid, pos) => {
+        const p = (state.projects || []).find(x => x.id === pid);
+        if (p) p.meta = { ...(p.meta || {}), volume_index: pos + 1 };
+    });
+    renderSavedProjectsList();
+}
+
+async function saveSeriesVolumeOrder(seriesId) {
+    const entry = _getSeriesEntry(seriesId);
+    const ids = _pendingSeriesOrderIds[seriesId] || (entry ? entry.volumes.map(v => v.id) : []);
+    if (!ids.length) return;
+    try {
+        if (state.authStatus && state.authStatus.authenticated) {
+            const resp = await apiFetch('/api/projects/series/reorder', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ series_id: seriesId, ordered_project_ids: ids }),
+            });
+            const data = await resp.json();
+            if (!resp.ok || data.status !== 'success') {
+                throw new Error(data.error || '儲存卷序失敗');
+            }
+        }
+        ids.forEach((pid, pos) => {
+            const p = (state.projects || []).find(x => x.id === pid);
+            if (p) p.meta = { ...(p.meta || {}), volume_index: pos + 1 };
+        });
+        _editingSeriesOrderSid = '';
+        delete _pendingSeriesOrderIds[seriesId];
+        renderSavedProjectsList();
+        showToast('已更新合集各卷順序');
+    } catch (e) {
+        showToast(e.message || '儲存卷序失敗');
+    }
 }
 
 function updateLoadedProjectFileBanner(filename) {
@@ -2236,6 +2319,8 @@ function _loadVolumesIntoEpubMerger(vols, suggestedTitle, autoRun = false) {
     if (autoRun) {
         runEpubMerge();
     } else {
+        navigateTo('toc-editor');
+        switchEpubToolsSubTab('merge');
         const card = document.getElementById('epubMergeCard');
         if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
@@ -2683,6 +2768,7 @@ const _batchReplaceState = {
     files: [],
     rules: [],
     defaultRules: [],
+    simplifiedDefaultRules: [],
     punctuationRules: [],
     selectedPuncRuleIds: null,
     ruleFilter: 'all',
@@ -2739,9 +2825,12 @@ function getGuestPostReplaceConfigPayload() {
     };
 }
 
-function _applyPostReplaceConfigToUI(cfg, defaultRules, punctuationRules) {
+function _applyPostReplaceConfigToUI(cfg, defaultRules, punctuationRules, simplifiedDefaultRules) {
     if (Array.isArray(defaultRules) && defaultRules.length) {
         _batchReplaceState.defaultRules = _cloneReplaceRules(defaultRules);
+    }
+    if (Array.isArray(simplifiedDefaultRules) && simplifiedDefaultRules.length) {
+        _batchReplaceState.simplifiedDefaultRules = _cloneReplaceRules(simplifiedDefaultRules);
     }
     if (Array.isArray(punctuationRules) && punctuationRules.length) {
         _batchReplaceState.punctuationRules = punctuationRules.slice();
@@ -2760,9 +2849,17 @@ function _applyPostReplaceConfigToUI(cfg, defaultRules, punctuationRules) {
         _batchReplaceState.selectedPuncRuleIds = _batchReplaceState.punctuationRules.map(r => r.id);
     }
 
+    const curLang = typeof normalizeOutputLanguage === 'function'
+        ? normalizeOutputLanguage(state.settings?.output_language || 'zh-HK')
+        : (state.settings?.output_language || 'zh-HK');
+    const isSimp = curLang === 'simplified';
+    const defaultPool = isSimp && _batchReplaceState.simplifiedDefaultRules.length
+        ? _batchReplaceState.simplifiedDefaultRules
+        : _batchReplaceState.defaultRules;
+
     const rulesSource = (Array.isArray(cfg.rules) && cfg.rules.length)
         ? cfg.rules
-        : _batchReplaceState.defaultRules;
+        : defaultPool;
     _batchReplaceState.rules = rulesSource.length
         ? _cloneReplaceRules(rulesSource)
         : [{ id: 'custom_0', src: '', dst: '', regex: false, case_sensitive: true, enabled: true, builtin: false, group: '', description: '' }];
@@ -2770,6 +2867,25 @@ function _applyPostReplaceConfigToUI(cfg, defaultRules, punctuationRules) {
     _batchReplaceState.configLoaded = true;
     _renderBatchReplaceRules();
     _renderPunctuationRuleCheckboxes();
+    syncPostReplaceLanguageUI(curLang);
+}
+
+function syncPostReplaceLanguageUI(rawLang) {
+    const norm = typeof normalizeOutputLanguage === 'function'
+        ? normalizeOutputLanguage(rawLang || state.settings?.output_language || 'zh-HK')
+        : String(rawLang || 'zh-HK');
+    const isSimp = norm === 'simplified';
+    const badge = document.getElementById('postReplaceLangModeBadge');
+    if (badge) {
+        badge.textContent = isSimp
+            ? '輸出語系：簡體中文（自動略過繁體規則）'
+            : `輸出語系：${norm === 'zh-TW' ? '台灣繁體' : '香港繁體'}`;
+        badge.className = `badge ${isSimp ? 'badge-processing' : 'badge-completed'}`;
+    }
+    const qSel = document.getElementById('quoteRestoreStyleSelect');
+    if (qSel && !qSel.dataset.userPicked) {
+        qSel.value = isSimp ? 'simplified' : 'traditional';
+    }
 }
 
 async function loadPostReplaceConfig() {
@@ -2790,7 +2906,7 @@ async function loadPostReplaceConfig() {
                 }
             } catch (e) {}
         }
-        _applyPostReplaceConfigToUI(cfg, data.default_rules, data.punctuation_rules);
+        _applyPostReplaceConfigToUI(cfg, data.default_rules, data.punctuation_rules, data.simplified_default_rules);
     } catch (err) {
         console.error('Failed to load post-replace config:', err);
     }
@@ -2833,8 +2949,16 @@ async function savePostReplaceConfig() {
     }
 }
 
-function resetPostReplaceToDefaults() {
-    const defaults = _cloneReplaceRules(_batchReplaceState.defaultRules);
+function resetPostReplaceToDefaults(mode = '') {
+    const resolvedMode = mode || (
+        typeof normalizeOutputLanguage === 'function' && normalizeOutputLanguage(state.settings?.output_language || '') === 'simplified'
+            ? 'simplified'
+            : 'traditional'
+    );
+    const pool = resolvedMode === 'simplified'
+        ? _batchReplaceState.simplifiedDefaultRules
+        : _batchReplaceState.defaultRules;
+    const defaults = _cloneReplaceRules(pool);
     if (!defaults.length) {
         loadPostReplaceConfig();
         return;
@@ -2842,7 +2966,8 @@ function resetPostReplaceToDefaults() {
     const customRules = _cloneReplaceRules(_batchReplaceState.rules.filter(r => r && !r.builtin && r.src));
     _batchReplaceState.rules = [...defaults, ...customRules];
     _renderBatchReplaceRules();
-    showToast(`已恢復 ${defaults.length} 條系統預設繁體符號規則（自訂規則已保留）`);
+    const label = resolvedMode === 'simplified' ? '簡體符號清理規則' : '繁體符號規則';
+    showToast(`已載入 ${defaults.length} 條系統預設${label}（自訂規則已保留，記得按「儲存為永久譯後設定」）`);
 }
 
 function setBatchReplaceRuleFilter(filterVal) {
@@ -3666,42 +3791,55 @@ function clearPickedCover(scope) {
     _syncCoverStatusUI(scope, '');
 }
 
+function _cleanCoverSearchTitleClient(rawTitle) {
+    let t = String(rawTitle || '').trim();
+    t = t.replace(/^(?:\d{10,16}[_-]+)+/, '');
+    t = t.replace(/^(?:\[[^\]]{1,40}\]|\([^)]{1,40}\))\s*/, '');
+    t = t.replace(/\.(?:epub|txt|zh)$/i, '').trim();
+    for (let i = 0; i < 3; i++) {
+        const next = t.replace(
+            /[\s_\-]*(?:[\(（\[][^\)）\]]*(?:권|화|회|부|편|卷|話|集|冊|완결|완|외전|합본|단행본|개정|증보|\d+)[^\)）\]]*[\)）\]]|\(\s*\d+\s*\)|(?:제\s*)?\d+(?:\s*[～~\-]\s*\d+)?\s*(?:권|화|회|장|부|편|卷|話|章|回|集|冊)|(?:vol(?:ume)?\.?|part|ch(?:apter)?\.?)\s*\d+(?:\s*[～~\-]\s*\d+)?|(?:합본판?|완결판?|단행본|개정판|증보판|외전|번외|전집|合集|番外|外傳|完結))+$/i,
+            ''
+        ).trim();
+        if (!next || next === t) break;
+        t = next;
+    }
+    return t || rawTitle;
+}
+
+function _buildCoverPickerBarHtml(scope, queryValue) {
+    return `
+        <div class="cover-search-bar">
+            <input type="text" class="form-input" id="coverSearchInput_${scope}" value="${escapeHtml(queryValue)}" placeholder="直接輸入書名搜尋封面（已自動略過作者與卷數）..." onkeydown="if(event.key==='Enter'){event.preventDefault();runCoverSearch('${scope}');}">
+            <button type="button" class="btn btn-primary btn-sm" onclick="runCoverSearch('${scope}')">搜尋圖片</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="openExternalGoogleImageSearch('${scope}')" title="於新分頁開啟 Google 圖片搜尋，可直接複製圖片 Ctrl+V 或貼回書頁連結（支援 Aladin/Ridibooks 等 og:image 自動擷取）">↗ Google 圖片</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="closeCoverCandidatePicker('${scope}')">收起</button>
+        </div>
+    `;
+}
+
 async function openCoverCandidatePicker(scope, queryOverride = null) {
     const meta = _coverUiMeta(scope);
     const box = document.getElementById(meta.candBoxId);
     if (!box) return;
-    const title = meta.titleFn();
-    const author = meta.authorFn();
+    const rawTitle = meta.titleFn();
+    const title = _cleanCoverSearchTitleClient(rawTitle);
     const customQ = queryOverride !== null
         ? String(queryOverride).trim()
         : (document.getElementById(`coverSearchInput_${scope}`)?.value.trim() || '');
     box.classList.remove('hidden');
-    const barHtml = `
-        <div class="cover-search-bar">
-            <input type="text" class="form-input" id="coverSearchInput_${scope}" value="${escapeHtml(customQ || title)}" placeholder="輸入韓文 / 中文 / 英文書名關鍵字搜尋封面..." onkeydown="if(event.key==='Enter'){event.preventDefault();runCoverSearch('${scope}');}">
-            <button type="button" class="btn btn-primary btn-sm" onclick="runCoverSearch('${scope}')">搜尋圖片</button>
-            <button type="button" class="btn btn-secondary btn-sm" onclick="openExternalGoogleImageSearch('${scope}')" title="於新分頁開啟 Google 圖片搜尋，複製圖片網址或按 Ctrl+V 直接貼回此處">↗ Google 圖片</button>
-            <button type="button" class="btn btn-secondary btn-sm" onclick="closeCoverCandidatePicker('${scope}')">收起</button>
-        </div>
-    `;
-    box.innerHTML = `${barHtml}<div style="grid-column:1/-1;font-size:12.5px;color:var(--text-muted);">正在從網頁圖片、Google Books 與 Open Library 搜尋封面...</div>`;
+    const barHtml = _buildCoverPickerBarHtml(scope, customQ || title);
+    box.innerHTML = `${barHtml}<div style="grid-column:1/-1;font-size:12.5px;color:var(--text-muted);">正在依純書名「${escapeHtml(customQ || title)}」從 Ridibooks、Aladin、網頁圖片與書店資料庫搜尋封面...</div>`;
     try {
         const resp = await apiFetch('/api/epub/cover-candidates', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ title, author, query: customQ }),
+            body: JSON.stringify({ title, query: customQ }),
         });
         const data = await resp.json();
         const cands = Array.isArray(data.candidates) ? data.candidates : [];
         const usedQuery = data.query || customQ || title;
-        const freshBar = `
-            <div class="cover-search-bar">
-                <input type="text" class="form-input" id="coverSearchInput_${scope}" value="${escapeHtml(usedQuery)}" placeholder="輸入韓文 / 中文 / 英文書名關鍵字搜尋封面..." onkeydown="if(event.key==='Enter'){event.preventDefault();runCoverSearch('${scope}');}">
-                <button type="button" class="btn btn-primary btn-sm" onclick="runCoverSearch('${scope}')">搜尋圖片</button>
-                <button type="button" class="btn btn-secondary btn-sm" onclick="openExternalGoogleImageSearch('${scope}')" title="於新分頁開啟 Google 圖片搜尋，複製圖片網址或按 Ctrl+V 直接貼回此處">↗ Google 圖片</button>
-                <button type="button" class="btn btn-secondary btn-sm" onclick="closeCoverCandidatePicker('${scope}')">收起</button>
-            </div>
-        `;
+        const freshBar = _buildCoverPickerBarHtml(scope, usedQuery);
         if (!cands.length) {
             box.innerHTML = `${freshBar}<div style="grid-column:1/-1;font-size:12.5px;color:var(--text-muted);">尚無候選封面，可修改關鍵字重試或點「↗ Google 圖片」搜尋後 Ctrl+V 貼上</div>`;
             return;
@@ -3801,8 +3939,37 @@ function _refreshTocSourceProjectSelect() {
     if (prev && sel.querySelector(`option[value="${CSS.escape(prev)}"]`)) sel.value = prev;
 }
 
+function switchPostReplaceSubTab(tab) {
+    const mode = tab === 'punctuation' ? 'punctuation' : (tab === 'quotes' ? 'quotes' : 'rules');
+    document.getElementById('subTabBtnPrRules')?.classList.toggle('active', mode === 'rules');
+    document.getElementById('subTabBtnPrPunc')?.classList.toggle('active', mode === 'punctuation');
+    document.getElementById('subTabBtnPrQuotes')?.classList.toggle('active', mode === 'quotes');
+    document.getElementById('batchReplaceCard')?.classList.toggle('hidden', mode !== 'rules');
+    document.getElementById('punctuationFixerCard')?.classList.toggle('hidden', mode !== 'punctuation');
+    document.getElementById('quoteRestorerCard')?.classList.toggle('hidden', mode !== 'quotes');
+}
+
+function switchEpubToolsSubTab(tab) {
+    const mode = tab === 'toc' ? 'toc' : 'merge';
+    document.getElementById('subTabBtnEpubMerge')?.classList.toggle('active', mode === 'merge');
+    document.getElementById('subTabBtnEpubToc')?.classList.toggle('active', mode === 'toc');
+    document.getElementById('epubMergeCard')?.classList.toggle('hidden', mode !== 'merge');
+    document.getElementById('tocEditorWrap')?.classList.toggle('hidden', mode !== 'toc');
+}
+
+function switchAssistantSubTab(tab) {
+    const mode = tab === 'review' ? 'review' : (tab === 'graph' ? 'graph' : 'chat');
+    document.getElementById('subTabBtnAstChat')?.classList.toggle('active', mode === 'chat');
+    document.getElementById('subTabBtnAstReview')?.classList.toggle('active', mode === 'review');
+    document.getElementById('subTabBtnAstGraph')?.classList.toggle('active', mode === 'graph');
+    document.getElementById('assistantChatTabPane')?.classList.toggle('hidden', mode !== 'chat');
+    document.getElementById('assistantFullReviewCard')?.classList.toggle('hidden', mode !== 'review');
+    document.getElementById('assistantGraphTabPane')?.classList.toggle('hidden', mode !== 'graph');
+}
+
 function openProjectInTocEditor(projectId) {
     navigateTo('toc-editor');
+    switchEpubToolsSubTab('toc');
     _refreshTocSourceProjectSelect();
     const sel = document.getElementById('tocSourceProjectSelect');
     if (sel) sel.value = `project:${projectId}`;
@@ -3811,6 +3978,7 @@ function openProjectInTocEditor(projectId) {
 
 function openSeriesInTocEditor(seriesId) {
     navigateTo('toc-editor');
+    switchEpubToolsSubTab('toc');
     _refreshTocSourceProjectSelect();
     const sel = document.getElementById('tocSourceProjectSelect');
     if (sel) sel.value = `series:${seriesId}`;
@@ -3826,8 +3994,11 @@ function _applyInspectedChaptersToUI(data, titleOverride = '') {
         paragraphs: Array.isArray(c.paragraphs) ? c.paragraphs : [],
         paragraph_count: Number(c.paragraph_count || 0),
         preview: String(c.preview || ''),
+        source_href: String(c.source_href || ''),
         checked: false,
     }));
+    _tocState.onlyIssues = false;
+    _tocState.tocAudit = data.toc_audit || null;
     const titleEl = document.getElementById('tocBookTitleInput');
     const authorEl = document.getElementById('tocBookAuthorInput');
     if (titleEl) titleEl.value = titleOverride || data.title || '書籍';
@@ -3837,7 +4008,165 @@ function _applyInspectedChaptersToUI(data, titleOverride = '') {
     const saveProjBtn = document.getElementById('btnSaveTocToProject');
     if (saveProjBtn) saveProjBtn.classList.toggle('hidden', !_tocState.sourceProjectId);
     _setTocEditorStatus('');
+    _refreshLocalTocAudit();
     _renderTocChapters();
+}
+
+function _computeClientTocAudit() {
+    const hangulKanaRe = /[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f\u3040-\u309f\u30a0-\u30ff]/;
+    const periodBeforeNumRe = /。\s*\d/;
+    const chapSplitRe = /^(.+?)[.\s。·:：\-~—]+(\d+(?:-\d+)?(?:\s*(?:화|회|장|권|부|편|章|回|話|卷|集))?)(?:\s*[\(（\[].*?[\)）\]])?$/;
+    const standaloneRe = /^(?:序章|序幕|楔子|引子|前言|序言|簡介|尾聲|終章|後記|番外|外傳|프롤로그|에필로그|작가의\s*말|외전|prologue|epilogue)/i;
+
+    const bookTitle = (document.getElementById('tocBookTitleInput')?.value || '').trim();
+    const bookUntrans = hangulKanaRe.test(bookTitle);
+
+    const prefixCounts = new Map();
+    const parsed = _tocState.chapters.map(ch => {
+        const t = String(ch.title || '').trim();
+        const m = !standaloneRe.test(t) ? t.match(chapSplitRe) : null;
+        const pref = m ? m[1].replace(/[.\s。·:：]+$/, '').trim() : '';
+        if (pref && !hangulKanaRe.test(pref) && !standaloneRe.test(pref)) {
+            prefixCounts.set(pref, (prefixCounts.get(pref) || 0) + 1);
+        }
+        return { t, pref };
+    });
+
+    let canonicalPref = '';
+    let bestCnt = 0;
+    prefixCounts.forEach((cnt, pref) => {
+        if (cnt > bestCnt) {
+            bestCnt = cnt;
+            canonicalPref = pref;
+        }
+    });
+    if (bestCnt < 2 && prefixCounts.size > 1) canonicalPref = '';
+
+    const untranslatedIndices = [];
+    const inconsistentIndices = [];
+    const issueSet = new Set();
+
+    parsed.forEach(({ t, pref }, idx) => {
+        if (!t) return;
+        if (hangulKanaRe.test(t)) {
+            untranslatedIndices.push(idx);
+            issueSet.add(idx);
+            return;
+        }
+        const periodGlitch = periodBeforeNumRe.test(t);
+        const prefMismatch = Boolean(canonicalPref && pref && pref !== canonicalPref && !standaloneRe.test(pref));
+        if (periodGlitch || prefMismatch) {
+            inconsistentIndices.push(idx);
+            issueSet.add(idx);
+        }
+    });
+
+    return {
+        book_title_untranslated: bookUntrans,
+        book_title: bookTitle,
+        untranslated_count: untranslatedIndices.length,
+        inconsistent_count: inconsistentIndices.length,
+        issue_count: issueSet.size,
+        issue_indices: Array.from(issueSet).sort((a, b) => a - b),
+        untranslated_indices: untranslatedIndices,
+        inconsistent_indices: inconsistentIndices,
+        canonical_prefix: canonicalPref,
+        has_issues: bookUntrans || issueSet.size > 0,
+    };
+}
+
+function _refreshLocalTocAudit() {
+    const audit = _computeClientTocAudit();
+    _tocState.tocAudit = audit;
+    const bar = document.getElementById('tocAuditAlertBar');
+    const filterBtn = document.getElementById('btnFilterTocIssues');
+    if (filterBtn) {
+        filterBtn.classList.toggle('hidden', audit.issue_count === 0);
+        filterBtn.textContent = _tocState.onlyIssues
+            ? `顯示全部章節 (${_tocState.chapters.length})`
+            : `只看問題章節 (${audit.issue_count})`;
+    }
+    if (!bar) return;
+    if (!audit.has_issues) {
+        bar.classList.add('hidden');
+        bar.innerHTML = '';
+        return;
+    }
+    const msgs = [];
+    if (audit.book_title_untranslated) msgs.push(`書名未翻譯（${escapeHtml(audit.book_title)}）`);
+    if (audit.untranslated_count > 0) msgs.push(`目錄名漏翻 ${audit.untranslated_count} 章`);
+    if (audit.inconsistent_count > 0) msgs.push(`書名／標點不統一 ${audit.inconsistent_count} 章（如「。」接章號或前綴不一致）`);
+    bar.innerHTML = `
+        <span><strong>偵測到書名／目錄異常：</strong>${msgs.join('、')}</span>
+        <button type="button" class="btn btn-primary btn-sm" onclick="unifyTocTitlesWithAi()">一鍵 AI 翻譯並統一</button>
+    `;
+    bar.classList.remove('hidden');
+}
+
+function toggleTocIssueFilter() {
+    _tocState.onlyIssues = !_tocState.onlyIssues;
+    _refreshLocalTocAudit();
+    _renderTocChapters();
+}
+
+async function unifyTocTitlesWithAi() {
+    if (_tocState.busy || !_tocState.chapters.length) return;
+    const btn = document.getElementById('btnAiUnifyToc');
+    const origText = btn ? btn.textContent : '';
+    _tocState.busy = true;
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'AI 統一處理中...';
+    }
+    _setTocEditorStatus('正在以 AI 翻譯並統一書名與全部章節目錄（僅抽樣模板一次請求，節省 Token）...', 'info');
+    try {
+        const title = (document.getElementById('tocBookTitleInput')?.value || '').trim();
+        const payload = {
+            title,
+            project_id: _tocState.sourceProjectId || (_tocState.sourceProjectIds?.[0] || ''),
+            chapters: _tocState.chapters.map((c, i) => ({
+                id: `ch_${i}`,
+                title: c.title,
+                preview: c.preview,
+                source_href: c.source_href || '',
+            })),
+        };
+        const resp = await apiFetch('/api/epub/unify-toc-titles', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || 'AI 統一目錄名失敗');
+        }
+        if (data.book_title) {
+            const titleEl = document.getElementById('tocBookTitleInput');
+            if (titleEl) titleEl.value = data.book_title;
+        }
+        const updated = Array.isArray(data.chapters) ? data.chapters : [];
+        updated.forEach((u, idx) => {
+            if (_tocState.chapters[idx] && u && u.title) {
+                _tocState.chapters[idx].title = String(u.title);
+            }
+        });
+        _tocState.onlyIssues = false;
+        _refreshLocalTocAudit();
+        _renderTocChapters();
+        const modeLabel = data.used_ai ? 'AI 已翻譯並統一' : '已按既定譯名格式統一';
+        const statusMsg = `${modeLabel}：書名「${data.book_title || title}」，共更新 ${data.changed_count || 0} 個章節標題（記得按下方按鈕寫回或下載 EPUB）`;
+        _setTocEditorStatus(statusMsg, 'success');
+        showToast(statusMsg);
+    } catch (e) {
+        _setTocEditorStatus(e.message || '統一目錄失敗', 'error');
+        showToast(e.message || '統一目錄失敗');
+    } finally {
+        _tocState.busy = false;
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = origText || 'AI 統一書名／目錄名';
+        }
+    }
 }
 
 async function loadProjectIntoTocEditor() {
@@ -3937,14 +4266,34 @@ function _renderTocChapters() {
         listEl.innerHTML = '<div style="padding:14px;text-align:center;color:var(--text-muted);font-size:13px;">尚無章節</div>';
         return;
     }
-    listEl.innerHTML = _tocState.chapters.map((ch, idx) => `
+    const audit = _tocState.tocAudit || _computeClientTocAudit();
+    const untransSet = new Set(audit.untranslated_indices || []);
+    const inconSet = new Set(audit.inconsistent_indices || []);
+    const visibleItems = _tocState.chapters
+        .map((ch, idx) => ({ ch, idx }))
+        .filter(({ idx }) => !_tocState.onlyIssues || untransSet.has(idx) || inconSet.has(idx));
+
+    if (!visibleItems.length) {
+        listEl.innerHTML = '<div style="padding:14px;text-align:center;color:var(--accent-primary);font-size:13px;">目前所有章節目錄均已翻譯且格式一致！</div>';
+        return;
+    }
+
+    listEl.innerHTML = visibleItems.map(({ ch, idx }) => {
+        const isUntrans = untransSet.has(idx);
+        const isIncon = inconSet.has(idx);
+        const tagHtml = isUntrans
+            ? '<span class="badge" style="background:var(--accent-amber-bg);color:#7D490D;border-color:#E5C896;font-size:11px;">目錄漏翻</span>'
+            : (isIncon ? '<span class="badge" style="background:var(--bg-canvas);color:var(--text-secondary);font-size:11px;">格式/譯名不統一</span>' : '');
+        return `
         <div class="toc-chapter-row" draggable="true" data-uid="${escapeHtml(ch.uid)}"
+             style="${isUntrans ? 'border-color:#E5C896;background:#FFFDF7;' : ''}"
              ondragstart="_onTocDragStart(event, '${escapeHtml(ch.uid)}')"
              ondragover="event.preventDefault()"
              ondrop="_onTocDrop(event, '${escapeHtml(ch.uid)}')">
             <input type="checkbox" ${ch.checked ? 'checked' : ''} onchange="toggleTocChapterCheck('${escapeHtml(ch.uid)}', this.checked)" title="勾選以合併章節">
             <span class="epub-merge-drag" title="拖拽調整章節順序">::</span>
             <input type="text" class="form-input br-rule-input" value="${escapeHtml(ch.title)}" oninput="renameTocChapter('${escapeHtml(ch.uid)}', this.value)" placeholder="章節標題">
+            ${tagHtml}
             <div style="display:flex;gap:4px;flex-wrap:wrap;">
                 <button type="button" class="btn btn-secondary btn-sm" onclick="moveTocChapter('${escapeHtml(ch.uid)}', -1)" ${idx === 0 ? 'disabled' : ''}>上移</button>
                 <button type="button" class="btn btn-secondary btn-sm" onclick="moveTocChapter('${escapeHtml(ch.uid)}', 1)" ${idx === _tocState.chapters.length - 1 ? 'disabled' : ''}>下移</button>
@@ -3953,7 +4302,8 @@ function _renderTocChapters() {
             </div>
             <div class="toc-chapter-preview">共 ${ch.paragraph_count || ch.paragraphs.length || 0} 段 · ${escapeHtml(ch.preview || '')}</div>
         </div>
-    `).join('');
+    `;
+    }).join('');
 }
 
 function toggleTocChapterCheck(uid, checked) {
@@ -3965,6 +4315,7 @@ function toggleTocChapterCheck(uid, checked) {
 function renameTocChapter(uid, newTitle) {
     const ch = _tocState.chapters.find(c => c.uid === uid);
     if (ch) ch.title = newTitle;
+    _refreshLocalTocAudit();
 }
 
 function moveTocChapter(uid, delta) {
@@ -4262,9 +4613,21 @@ async function runBatchReplaceTool(dryRun) {
             if (!_batchReplaceState.files.length) {
                 throw new Error('請先選擇要替換的 EPUB 或 TXT 檔案');
             }
+            const curLang = typeof normalizeOutputLanguage === 'function'
+                ? normalizeOutputLanguage(state.settings?.output_language || 'zh-HK')
+                : 'zh-HK';
+            const isSimp = curLang === 'simplified';
+            const filteredFileRules = validRules.filter(r => {
+                if (!r.builtin) return true;
+                const isSimpRule = String(r.id || '').startsWith('simp_') || String(r.group || '').includes('簡體');
+                return isSimp ? isSimpRule : !isSimpRule;
+            });
+            if (!filteredFileRules.length) {
+                throw new Error(isSimp ? '目前為簡體中文模式且無已啟用的簡體／自訂規則，請先點「載入預設簡體符號」或新增自訂規則' : '請至少輸入一條適用的替換規則');
+            }
             const fd = new FormData();
             _batchReplaceState.files.forEach(f => fd.append('files', f));
-            fd.append('rules', JSON.stringify(validRules));
+            fd.append('rules', JSON.stringify(filteredFileRules));
             fd.append('dry_run', dryRun ? 'true' : 'false');
 
             const resp = await apiFetch('/api/replacement/files', { method: 'POST', body: fd });

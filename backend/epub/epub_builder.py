@@ -211,8 +211,29 @@ def _is_public_http_url(url: str) -> bool:
     return True
 
 
-def fetch_cover_from_url(url: str, max_bytes: int = 8 * 1024 * 1024) -> Tuple[bytes, str]:
-    """Download an image cover from a safe public HTTP(S) URL."""
+def _extract_og_image_url(html_bytes: bytes, page_url: str) -> Optional[str]:
+    """Extract og:image / twitter:image URL from a book/store webpage when pasted instead of a direct image link."""
+    text = html_bytes[:512 * 1024].decode("utf-8", errors="ignore")
+    try:
+        soup = BeautifulSoup(text, "html.parser")
+        for attr_name, attr_val in (
+            ("property", "og:image"),
+            ("property", "og:image:secure_url"),
+            ("name", "twitter:image"),
+            ("itemprop", "image"),
+        ):
+            tag = soup.find("meta", attrs={attr_name: attr_val})
+            if tag and tag.get("content"):
+                cand = urllib.parse.urljoin(page_url, str(tag["content"]).strip())
+                if _is_public_http_url(cand):
+                    return cand
+    except Exception:
+        pass
+    return None
+
+
+def fetch_cover_from_url(url: str, max_bytes: int = 8 * 1024 * 1024, _depth: int = 0) -> Tuple[bytes, str]:
+    """Download an image cover from a safe public HTTP(S) URL (or extract og:image from a book webpage)."""
     clean_url = str(url or "").strip()
     if not clean_url:
         raise ValueError("封面圖片網址不可為空")
@@ -264,6 +285,12 @@ def fetch_cover_from_url(url: str, max_bytes: int = 8 * 1024 * 1024) -> Tuple[by
             ext = ".webp"
         elif b"<svg" in data[:400].lower():
             ext = ".svg"
+    if not ext and _depth == 0 and (
+        "html" in ctype or b"<html" in data[:600].lower() or b"<!doctype" in data[:600].lower()
+    ):
+        og_url = _extract_og_image_url(data, clean_url)
+        if og_url and og_url != clean_url:
+            return fetch_cover_from_url(og_url, max_bytes=max_bytes, _depth=1)
     if not ext:
         raise ValueError("網址回傳內容不是有效的圖片格式（JPG/PNG/WEBP/GIF/SVG）")
     return data, f"cover{ext}"
@@ -271,23 +298,31 @@ def fetch_cover_from_url(url: str, max_bytes: int = 8 * 1024 * 1024) -> Tuple[by
 
 def _clean_cover_search_title(title: str) -> str:
     clean_title = re.sub(r"^(?:\d{10,16}[_-]+)+", "", str(title or "")).strip()
-    clean_title = re.sub(r"[\(（]\s*1\s*[～~\-]\s*\d+\s*卷\s*[\)）]$", "", clean_title).strip()
+    # Strip bracketed author tags at start/end e.g. "[유영하브] 책제목" or "(완결)"
+    clean_title = re.sub(r"^(?:\[[^\]]{1,40}\]|\([^)]{1,40}\))\s*", "", clean_title).strip()
     clean_title = re.sub(r"\.(?:epub|txt|zh)$", "", clean_title, flags=re.IGNORECASE).strip()
+    # Repeatedly strip trailing volume/bundle/side-story suffixes like "(2)", "1~9권", "합본", "1권", "외전", "Vol.1"
+    for _ in range(3):
+        updated = re.sub(
+            r"[\s_\-]*(?:"
+            r"[\(（\[][^\)）\]]*(?:권|화|회|부|편|卷|話|集|冊|완결|완|외전|합본|단행본|개정|증보|\d+)[^\)）\]]*[\)）\]]"
+            r"|\(\s*\d+\s*\)"
+            r"|(?:제\s*)?\d+(?:\s*[～~\-]\s*\d+)?\s*(?:권|화|회|장|부|편|卷|話|章|回|集|冊)"
+            r"|(?:vol(?:ume)?\.?|part|ch(?:apter)?\.?)\s*\d+(?:\s*[～~\-]\s*\d+)?"
+            r"|(?:합본판?|완결판?|단행본|개정판|증보판|외전|번외|전집|合集|番外|外傳|完結)"
+            r")+$",
+            "",
+            clean_title,
+            flags=re.IGNORECASE,
+        ).strip()
+        if updated == clean_title or not updated:
+            break
+        clean_title = updated
     return clean_title
 
 
 def _build_default_image_query(clean_title: str, author: str = "") -> str:
-    base = f"{clean_title} {author}".strip()
-    if not base:
-        return ""
-    lowered = base.lower()
-    if any(k in lowered for k in ("표지", "封面", "cover")):
-        return base
-    if re.search(r"[\uAC00-\uD7AF]", base):
-        return f"{base} 표지"
-    if re.search(r"[\u4E00-\u9FFF]", base):
-        return f"{base} 小說 封面"
-    return f"{base} book cover"
+    return str(clean_title or "").strip()
 
 
 def _search_web_cover_images(image_query: str, max_results: int = 12) -> List[Dict[str, str]]:
@@ -387,31 +422,144 @@ def _search_open_library_covers(book_query: str, clean_title: str) -> List[Dict[
     return results
 
 
+def _strip_cover_noise_words(q: str) -> str:
+    cleaned = re.sub(r"\b(?:book\s+cover|cover)\b", "", str(q or ""), flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?:표지|封面|小說)", "", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _search_ridibooks_covers(book_query: str, max_results: int = 6) -> List[Dict[str, str]]:
+    """Query Ridibooks public search HTML (__NEXT_DATA__) for Korean webnovel/ebook covers."""
+    results: List[Dict[str, str]] = []
+    q_clean = _strip_cover_noise_words(book_query)
+    if not q_clean:
+        return results
+    try:
+        url = f"https://ridibooks.com/search?q={urllib.parse.quote(q_clean)}"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                ),
+                "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.7",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=4.5) as resp:
+            raw_html = resp.read().decode("utf-8", errors="ignore")
+        m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', raw_html)
+        if not m:
+            return results
+        payload = json.loads(m.group(1))
+        seen = set()
+
+        def _walk(node):
+            if len(results) >= max_results:
+                return
+            if isinstance(node, dict):
+                thumb = node.get("thumbnail")
+                if isinstance(thumb, dict):
+                    cover_url = str(thumb.get("xxlarge") or thumb.get("large") or thumb.get("small") or "").strip()
+                    if cover_url.startswith(("http://", "https://")) and cover_url not in seen:
+                        seen.add(cover_url)
+                        raw_title = node.get("title")
+                        if isinstance(raw_title, dict):
+                            title_txt = str(raw_title.get("main") or q_clean)
+                        else:
+                            title_txt = str(raw_title or node.get("web_title") or q_clean)
+                        results.append({
+                            "kind": "url",
+                            "url": cover_url,
+                            "preview_url": cover_url,
+                            "label": title_txt[:42],
+                            "source": "Ridibooks",
+                        })
+                for v in node.values():
+                    _walk(v)
+            elif isinstance(node, list):
+                for item in node:
+                    _walk(item)
+
+        _walk(payload)
+    except Exception:
+        pass
+    return results
+
+
+def _search_aladin_covers(book_query: str, max_results: int = 6) -> List[Dict[str, str]]:
+    """Query Aladin search results for Korean novel / ebook cover images."""
+    results: List[Dict[str, str]] = []
+    q_clean = _strip_cover_noise_words(book_query)
+    if not q_clean:
+        return results
+    try:
+        url = f"https://www.aladin.co.kr/search/wsearchresult.aspx?SearchTarget=All&SearchWord={urllib.parse.quote(q_clean)}"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                ),
+                "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.7",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=4.5) as resp:
+            raw_html = resp.read().decode("utf-8", errors="ignore")
+        seen = set()
+        for img_url in re.findall(
+            r'https://image\.aladin\.co\.kr/product/\d+/\d+/cover\d*/[^"\'<> ]+\.(?:jpg|jpeg|png|webp)',
+            raw_html,
+            re.I,
+        ):
+            if img_url in seen:
+                continue
+            seen.add(img_url)
+            results.append({
+                "kind": "url",
+                "url": img_url,
+                "preview_url": img_url,
+                "label": q_clean[:42],
+                "source": "Aladin",
+            })
+            if len(results) >= max_results:
+                break
+    except Exception:
+        pass
+    return results
+
+
 def search_cover_candidates(
     title: str,
     author: str = "",
     query_override: str = "",
 ) -> List[Dict[str, str]]:
     """
-    Fetch candidate book/novel covers concurrently from Web Image Search, Google Books,
-    and Open Library, plus always-available clean editorial SVG cover variants.
+    Fetch candidate book/novel covers concurrently using clean book title only
+    (stripping author, volume numbers, and edition tags) across Ridibooks, Aladin,
+    Web Image Search, Google Books, and Open Library, plus editorial SVG covers.
     """
     clean_title = _clean_cover_search_title(title)
     custom_q = str(query_override or "").strip()
-    book_query = custom_q or f"{clean_title} {author}".strip()
-    image_query = custom_q or _build_default_image_query(clean_title, author=author)
+    book_query = custom_q or clean_title
+    image_query = custom_q or clean_title
 
     candidates: List[Dict[str, str]] = []
     seen_urls = set()
 
     if book_query or image_query:
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            f_web = pool.submit(_search_web_cover_images, image_query, 12)
-            f_gb = pool.submit(_search_google_books_covers, book_query, clean_title)
-            f_ol = pool.submit(_search_open_library_covers, book_query, clean_title)
-            for fut in (f_web, f_gb, f_ol):
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            futures = [
+                pool.submit(_search_ridibooks_covers, book_query, 6),
+                pool.submit(_search_aladin_covers, book_query, 6),
+                pool.submit(_search_web_cover_images, image_query, 10),
+                pool.submit(_search_google_books_covers, _strip_cover_noise_words(book_query), clean_title),
+                pool.submit(_search_open_library_covers, _strip_cover_noise_words(book_query), clean_title),
+            ]
+            for fut in futures:
                 try:
-                    for cand in fut.result(timeout=4.5):
+                    for cand in fut.result(timeout=5.0):
                         u = cand.get("url") or ""
                         if u and u not in seen_urls:
                             seen_urls.add(u)

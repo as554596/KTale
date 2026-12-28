@@ -582,6 +582,74 @@ def get_default_traditional_rule_specs():
     return specs
 
 
+def get_default_simplified_rule_specs():
+    """Return editable list of built-in Simplified Chinese post-translation cleanup rules."""
+    literals = (
+        ('「', '“', '簡體引號', '將混入簡體譯文的繁體左引號「轉為“'),
+        ('」', '”', '簡體引號', '將混入簡體譯文的繁體右引號」轉為”'),
+        ('『', '‘', '簡體引號', '將混入簡體譯文的繁體左單引號『轉為‘'),
+        ('』', '’', '簡體引號', '將混入簡體譯文的繁體右單引號』轉為’'),
+        ('”」', '”', '簡體引號', '清理混雜引號 ”」'),
+        ('「“', '“', '簡體引號', '清理混雜引號 「“'),
+        ('贊助', '赞助', '簡體符號與用詞', '修正 AI 混入的繁體詞「贊助」→「赞助」'),
+        ('讚助', '赞助', '簡體符號與用詞', '修正 AI 混入的繁體詞「讚助」→「赞助」'),
+        ('爲', '为', '簡體符號與用詞', '修正康熙／繁體字「爲」→「为」'),
+        ('説', '说', '簡體符號與用詞', '修正康熙／繁體字「説」→「说」'),
+        ('閲', '阅', '簡體符號與用詞', '修正繁體字「閲」→「阅」'),
+        ('衆', '众', '簡體符號與用詞', '修正繁體字「衆」→「众」'),
+        ('羣', '群', '簡體符號與用詞', '修正異體字「羣」→「群」'),
+        ('喫', '吃', '簡體符號與用詞', '修正異體字「喫」→「吃」'),
+        ('纔', '才', '簡體符號與用詞', '修正異體字「纔」→「才」'),
+    )
+    regexes = (
+        (r'([“”‘’])[\ufe00-\ufe0f\u200b]+', r'\1', '簡體引號', '清除引號附帶的隱藏變體選擇符'),
+        (r'(?<![A-Za-z0-9=])"([^"“”\n]*?)"(?![A-Za-z0-9>])', r'“\1”', '簡體引號', '成對 ASCII 雙引號轉簡體彎引號 “...”'),
+        (r"(?<![A-Za-z0-9])'([^'‘’“”\n]*?)'(?![A-Za-z0-9])", r'‘\1’', '簡體引號', "成對 ASCII 單引號轉簡體單引號 ‘...’"),
+        (r'\.{3,}', '……', '簡體符號與用詞', '連續半形句點正規化為中文省略號 ……'),
+        (r'。{3,}', '……', '簡體符號與用詞', '連續全形句號正規化為中文省略號 ……'),
+        (r'([\u4e00-\u9fff])[ ]*,', r'\1，', '簡體符號與用詞', '中文後誤用半形逗號轉全形 ，'),
+        (r'([\u4e00-\u9fff])[ ]*!', r'\1！', '簡體符號與用詞', '中文後誤用半形驚嘆號轉全形 ！'),
+        (r'([\u4e00-\u9fff])[ ]*\?', r'\1？', '簡體符號與用詞', '中文後誤用半形問號轉全形 ？'),
+    )
+    specs = []
+    for idx, (src, dst, grp, desc) in enumerate(literals):
+        specs.append({
+            'id': f'simp_lit_{idx}',
+            'src': src,
+            'dst': dst,
+            'regex': False,
+            'case_sensitive': True,
+            'enabled': True,
+            'builtin': True,
+            'group': grp,
+            'description': desc,
+        })
+    for idx, (src_pat, repl, grp, desc) in enumerate(regexes):
+        specs.append({
+            'id': f'simp_re_{idx}',
+            'src': src_pat,
+            'dst': repl,
+            'regex': True,
+            'case_sensitive': True,
+            'enabled': True,
+            'builtin': True,
+            'group': grp,
+            'description': desc,
+        })
+    return specs
+
+
+def is_rule_active_for_target_lang(rule, target_lang='zh-HK'):
+    """Return True if a replacement rule dict applies to `target_lang` (Traditional vs Simplified)."""
+    if not isinstance(rule, dict):
+        return False
+    if not rule.get('builtin'):
+        return True
+    is_simplified = normalize_output_language(target_lang) == 'simplified'
+    is_simp_builtin = str(rule.get('id') or '').startswith('simp_') or '簡體' in str(rule.get('group') or '')
+    return is_simp_builtin if is_simplified else (not is_simp_builtin)
+
+
 def sanitize_post_replace_config(raw):
     """Validate and normalize user-editable post-translation replacement configuration."""
     if not isinstance(raw, dict):
@@ -700,7 +768,7 @@ def apply_default_traditional_rules(text, target_lang='zh-HK', post_replace_conf
         else:
             active = [
                 r for r in custom_rules
-                if r.get('enabled', True) and r.get('src') and not (is_simplified and r.get('builtin'))
+                if r.get('enabled', True) and r.get('src') and is_rule_active_for_target_lang(r, target_lang=target_lang)
             ]
             if active:
                 from quality.batch_replacement import apply_rules, coerce_rules

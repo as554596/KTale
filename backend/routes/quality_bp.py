@@ -1957,6 +1957,7 @@ def parse_replacement_rules_route():
 @quality_bp.route('/api/replacement/projects', methods=['POST'])
 def batch_replace_projects():
     """Preview (dry_run) or apply multi-rule batch replacements on existing translated projects."""
+    from language.traditional_converter import is_rule_active_for_target_lang
     from quality.batch_replacement import coerce_rules, replace_file, summarize_results
 
     data = request.get_json(silent=True) or {}
@@ -1968,7 +1969,8 @@ def batch_replace_projects():
     if not task_ids:
         return jsonify({'status': 'error', 'error': '缺少目標專案 ID'}), 400
 
-    rules = coerce_rules(data.get('rules') or [])
+    raw_rules = data.get('rules') or []
+    rules = coerce_rules(raw_rules)
     if not rules:
         return jsonify({'status': 'error', 'error': '請至少新增一條有效替換規則'}), 400
 
@@ -1994,14 +1996,17 @@ def batch_replace_projects():
             or Path(target_path).name
         )
         display_name = _clean_replacement_filename(raw_display, Path(target_path).name)
-        resolved_targets.append((tid, ctx, target_path, display_name))
+        t_lang = proj.get('output_language') or proj.get('target_lang') or meta.get('output_language') or task.get('output_language') or 'zh-HK'
+        resolved_targets.append((tid, ctx, target_path, display_name, t_lang))
 
     results = []
     rescanned_ids = []
-    for tid, ctx, target_path, display_name in resolved_targets:
+    for tid, ctx, target_path, display_name, t_lang in resolved_targets:
+        filtered_raw = [r for r in raw_rules if is_rule_active_for_target_lang(r, target_lang=t_lang)] if isinstance(raw_rules, list) else raw_rules
+        proj_rules = coerce_rules(filtered_raw)
         res = replace_file(
             target_path,
-            rules,
+            proj_rules,
             dry_run=dry_run,
             capture_occurrences=True,
             display_name=display_name,
@@ -2025,7 +2030,7 @@ def batch_replace_projects():
                     for p in (prev_rep.get('all_paragraphs') or prev_rep.get('items') or []):
                         old_t = str(p.get('text') if p.get('text') is not None else (p.get('translated_text') or ''))
                         if old_t:
-                            applied_t = _apply_text_rules(old_t, rules, capture_occurrences=False)
+                            applied_t = _apply_text_rules(old_t, proj_rules, capture_occurrences=False)
                             if applied_t.replacement_count > 0:
                                 p['text'] = applied_t.text
                                 if 'translated_text' in p:
@@ -2173,6 +2178,7 @@ def download_replacement_job(job_id):
 def post_replace_config_route():
     """Get or persist user-editable post-translation replacement rules & defaults."""
     from language.traditional_converter import (
+        get_default_simplified_rule_specs,
         get_default_traditional_rule_specs,
         resolve_post_replace_config,
         sanitize_post_replace_config,
@@ -2183,6 +2189,7 @@ def post_replace_config_route():
 
     if request.method == 'GET':
         default_rules = get_default_traditional_rule_specs()
+        simplified_default_rules = get_default_simplified_rule_specs()
         cfg = resolve_post_replace_config(user_uid=user_uid)
         if cfg.get('rules') is None:
             cfg = {**cfg, 'rules': default_rules}
@@ -2190,6 +2197,7 @@ def post_replace_config_route():
             'status': 'success',
             'authenticated': bool(user_uid),
             'default_rules': default_rules,
+            'simplified_default_rules': simplified_default_rules,
             'punctuation_rules': get_punctuation_rule_specs(),
             'config': cfg,
         })

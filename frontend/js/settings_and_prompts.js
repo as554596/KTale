@@ -87,6 +87,9 @@ function applySettingsToForm(settings) {
     if (stripFontsEl) {
         stripFontsEl.checked = settings.epub_merge_strip_fonts !== false;
     }
+    if (typeof syncPostReplaceLanguageUI === 'function') {
+        syncPostReplaceLanguageUI(settings.output_language);
+    }
 }
 
 let _numericSettingSaveTimers = {};

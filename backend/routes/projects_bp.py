@@ -932,6 +932,29 @@ def api_ungroup_projects():
     return jsonify({'status': 'success', 'ungrouped_ids': updated_ids})
 
 
+@projects_bp.route('/api/projects/series/reorder', methods=['POST'])
+def api_reorder_series_projects():
+    """Persist a custom volume order (meta.volume_index = 1..N) for a saved series project."""
+    if not g.current_user:
+        return jsonify({'status': 'error', 'error': 'Unauthorized'}), 401
+    user_uid = g.current_user['uid']
+    data = request.get_json(silent=True) or {}
+    series_id = str(data.get('series_id') or '').strip()
+    ordered_ids = [str(p or '').strip() for p in (data.get('ordered_project_ids') or []) if str(p or '').strip()]
+    if not series_id or not ordered_ids:
+        return jsonify({'status': 'error', 'error': '缺少 series_id 或排序清單'}), 400
+
+    for idx, pid in enumerate(ordered_ids, start=1):
+        if db.check_project_ownership(pid, user_uid) != 'ok':
+            return jsonify({'status': 'error', 'error': '無權修改該專案順序'}), 403
+        proj = db.get_project(pid, user_uid=user_uid)
+        if not proj or ((proj.get('meta') or {}).get('series_id') or '') != series_id:
+            return jsonify({'status': 'error', 'error': f'專案 {pid} 不屬於該合集'}), 400
+        db.update_project(pid, user_uid=user_uid, meta={'volume_index': idx})
+
+    return jsonify({'status': 'success', 'series_id': series_id, 'ordered_project_ids': ordered_ids})
+
+
 @projects_bp.route('/api/projects/series/<series_id>', methods=['DELETE'])
 def api_delete_series(series_id):
     """Delete every volume project belonging to a series."""
@@ -1395,6 +1418,7 @@ def api_epub_cover_candidates():
 def api_inspect_epub_chapters():
     """Inspect editable chapters/TOC from uploaded EPUB/TXT files or saved projects."""
     from epub.epub_builder import inspect_chapters_from_file
+    from epub.toc_unifier import audit_toc_and_title
 
     user_uid = g.current_user['uid'] if g.current_user else None
     tmp_dir = Path(tempfile.mkdtemp(prefix='ktale_toc_inspect_'))
@@ -1408,6 +1432,7 @@ def api_inspect_epub_chapters():
             tmp_file = tmp_dir / f'inspect{ext}'
             up.save(str(tmp_file))
             info = inspect_chapters_from_file(tmp_file, fallback_title=Path(orig_name).stem)
+            info['toc_audit'] = audit_toc_and_title(info.get('title') or '', info.get('chapters') or [])
             return jsonify({'status': 'success', **info})
 
         data = request.get_json(silent=True) or {}
@@ -1443,13 +1468,15 @@ def api_inspect_epub_chapters():
                     ch_copy['title'] = f"{clean_stem} · {ch_copy['title']}"
                 combined_chapters.append(ch_copy)
 
+        res_title = (first_info or {}).get('title') or '書籍合集'
         return jsonify({
             'status': 'success',
-            'title': (first_info or {}).get('title') or '書籍合集',
+            'title': res_title,
             'author': (first_info or {}).get('author') or '',
             'has_cover': bool((first_info or {}).get('has_cover')),
             'file_type': (first_info or {}).get('file_type') or 'epub',
             'chapters': combined_chapters,
+            'toc_audit': audit_toc_and_title(res_title, combined_chapters),
         })
     except ValueError as exc:
         return jsonify({'status': 'error', 'error': str(exc)}), 400
@@ -1457,6 +1484,106 @@ def api_inspect_epub_chapters():
         return jsonify({'status': 'error', 'error': f'解析章節目錄失敗: {exc}'}), 500
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@projects_bp.route('/api/epub/unify-toc-titles', methods=['POST'])
+def api_unify_epub_toc_titles():
+    """Detect and AI-unify untranslated or inconsistent book title and chapter TOC titles."""
+    from epub.epub_builder import inspect_chapters_from_file
+    from epub.toc_unifier import (
+        rewrite_epub_toc_and_title_inplace,
+        unify_toc_and_title_with_ai,
+    )
+    from routes.quality_bp import _authorize_and_locate_report, _rescan_task_report
+
+    user_uid = g.current_user['uid'] if g.current_user else None
+    data = request.get_json(silent=True) or {}
+
+    book_title = str(data.get('title') or '').strip()
+    chapters = data.get('chapters')
+    project_id = str(data.get('project_id') or '').strip()
+    task_id = str(data.get('task_id') or '').strip()
+    apply_to_file = bool(data.get('apply_to_file', False))
+    target_id = task_id or project_id
+
+    target_ctx = None
+    target_epub_path = ''
+    if target_id:
+        ctx, err_resp = _authorize_and_locate_report(target_id, user_uid=user_uid, flask_response=True)
+        if err_resp is not None and apply_to_file:
+            return err_resp
+        if ctx:
+            target_ctx = ctx
+            target_epub_path = str(ctx.get('result_file') or '')
+
+    if not isinstance(chapters, list) or not chapters:
+        if not target_epub_path or not Path(target_epub_path).exists():
+            return jsonify({'status': 'error', 'error': '缺少章節清單或目標 EPUB 檔案'}), 400
+        inspected = inspect_chapters_from_file(target_epub_path, fallback_title=book_title or Path(target_epub_path).stem)
+        if not book_title:
+            book_title = inspected.get('title') or ''
+        chapters = inspected.get('chapters') or []
+
+    glossary_rows = []
+    if user_uid and target_id:
+        try:
+            glossary_rows = db.get_glossary(user_uid, target_id) or []
+        except Exception:
+            glossary_rows = []
+
+    output_lang = str(data.get('output_language') or '').strip()
+    if not output_lang and target_ctx:
+        proj = target_ctx.get('project') or {}
+        output_lang = str(proj.get('output_language') or proj.get('target_lang') or 'zh-HK')
+    output_lang = output_lang or 'zh-HK'
+
+    client = None
+    resolved_model = ''
+    used_ai = False
+    try:
+        api_key, resolved_url, resolved_model = _resolve_llm_config(
+            dict(data.get('api') or {}),
+            user_uid=user_uid,
+            role='translate',
+        )
+        if api_key and resolved_model:
+            client = _build_openai_client(api_key, resolved_url, max_concurrency=1)
+            used_ai = True
+    except _ApiLookupError:
+        client = None
+
+    result = unify_toc_and_title_with_ai(
+        book_title,
+        chapters,
+        client=client,
+        model=resolved_model,
+        glossary=glossary_rows,
+        output_language=output_lang,
+    )
+
+    rewritten = 0
+    if apply_to_file and target_epub_path and Path(target_epub_path).exists() and zipfile.is_zipfile(target_epub_path):
+        by_href = {
+            str(ch.get('source_href') or ''): str(ch.get('title') or '')
+            for ch in result.get('chapters', [])
+            if ch.get('source_href') and ch.get('title')
+        }
+        ordered = [str(ch.get('title') or '') for ch in result.get('chapters', [])]
+        rewritten = rewrite_epub_toc_and_title_inplace(
+            target_epub_path,
+            new_book_title=result.get('book_title') or '',
+            chapter_title_by_href=by_href,
+            chapter_titles_ordered=ordered,
+        )
+        if target_ctx and target_id:
+            _rescan_task_report(target_ctx, target_id)
+
+    return jsonify({
+        'status': 'success',
+        'used_ai': used_ai,
+        'rewritten_entries': rewritten,
+        **result,
+    })
 
 
 @projects_bp.route('/api/epub/rebuild-chapters', methods=['POST'])

@@ -1219,6 +1219,9 @@ async function sendAssistantPrompt(mode = 'chat', presetText = '') {
         showToast('請先勾選至少一本書或合集分卷');
         return;
     }
+    if (typeof switchAssistantSubTab === 'function') {
+        switchAssistantSubTab(mode === 'relations' || mode === 'evolution' ? 'graph' : 'chat');
+    }
 
     const inputEl = document.getElementById('assistantChatInput');
     const message = (presetText || (inputEl ? inputEl.value : '') || '').trim();
@@ -1501,6 +1504,9 @@ async function startAssistantFullReview(resume = false) {
     if (pids.length === 0) {
         showToast('請先勾選至少一本書或合集分卷');
         return;
+    }
+    if (typeof switchAssistantSubTab === 'function') {
+        switchAssistantSubTab('review');
     }
     saveAssistantReviewPrefs();
     const focus = document.getElementById('assistantReviewFocusInput')?.value.trim() || '';

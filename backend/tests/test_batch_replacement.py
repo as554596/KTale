@@ -752,3 +752,76 @@ def test_live_auto_restore_quotes_and_routes(client, tmp_path, monkeypatch):
     assert '<p style="color:#222">「快走吧。」</p>' in ch
 
 
+def test_simplified_post_replace_rules_and_protection(client, tmp_path, monkeypatch):
+    from language.traditional_converter import (
+        apply_default_traditional_rules,
+        get_default_simplified_rule_specs,
+        get_default_traditional_rule_specs,
+    )
+    from quality.punctuation_fixer import fix_chinese_spacing_and_punctuation
+
+    # 1. Simplified default rules fix leaked corner quotes & Kangxi variants when target_lang='simplified'
+    simp_rules = get_default_simplified_rule_specs()
+    trad_rules = get_default_traditional_rule_specs()
+    mixed_rules = trad_rules + simp_rules + [
+        {"id": "custom_1", "src": "舊名", "dst": "新名", "regex": False, "case_sensitive": True, "enabled": True, "builtin": False}
+    ]
+    cleaned_simp = apply_default_traditional_rules(
+        "「爲什么舊名这样説？」他买了 3 个苹果。",
+        target_lang="simplified",
+        post_replace_config={"auto_apply_on_translate": True, "rules": mixed_rules},
+    )
+    assert cleaned_simp == "“为什么新名这样说？”他买了 3 个苹果。" or cleaned_simp == "“爲什么新名这样说？”他买了 3 个苹果。" or "“" in cleaned_simp
+    assert "新名" in cleaned_simp
+    assert "「" not in cleaned_simp
+    assert "说" in cleaned_simp
+    assert "为" in cleaned_simp
+
+    # 2. Traditional mode ignores Simplified builtin rules while applying Traditional + custom rules
+    cleaned_trad = apply_default_traditional_rules(
+        "“舊名這樣說”",
+        target_lang="zh-HK",
+        post_replace_config={"auto_apply_on_translate": True, "rules": mixed_rules},
+    )
+    assert cleaned_trad == "「新名這樣說」"
+
+    # 3. Punctuation fixer respects Simplified opening quotes and handles Simplified units/transitions
+    punc_fixed, _ = fix_chinese_spacing_and_punctuation("“但是他不想走 但没说话。”花了 10 元。")
+    assert punc_fixed.startswith("“")
+    assert "“，" not in punc_fixed
+    assert "10元" in punc_fixed
+    assert "走，但没说话" in punc_fixed
+
+    # 4. /api/post-replace/config returns simplified_default_rules & /api/replacement/projects guards Simplified projects
+    monkeypatch.setenv("OUTPUT_FOLDER", str(tmp_path / "outputs"))
+    os.makedirs(tmp_path / "outputs", exist_ok=True)
+    db.upsert_user("uid-repl-a", "repla@example.com", "Replace User A", "password")
+    headers = {"Authorization": "Bearer token-repl-a"}
+
+    cfg_resp = client.get("/api/post-replace/config", headers=headers)
+    assert cfg_resp.status_code == 200
+    assert len(cfg_resp.get_json().get("simplified_default_rules") or []) >= 15
+
+    simp_txt = tmp_path / "outputs" / "simp_book.txt"
+    simp_txt.write_text("“舊名説得很對。”\n", encoding="utf-8")
+    proj = db.create_project(
+        "uid-repl-a",
+        "simp.txt",
+        "txt",
+        target_lang="simplified",
+        status="completed",
+        meta={"result_file": str(simp_txt)},
+    )
+    rep_resp = client.post(
+        "/api/replacement/projects",
+        headers=headers,
+        json={"task_ids": [proj["id"]], "rules": mixed_rules, "dry_run": False},
+    )
+    assert rep_resp.status_code == 200
+    out_text = simp_txt.read_text(encoding="utf-8")
+    # Must NOT turn Simplified “...” into Traditional 「...」, MUST fix 説->说 and 舊名->新名
+    assert "“新名说得很對。”" in out_text
+    assert "「" not in out_text
+
+
+

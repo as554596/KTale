@@ -3475,3 +3475,102 @@ h1, h2, h3, .serif {
     border-top: 1px solid #EBDDC0;
     font-size: 13px;
 }
+
+/* ==================== Layout Organization: Grouped Nav, Sub-Tabs & Progressive Drawers ==================== */
+.sidebar-section-label--spaced {
+    margin-top: 14px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border-hairline);
+}
+
+.workflow-divider {
+    width: 1px;
+    height: 18px;
+    background: var(--border-hairline);
+    margin: 0 4px;
+    align-self: center;
+}
+
+.workflow-pill--tool {
+    color: var(--text-secondary);
+    border: 1px dashed var(--border-hairline);
+}
+
+.sub-tabs-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+    border-radius: 8px;
+    margin-bottom: 16px;
+}
+
+.sub-tab-btn {
+    flex: 1 1 160px;
+    padding: 8px 14px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 13.5px;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: center;
+    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.sub-tab-btn:hover {
+    background: var(--bg-canvas);
+    color: var(--text-ink);
+}
+
+.sub-tab-btn.active {
+    background: var(--accent-primary);
+    color: #fff;
+    font-weight: 600;
+}
+
+.upload-extras-drawer {
+    margin-top: 12px;
+    border: 1px solid var(--border-hairline);
+    border-radius: 6px;
+    background: var(--bg-canvas);
+}
+
+.upload-extras-drawer > summary {
+    padding: 9px 12px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    cursor: pointer;
+    user-select: none;
+    list-style: none;
+}
+
+.upload-extras-drawer > summary::-webkit-details-marker {
+    display: none;
+}
+
+.upload-extras-drawer[open] > summary {
+    border-bottom: 1px solid var(--border-hairline);
+    color: var(--text-ink);
+    font-weight: 600;
+}
+
+.upload-extras-drawer > .upload-extras-box {
+    margin-top: 0;
+    border: none;
+}
+
+@media (max-width: 640px) {
+    .workflow-divider {
+        display: none;
+    }
+    .sub-tab-btn {
+        flex: 1 1 100%;
+        padding: 8px 10px;
+        font-size: 13px;
+    }
+}

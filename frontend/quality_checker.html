@@ -262,6 +262,10 @@
                 <div class="qc-batch-fill" id="qcBatchProgressBar" style="width: 0%;"></div>
             </div>
         </div>
+        <div class="qc-unsaved-banner" id="qcTocAuditBanner" style="display: none; background: #FDF6EC; border-color: #E5C896; color: #7D490D;">
+            <span id="qcTocAuditText">偵測到 EPUB 目錄或書名異常</span>
+            <button type="button" class="btn btn-primary" id="btnQcUnifyToc" style="padding:6px 14px;font-size:12px;" onclick="qcUnifyTocTitles()">AI 一鍵統一書名／目錄並寫回</button>
+        </div>
         <div class="qc-unsaved-banner" id="qcUnsavedBanner" style="display: none;">
             <span>尚有 <span id="qcUnsavedCount">0</span> 筆暫存修訂尚未寫入檔案</span>
             <button type="button" class="btn btn-primary" style="padding:6px 14px;font-size:12px;" onclick="saveAll()">保存全部修改</button>
