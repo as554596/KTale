@@ -173,7 +173,7 @@ def test_get_quality_report_server_500_regressions(tmp_path, monkeypatch):
 
     client = app_new.app.test_client()
     resp = client.get(f'/api/quality-report/{task_id}')
-    assert resp.status_code == 200
+    assert resp.status_code == 200, resp.get_data(as_text=True)
     body = resp.get_json()
     assert body['status'] == 'success'
     assert len(body['report']['all_paragraphs']) == 2
@@ -389,7 +389,7 @@ def test_quality_ai_assist_endpoint_and_gate(tmp_path, monkeypatch):
         headers={'X-User-API-Key': 'sk-test'},
         json={'mode': 'discuss', 'indices': [0], 'model': 'deepseek-chat'},
     )
-    assert resp.status_code == 200
+    assert resp.status_code == 200, resp.get_data(as_text=True)
     data = resp.get_json()
     assert data['status'] == 'success'
     assert '大殿' in data['reply']
@@ -1020,3 +1020,97 @@ def test_build_review_prompts_filters_glossary_and_compacts_context():
     assert '리안->里昂' in usr
     assert '카이사르' not in usr
     assert '"id": "ctx0"' not in usr
+
+
+def test_full_review_resolve_applies_post_replace_config(tmp_path, monkeypatch):
+    import auth
+    test_db = str(tmp_path / 'ktale_fr_post_replace.db')
+    monkeypatch.setenv('DB_PATH', test_db)
+    db.init_db(test_db)
+    out_dir = tmp_path / 'outputs'
+    out_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv('OUTPUT_FOLDER', str(out_dir))
+    out_txt = out_dir / 'fr_out.txt'
+    out_txt.write_text('“舊名説得很對。”\n沒關係。\n', encoding='utf-8')
+    src_txt = tmp_path / 'fr_src.txt'
+    src_txt.write_text('“구명이 맞아.”\n"괜찮아."\n', encoding='utf-8')
+
+    uid = 'user-fr-pr'
+    pid = 'proj-fr-pr'
+    db.upsert_user(uid, email='frpr@example.com')
+    monkeypatch.setattr(auth, 'is_auth_enabled', lambda: True)
+    monkeypatch.setattr(auth.firebase_auth, 'verify_id_token', lambda tok: {'uid': uid, 'email': 'frpr@example.com'})
+
+    db.create_project(
+        uid,
+        'fr.txt',
+        'txt',
+        target_lang='zh-HK',
+        status='completed',
+        project_id=pid,
+        meta={'file_path': str(src_txt), 'result_file': str(out_txt)},
+    )
+    db.upsert_chunk(pid, 0, 0, '“구명이 맞아.”', '“舊名説得很對。”', status='completed', user_uid=uid)
+    db.upsert_chunk(pid, 0, 1, '"괜찮아."', '沒關係。', status='completed', user_uid=uid)
+
+    db.set_settings(uid, {
+        'post_replace_config': {
+            'auto_apply_on_translate': True,
+            'auto_punctuation_fix': True,
+            'auto_restore_quotes': True,
+            'rules': [
+                {'id': 'c1', 'src': '舊名', 'dst': '新名', 'regex': False, 'case_sensitive': True, 'enabled': True, 'builtin': False},
+                {'id': 'b1', 'src': '“([^“”「」\n]*?)”', 'dst': r'「\1」', 'regex': True, 'case_sensitive': True, 'enabled': True, 'builtin': True},
+            ],
+        }
+    })
+
+    job_id = 'job-fr-pr-1'
+    db.save_assistant_review_job(
+        user_uid=uid,
+        project_ids=[pid],
+        title='FR Post Replace',
+        status='completed',
+        suggestions=[
+            {
+                'id': 's1',
+                'project_id': pid,
+                'index': 0,
+                'src': '“구명이 맞아.”',
+                'original_dst': '“舊名説得很對。”',
+                'suggested_dst': '“舊名 走 過來了。”',
+                'issue': 'style',
+                'reason': '測試',
+                'status': 'pending',
+            },
+            {
+                'id': 's2',
+                'project_id': pid,
+                'index': 1,
+                'src': '"괜찮아."',
+                'original_dst': '沒關係。',
+                'suggested_dst': '完全沒關係。',
+                'issue': 'mistranslation',
+                'reason': '補全語意',
+                'status': 'pending',
+            },
+        ],
+        job_id=job_id,
+    )
+
+    client = app_new.app.test_client()
+    resp = client.post(
+        f'/api/assistant/full-review/{job_id}/resolve',
+        headers={'Authorization': 'Bearer tok-fr-pr'},
+        json={'action': 'accept', 'suggestion_ids': ['s1', 's2']},
+    )
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    body = resp.get_json()
+    suggs = {s['id']: s['suggested_dst'] for s in body['suggestions']}
+    # Custom rule (舊名->新名), Traditional quote normalization (“”->「」), and punctuation fixer (走 過來->走過來) ran
+    assert suggs['s1'] == '「新名走過來了。」' or ('「' in suggs['s1'] and '新名' in suggs['s1'] and '走過來了' in suggs['s1'])
+    # Quote restorer restored 「...」 because source '"괜찮아."' had dialogue quotes
+    assert suggs['s2'] == '「完全沒關係。」'
+    disk_txt = out_txt.read_text(encoding='utf-8')
+    assert '「完全沒關係。」' in disk_txt
+

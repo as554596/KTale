@@ -183,9 +183,12 @@
                     <div class="card-header-row">
                         <div>
                             <div class="card-title" style="margin:0;">已保存專案</div>
-                            <div class="card-subtitle" style="margin:4px 0 0;">繼續未完成的翻譯、重開術語表或進入校對；可勾選多個單卷合併為一個專案</div>
+                            <div class="card-subtitle" style="margin:4px 0 0;">點擊「載入專案」即可回到該書當前步驟；勾選多卷單書可合併管理</div>
                         </div>
-                        <button class="btn btn-secondary btn-sm" onclick="loadSavedProjects()">重新整理</button>
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                            <button type="button" class="btn btn-secondary btn-sm hidden" id="btnToggleMergeToolbar" onclick="toggleProjectMergeToolbar()">多卷分組 / 合併</button>
+                            <button class="btn btn-secondary btn-sm" onclick="loadSavedProjects()">重新整理</button>
+                        </div>
                     </div>
                     <div class="hidden" id="projectMergeToolbar" style="margin-bottom:12px;padding:10px 12px;background:var(--bg-canvas);border:1px solid var(--border-hairline);border-radius:6px;display:flex;flex-direction:column;gap:8px;">
                         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -718,10 +721,6 @@
                                 <span>翻譯、重譯、合併與下載時自動套用已啟用的譯後規則（依輸出語系自動過濾繁／簡體符號）</span>
                             </label>
                             <label class="post-replace-toggle">
-                                <input type="checkbox" id="postReplaceAutoPunctToggle">
-                                <span>翻譯與匯出時自動一併執行「中文空格與缺失標點修復」（繁／簡通用）</span>
-                            </label>
-                            <label class="post-replace-toggle">
                                 <input type="checkbox" id="postReplaceAutoRestoreQuotesToggle" checked>
                                 <span>翻譯時若原文具對話引號但 AI 漏譯，自動對比補回對話符號（繁體「」『』／簡體 “”‘’）</span>
                             </label>
@@ -736,7 +735,6 @@
 
                 <div class="sub-tabs-bar" role="tablist">
                     <button type="button" class="sub-tab-btn active" id="subTabBtnPrRules" onclick="switchPostReplaceSubTab('rules')">詞彙與繁／簡體符號替換</button>
-                    <button type="button" class="sub-tab-btn" id="subTabBtnPrPunc" onclick="switchPostReplaceSubTab('punctuation')">中文空格與標點修復</button>
                     <button type="button" class="sub-tab-btn" id="subTabBtnPrQuotes" onclick="switchPostReplaceSubTab('quotes')">韓中補回對話標點符號</button>
                 </div>
 
@@ -808,47 +806,6 @@
 
                     <div class="alert hidden" id="batchReplaceStatus" style="margin-top:12px;margin-bottom:0;"></div>
                     <div class="br-report-box hidden" id="batchReplaceReportBox"></div>
-                </div>
-
-                <div class="card hidden" id="punctuationFixerCard">
-                    <div class="card-title">中文空格與缺失標點修復（參考 punctuation_fixer_v2 · 0 Token）</div>
-                    <div class="card-subtitle">自動偵測並修復中文正文內誤植的多餘空白與遺漏逗號（例如「你好 ！」「100 元」「走 過來」「想去 但沒去」「天色已晚 我們走吧」）；自動略過章節標題、版權頁與行內標籤，並支援前後對比 HTML 報告。</div>
-
-                    <div class="punc-rules-grid" id="puncFixRulesContainer"></div>
-
-                    <div class="batch-replace-mode-tabs" style="margin-top:12px;">
-                        <button type="button" class="btn btn-sm btn-primary" id="btnPuncModeFiles" onclick="switchPuncFixMode('files')">上傳本機 EPUB / TXT</button>
-                        <button type="button" class="btn btn-sm btn-secondary" id="btnPuncModeProjects" onclick="switchPuncFixMode('projects')">套用至已保存專案</button>
-                    </div>
-
-                    <div id="puncFilesPane" class="br-target-pane">
-                        <div class="epub-merge-toolbar">
-                            <input type="file" id="puncFixFilesInput" accept=".epub,.txt" multiple style="display:none" onchange="handlePuncFixFileSelect(event)">
-                            <button type="button" class="btn btn-secondary btn-sm" onclick="document.getElementById('puncFixFilesInput').click()">選擇 EPUB / TXT 檔案（可多選）</button>
-                            <button type="button" class="btn btn-secondary btn-sm" onclick="clearPuncFixFiles()">清空檔案</button>
-                        </div>
-                        <div class="br-file-chips" id="puncFixFilesList">
-                            <span style="font-size:12.5px;color:var(--text-muted);">尚未選擇檔案</span>
-                        </div>
-                    </div>
-
-                    <div id="puncProjectsPane" class="br-target-pane hidden">
-                        <div class="epub-merge-project-picker">
-                            <select class="form-select" id="puncFixProjectSelect" style="flex:1;min-width:220px;">
-                                <option value="">選擇已完成的專案或合集...</option>
-                            </select>
-                            <span style="font-size:12px;color:var(--text-muted);">套用後將直接寫回已譯檔案並重掃質量報告</span>
-                        </div>
-                    </div>
-
-                    <div class="br-footer">
-                        <button type="button" class="btn btn-secondary" id="btnPreviewPuncFix" onclick="runPunctuationFixerTool(true)">預覽標點修復（前後高亮對比）</button>
-                        <button type="button" class="btn btn-primary" id="btnApplyPuncFix" onclick="runPunctuationFixerTool(false)">執行標點修復並下載 / 更新</button>
-                        <button type="button" class="btn btn-secondary hidden" id="btnDownloadPuncHtmlReport" onclick="downloadPunctuationHtmlReport()">匯出 HTML 對比報告</button>
-                    </div>
-
-                    <div class="alert hidden" id="puncFixStatus" style="margin-top:12px;margin-bottom:0;"></div>
-                    <div class="br-report-box hidden" id="puncFixReportBox"></div>
                 </div>
 
                 <div class="card hidden" id="quoteRestorerCard">
@@ -945,8 +902,8 @@
                         </div>
 
                         <div class="epub-merge-project-picker" id="epubMergeProjectPickerRow">
-                            <select class="form-select" id="epubMergeProjectSelect">
-                                <option value="">選擇已完成的 EPUB 專案...</option>
+                            <select class="form-select" id="epubMergeProjectSelect" onchange="if(this.value){addSavedProjectToEpubMerger();this.value='';}">
+                                <option value="" selected>選擇已完成的 EPUB 合集或單卷加入書單...</option>
                             </select>
                             <button type="button" class="btn btn-secondary btn-sm" onclick="addSavedProjectToEpubMerger()">加入書單</button>
                         </div>
@@ -955,45 +912,45 @@
                     <div class="hidden" id="epubMergeQueueWrap">
                         <div class="epub-merge-queue-meta">
                             <span id="epubMergeQueueCount">已選 0 本 EPUB</span>
-                            <span class="epub-merge-order-hint">可拖拽「::」或使用上下鈕調整閱讀順序</span>
+                            <span class="epub-merge-order-hint">可拖拽「::」或使用 ↑／↓ 調整每一卷順序</span>
                         </div>
                         <div class="epub-merge-list" id="epubMergeQueueList"></div>
-                    </div>
 
-                    <div class="grid grid-2" style="margin-top:14px;">
-                        <div class="form-group" style="margin-bottom:0;">
-                            <label class="form-label" for="epubMergeTitleInput">合併後書名（選填，預設沿用首卷）</label>
-                            <input type="text" class="form-input" id="epubMergeTitleInput" oninput="this.dataset.userEdited='1'" placeholder="例如：小說全集">
+                        <div class="grid grid-2" style="margin-top:14px;">
+                            <div class="form-group" style="margin-bottom:0;">
+                                <label class="form-label" for="epubMergeTitleInput">合併後書名（選填，預設沿用首卷）</label>
+                                <input type="text" class="form-input" id="epubMergeTitleInput" oninput="this.dataset.userEdited='1'" placeholder="例如：小說全集">
+                            </div>
+                            <div class="form-group" style="margin-bottom:0;">
+                                <label class="form-label" for="epubMergeAuthorInput">作者（選填，預設沿用首卷）</label>
+                                <input type="text" class="form-input" id="epubMergeAuthorInput" placeholder="作者名稱">
+                            </div>
                         </div>
-                        <div class="form-group" style="margin-bottom:0;">
-                            <label class="form-label" for="epubMergeAuthorInput">作者（選填，預設沿用首卷）</label>
-                            <input type="text" class="form-input" id="epubMergeAuthorInput" placeholder="作者名稱">
-                        </div>
-                    </div>
 
-                    <div class="epub-merge-options-row">
-                        <label class="epub-merge-option-check">
-                            <input type="checkbox" id="epubMergeAutoTranslateTitle" checked onchange="onEpubMergeOptionChange()">
-                            <span>合併時使用預設翻譯 API 翻譯書名（存為 <code>中文 原文書名.zh.epub</code>）</span>
-                        </label>
-                        <label class="epub-merge-option-check">
-                            <input type="checkbox" id="epubMergeStripFonts" checked onchange="onEpubMergeOptionChange()">
-                            <span>刪除 EPUB 中的全部字型檔（.ttf / .otf / .woff，大幅縮小體積）</span>
-                        </label>
-                    </div>
-
-                    <div class="epub-merge-footer" style="flex-direction:column;align-items:stretch;gap:10px;" onpaste="handleCoverPaste(event, 'merge')">
-                        <div class="epub-merge-cover-row" style="width:100%;flex-wrap:wrap;">
-                            <input type="file" id="epubMergeCoverInput" accept="image/jpeg,image/png,image/webp,image/gif,image/svg+xml" style="display:none" onchange="handleEpubMergeCoverChange(event)">
-                            <button type="button" class="btn btn-secondary btn-sm" onclick="document.getElementById('epubMergeCoverInput').click()">自訂合集封面（選填）</button>
-                            <input type="text" class="form-input" id="epubMergeCoverUrlInput" placeholder="貼上封面圖片 URL 或 Ctrl+V 貼上圖片..." style="flex:1;min-width:180px;padding:6px 10px;font-size:12.5px;" oninput="onCoverUrlInput('merge', this.value)">
-                            <button type="button" class="btn btn-secondary btn-sm" onclick="openCoverCandidatePicker('merge')">搜尋 / 生成封面</button>
-                            <span class="epub-merge-cover-name" id="epubMergeCoverName">未選擇自訂封面（將沿用首卷或自動生成純文字封面）</span>
-                            <button type="button" class="btn btn-secondary btn-sm hidden" id="btnClearEpubMergeCover" onclick="clearEpubMergeCover()">清除封面</button>
+                        <div class="epub-merge-options-row">
+                            <label class="epub-merge-option-check">
+                                <input type="checkbox" id="epubMergeAutoTranslateTitle" checked onchange="onEpubMergeOptionChange()">
+                                <span>合併時使用預設翻譯 API 翻譯書名（存為 <code>中文 原文書名.zh.epub</code>）</span>
+                            </label>
+                            <label class="epub-merge-option-check">
+                                <input type="checkbox" id="epubMergeStripFonts" checked onchange="onEpubMergeOptionChange()">
+                                <span>刪除 EPUB 中的全部字型檔（.ttf / .otf / .woff，大幅縮小體積）</span>
+                            </label>
                         </div>
-                        <div class="cover-candidates-grid hidden" id="mergeCoverCandidates"></div>
-                        <div style="display:flex;justify-content:flex-end;">
-                            <button type="button" class="btn btn-primary" id="btnStartEpubMerge" onclick="runEpubMerge()" disabled>合併並下載 EPUB</button>
+
+                        <div class="epub-merge-footer" style="flex-direction:column;align-items:stretch;gap:10px;" onpaste="handleCoverPaste(event, 'merge')">
+                            <div class="epub-merge-cover-row" style="width:100%;flex-wrap:wrap;">
+                                <input type="file" id="epubMergeCoverInput" accept="image/jpeg,image/png,image/webp,image/gif,image/svg+xml" style="display:none" onchange="handleEpubMergeCoverChange(event)">
+                                <button type="button" class="btn btn-secondary btn-sm" onclick="document.getElementById('epubMergeCoverInput').click()">自訂合集封面（選填）</button>
+                                <input type="text" class="form-input" id="epubMergeCoverUrlInput" placeholder="貼上封面圖片 URL 或 Ctrl+V 貼上圖片..." style="flex:1;min-width:180px;padding:6px 10px;font-size:12.5px;" oninput="onCoverUrlInput('merge', this.value)">
+                                <button type="button" class="btn btn-secondary btn-sm" onclick="openCoverCandidatePicker('merge')">搜尋 / 生成封面</button>
+                                <span class="epub-merge-cover-name" id="epubMergeCoverName">未選擇自訂封面（將沿用首卷或自動生成純文字封面）</span>
+                                <button type="button" class="btn btn-secondary btn-sm hidden" id="btnClearEpubMergeCover" onclick="clearEpubMergeCover()">清除封面</button>
+                            </div>
+                            <div class="cover-candidates-grid hidden" id="mergeCoverCandidates"></div>
+                            <div style="display:flex;justify-content:flex-end;">
+                                <button type="button" class="btn btn-primary" id="btnStartEpubMerge" onclick="runEpubMerge()" disabled>合併並下載 EPUB</button>
+                            </div>
                         </div>
                     </div>
 
@@ -1047,34 +1004,28 @@
                     <div class="card-header-row">
                         <div>
                             <div class="card-title" style="margin:0;">章節目錄結構 (<span id="tocChapterCount">0</span> 章)</div>
-                            <div class="card-subtitle" style="margin:4px 0 0;">可修改章節標題、拖拽或上下移動排序、勾選多章合併、或將過長章節從指定段落拆分為兩章</div>
+                            <div class="card-subtitle" style="margin:4px 0 0;">修改標題、拖拽「⋮⋮」或點擊 ↑/↓ 調整順序，亦可勾選多章節合併</div>
                         </div>
-                        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                            <button type="button" class="btn btn-primary btn-sm" id="btnAiUnifyToc" onclick="unifyTocTitlesWithAi()">AI 統一書名／目錄名</button>
-                            <button type="button" class="btn btn-secondary btn-sm hidden" id="btnFilterTocIssues" onclick="toggleTocIssueFilter()">只看問題章節 (0)</button>
+                        <div style="display:flex;gap:8px;flex-wrap:wrap;flex-shrink:0;">
                             <button type="button" class="btn btn-secondary btn-sm" id="btnMergeSelectedTocChapters" onclick="mergeSelectedTocChapters()" disabled>合併勾選章節</button>
                             <button type="button" class="btn btn-secondary btn-sm" onclick="addBlankTocChapter()">+ 新增章節</button>
                         </div>
                     </div>
 
-                    <div id="tocAuditAlertBar" class="upload-checklist-warn hidden" style="margin-bottom:12px;"></div>
-
-                    <div id="tocSplitModalBox" class="br-paste-box hidden" style="margin-bottom:12px;">
-                        <div style="font-size:13px;font-weight:600;margin-bottom:6px;" id="tocSplitTitle">拆分章節</div>
-                        <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;">選擇要從哪一段開始拆出成為下一章：</div>
-                        <select class="form-select" id="tocSplitParagraphSelect" style="margin-bottom:8px;"></select>
-                        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                            <input type="text" class="form-input" id="tocSplitNewTitleInput" placeholder="新拆出章節標題（留空自動命名）" style="flex:1;min-width:180px;">
-                            <button type="button" class="btn btn-primary btn-sm" onclick="confirmSplitTocChapter()">確認拆分</button>
-                            <button type="button" class="btn btn-secondary btn-sm" onclick="cancelSplitTocChapter()">取消</button>
+                    <div id="tocAuditAlertBar" class="upload-checklist-warn" style="margin-bottom:12px;">
+                        <span id="tocAuditSummaryText" style="font-size:12.5px;">正在檢查書名與目錄...</span>
+                        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                            <button type="button" class="btn btn-secondary btn-sm hidden" id="btnFilterTocIssues" onclick="toggleTocIssueFilter()">只看問題章節 (0)</button>
+                            <button type="button" class="btn btn-primary btn-sm" id="btnAiUnifyToc" onclick="unifyTocTitlesWithAi()">AI 統一書名／目錄名</button>
                         </div>
                     </div>
 
                     <div class="toc-chapter-list" id="tocChapterList"></div>
 
                     <div class="br-footer">
-                        <button type="button" class="btn btn-secondary hidden" id="btnSaveTocToProject" onclick="exportEditedTocEpub(true)">儲存回原專案並下載 EPUB</button>
-                        <button type="button" class="btn btn-primary" id="btnExportTocEpub" onclick="exportEditedTocEpub(false)">生成並下載新 EPUB（含完整 TOC）</button>
+                        <button type="button" class="btn btn-primary hidden" id="btnSaveTocOnly" onclick="exportEditedTocEpub(true, false)">儲存回原專案（不下載）</button>
+                        <button type="button" class="btn btn-secondary hidden" id="btnSaveTocToProject" onclick="exportEditedTocEpub(true, true)">儲存並下載 EPUB</button>
+                        <button type="button" class="btn btn-secondary" id="btnExportTocEpub" onclick="exportEditedTocEpub(false, true)">生成並下載新 EPUB（含完整 TOC）</button>
                     </div>
                     <div class="alert hidden" id="tocEditorStatus" style="margin-top:12px;margin-bottom:0;"></div>
                 </div>

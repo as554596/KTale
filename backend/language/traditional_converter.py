@@ -507,7 +507,7 @@ _DEFAULT_TRAD_REGEX_REPLACEMENTS = (
     (_re.compile(r'([\u4e00-\u9fff」』》〉）】？！。，、；：])!(?!=)'), r'\1！'),
     (_re.compile(r'([\u4e00-\u9fff」』》〉）】？！。，、；：]);'), r'\1；'),
     (_re.compile(r'([\u4e00-\u9fff」』》〉）】？！。，、；：]):(?![/\\0-9])'), r'\1：'),
-    (_re.compile(r'([\u4e00-\u9fff」』》〉）】？！。，、；：])\.(?!\.)(?![A-Za-z0-9])'), r'\1。'),
+    (_re.compile(r'([\u4e00-\u9fff」』》〉）】？！。，、；：])\.(?!\.|[ \t]*\d)(?![A-Za-z0-9])'), r'\1。'),
     # Duplicate / colliding punctuation glitches
     (_re.compile(r'，。|。，'), '。'),
     (_re.compile(r'。。+'), '。'),

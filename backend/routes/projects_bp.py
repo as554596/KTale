@@ -1610,11 +1610,16 @@ def api_rebuild_epub_chapters():
             project_id = str(body.get('project_id') or '').strip()
             cover_url = str(body.get('cover_url') or '').strip()
             cover_palette = str(body.get('cover_palette') or 'pine').strip()
-            save_to_project = bool(body.get('save_to_project', False))
+            save_only = bool(body.get('save_only', False))
+            save_to_project = bool(body.get('save_to_project', False)) or save_only
             src_file = None
             cover_file = None
         else:
-            raw_ch = request.form.get('chapters') or '[]'
+            chapters_file = request.files.get('chapters_file')
+            if chapters_file and getattr(chapters_file, 'filename', ''):
+                raw_ch = chapters_file.read().decode('utf-8', errors='replace')
+            else:
+                raw_ch = request.form.get('chapters') or '[]'
             try:
                 chapters = json.loads(raw_ch)
             except ValueError:
@@ -1626,7 +1631,8 @@ def api_rebuild_epub_chapters():
             project_id = str(request.form.get('project_id') or '').strip()
             cover_url = str(request.form.get('cover_url') or '').strip()
             cover_palette = str(request.form.get('cover_palette') or 'pine').strip()
-            save_to_project = _parse_bool_flag(request.form.get('save_to_project'), default=False)
+            save_only = _parse_bool_flag(request.form.get('save_only'), default=False)
+            save_to_project = _parse_bool_flag(request.form.get('save_to_project'), default=False) or save_only
             src_file = request.files.get('file')
             cover_file = request.files.get('cover')
 
@@ -1688,6 +1694,10 @@ def api_rebuild_epub_chapters():
         if pr_cfg is not None or normalize_output_language(t_lang) != 'simplified':
             normalize_file_default_traditional_rules(str(out_epub), target_lang=t_lang, post_replace_config=pr_cfg)
 
+        if save_only and (not project_id or not user_uid):
+            _cleanup()
+            return jsonify({'status': 'error', 'error': '僅已登入且已保存的單卷專案可直接儲存回原專案'}), 400
+
         if save_to_project and project_id and user_uid and db.check_project_ownership(project_id, user_uid) == 'ok':
             proj = db.get_project(project_id, user_uid=user_uid) or {}
             pmeta = proj.get('meta') or {}
@@ -1700,6 +1710,23 @@ def api_rebuild_epub_chapters():
                 dest_res = Path(OUTPUT_FOLDER) / f"{project_id}_edited.epub"
                 shutil.copy2(str(out_epub), str(dest_res))
                 db.update_project(project_id, user_uid=user_uid, meta={'result_file': str(dest_res)})
+            try:
+                from routes.quality_bp import _authorize_and_locate_report, _rescan_task_report
+                ctx, _ = _authorize_and_locate_report(project_id, user_uid=user_uid, flask_response=False)
+                if ctx:
+                    _rescan_task_report(ctx, project_id)
+            except Exception:
+                pass
+
+        if save_only:
+            saved_title = title or meta.get('title') or 'edited_book'
+            _cleanup()
+            return jsonify({
+                'status': 'success',
+                'saved': True,
+                'project_id': project_id,
+                'title': saved_title,
+            })
 
         dl_name = build_merged_download_filename(title or meta.get('title') or 'edited_book', default_stem='edited_book')
         resp = send_file(

@@ -975,4 +975,48 @@ def test_toc_untranslated_detection_ai_unification_and_report_integration(client
     assert (db.get_project(p2["id"], user_uid="uid-epub-a")["meta"] or {}).get("volume_index") == 1
     assert (db.get_project(p1["id"], user_uid="uid-epub-a")["meta"] or {}).get("volume_index") == 2
 
+    # 6. Large 133-chapter rebuild (>600KB chapters payload) succeeds via chapters_file & MAX_FORM_MEMORY_SIZE without HTTP 413
+    large_chapters = [
+        {"title": f"百老匯藍調. {i}", "body_html": f"<p>{'段落內容測試' * 350}</p>"}
+        for i in range(1, 134)
+    ]
+    large_json = json.dumps(large_chapters, ensure_ascii=False).encode("utf-8")
+    assert len(large_json) > 550 * 1024  # Exceeds Werkzeug default 500KB form memory cap
+    big_resp = client.post(
+        "/api/epub/rebuild-chapters",
+        headers=headers,
+        data={
+            "title": "百老匯藍調",
+            "chapters_file": (io.BytesIO(large_json), "chapters.json", "application/json"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert big_resp.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(big_resp.get_data()), "r") as zf:
+        nav = zf.read("OEBPS/nav.xhtml").decode("utf-8")
+        assert "百老匯藍調. 133" in nav
+
+    # 7. save_only=True updates project's result_file in-place and returns JSON without downloading EPUB binary
+    save_only_resp = client.post(
+        "/api/epub/rebuild-chapters",
+        headers=headers,
+        json={
+            "title": "百老匯藍調",
+            "project_id": proj["id"],
+            "save_only": True,
+            "chapters": [
+                {"title": "百老匯藍調. 1", "paragraphs": ["正文一。"]},
+                {"title": "百老匯藍調. 2", "paragraphs": ["正文二。"]},
+            ],
+        },
+    )
+    assert save_only_resp.status_code == 200
+    assert "application/json" in save_only_resp.content_type
+    assert save_only_resp.get_json()["saved"] is True
+    assert audit_epub_toc_file(ep_out)["has_issues"] is False
+    with zipfile.ZipFile(ep_out, "r") as zf:
+        assert "百老匯藍調. 2" in zf.read("OEBPS/nav.xhtml").decode("utf-8")
+
+
+
 

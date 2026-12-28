@@ -67,6 +67,7 @@ CORS(
 
 MAX_FILE_SIZE_MB = min(int(os.environ.get('MAX_FILE_SIZE', '25')), 25)
 app.config['MAX_CONTENT_LENGTH'] = MAX_FILE_SIZE_MB * 1024 * 1024
+app.config['MAX_FORM_MEMORY_SIZE'] = MAX_FILE_SIZE_MB * 1024 * 1024
 
 
 # ==================== Global API Error Handlers ====================

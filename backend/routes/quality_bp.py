@@ -440,7 +440,11 @@ def _rescan_task_report(ctx, task_id):
     candidate_out = result_file or (f"{Path(file_path).with_suffix('')}_translated.epub" if (file_path and resolved_type == 'epub') else '')
 
     fresh = None
-    target_report_path = report_path
+    target_report_path = report_path or (
+        f"{Path(candidate_out or result_file).with_suffix('')}_quality_report.json"
+        if (candidate_out or result_file)
+        else ''
+    )
     if (
         resolved_type == 'epub'
         and file_path
@@ -450,7 +454,11 @@ def _rescan_task_report(ctx, task_id):
         and zipfile.is_zipfile(file_path)
         and zipfile.is_zipfile(candidate_out)
     ):
-        target_report_path = report_path or f"{Path(candidate_out).with_suffix('')}_quality_report.json"
+        target_report_path = report_path or (
+        f"{Path(candidate_out or result_file).with_suffix('')}_quality_report.json"
+        if (candidate_out or result_file)
+        else ''
+    ) or f"{Path(candidate_out).with_suffix('')}_quality_report.json"
         fresh = _maybe_generate_epub_report(
             source_path=file_path,
             output_path=candidate_out,
@@ -500,6 +508,12 @@ def _rescan_task_report(ctx, task_id):
 
     if target_report_path:
         _atomic_write_json(target_report_path, fresh)
+        ctx['report_path'] = target_report_path
+        if project and user_uid and not (project.get('meta') or {}).get('report_file'):
+            try:
+                db.update_project(task_id, user_uid=user_uid, meta={'report_file': target_report_path})
+            except Exception:
+                pass
 
     return fresh, None
 

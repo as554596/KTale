@@ -264,37 +264,43 @@ def unify_toc_and_title_with_ai(
             "4. 只輸出嚴格合法的 JSON 物件，格式：\n"
             '{"book_title": "統一後書名", "chapter_templates": {"原模板": "統一後模板"}}'
         )
-        items_payload = [
-            {"template": tpl, **({"body_hint": template_samples[tpl]} if template_samples.get(tpl) else {})}
-            for tpl in ordered_templates[:70]
-        ]
-        user_payload: Dict[str, Any] = {
-            "book_title": clean_book_title,
-            "chapter_templates": items_payload,
-        }
-        if glossary_hints:
-            user_payload["glossary"] = glossary_hints
+        chunk_size = 70
+        chunks_to_send = [
+            ordered_templates[i : i + chunk_size]
+            for i in range(0, len(ordered_templates), chunk_size)
+        ] or [[]]
+        for ch_idx_batch, tpl_batch in enumerate(chunks_to_send):
+            items_payload = [
+                {"template": tpl, **({"body_hint": template_samples[tpl]} if template_samples.get(tpl) else {})}
+                for tpl in tpl_batch
+            ]
+            user_payload: Dict[str, Any] = {
+                "book_title": ai_book_title or clean_book_title,
+                "chapter_templates": items_payload,
+            }
+            if glossary_hints and ch_idx_batch == 0:
+                user_payload["glossary"] = glossary_hints
 
-        try:
-            resp = client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
-                ],
-                temperature=0.1,
-                max_tokens=2048,
-            )
-            parsed = _extract_json_object(resp.choices[0].message.content or "")
-            if isinstance(parsed.get("book_title"), str):
-                ai_book_title = parsed["book_title"].strip()
-            raw_map = parsed.get("chapter_templates")
-            if isinstance(raw_map, dict):
-                for k, v in raw_map.items():
-                    if isinstance(k, str) and isinstance(v, str) and v.strip():
-                        ai_template_map[k] = v.strip()
-        except Exception:
-            pass
+            try:
+                resp = client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+                    ],
+                    temperature=0.1,
+                    max_tokens=2048,
+                )
+                parsed = _extract_json_object(resp.choices[0].message.content or "")
+                if not ai_book_title and isinstance(parsed.get("book_title"), str):
+                    ai_book_title = parsed["book_title"].strip()
+                raw_map = parsed.get("chapter_templates")
+                if isinstance(raw_map, dict):
+                    for k, v in raw_map.items():
+                        if isinstance(k, str) and isinstance(v, str) and v.strip():
+                            ai_template_map[k] = v.strip()
+            except Exception:
+                pass
 
     # Compute deterministic fallback canonical Chinese prefix when AI isn't used or missed any entries
     pre_audit = audit_toc_and_title(clean_book_title, ch_list)

@@ -669,10 +669,16 @@ def assistant_full_review_resolve(job_id):
     if not target_ids:
         return jsonify({'status': 'error', 'error': '請先選擇至少一筆校對建議'}), 400
 
+    from language.traditional_converter import apply_default_traditional_rules, resolve_post_replace_config
+
     edited_text = data.get('edited_text')
     suggestions = list((snap or {}).get('suggestions') or [])
     edits_by_pid = {}
     resolved_count = 0
+
+    pr_cfg = resolve_post_replace_config(user_uid=user_uid) if action == 'accept' else None
+    cfg_lang = str(((snap or {}).get('config') or {}).get('output_language') or 'zh-HK')
+    pid_lang_cache = {}
 
     for idx_i, sg in enumerate(suggestions):
         if str(sg.get('id') or '') not in target_ids:
@@ -684,7 +690,23 @@ def assistant_full_review_resolve(job_id):
             suggestions[idx_i] = sg
             resolved_count += 1
         elif action == 'accept':
-            new_text = str(edited_text) if (edited_text is not None and len(target_ids) == 1) else str(sg.get('suggested_dst') or '')
+            is_manual_override = (edited_text is not None and len(target_ids) == 1)
+            new_text = str(edited_text) if is_manual_override else str(sg.get('suggested_dst') or '')
+            if not is_manual_override and new_text:
+                if pid not in pid_lang_cache:
+                    proj_row = db.get_project(pid, user_uid=user_uid) if (pid and user_uid) else None
+                    pid_lang_cache[pid] = normalize_output_language(
+                        data.get('output_language')
+                        or (proj_row or {}).get('output_language')
+                        or (proj_row or {}).get('target_lang')
+                        or cfg_lang
+                    )
+                new_text = apply_default_traditional_rules(
+                    new_text,
+                    target_lang=pid_lang_cache[pid],
+                    post_replace_config=pr_cfg,
+                    source_text=sg.get('src') or None,
+                )
             if pid and para_idx is not None and new_text:
                 edits_by_pid.setdefault(pid, []).append({'index': int(para_idx), 'text': new_text})
                 sg = {**sg, 'suggested_dst': new_text, 'status': 'accepted'}
