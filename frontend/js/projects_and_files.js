@@ -2189,7 +2189,7 @@ function downloadSeriesZip(seriesId) {
         .replace(/\s*[\(（]\s*1\s*[～~\-]\s*\d+\s*卷\s*[\)）]$/, '')
         .trim() || entry.title || 'translated_volumes';
     const cleanTitle = strippedTitle.replace(/[\\/:*?"<>|]+/g, '_');
-    _triggerAuthenticatedDownload('/api/download-batch-zip', `${cleanTitle}.zh.zip`, {
+    return _triggerAuthenticatedDownload('/api/download-batch-zip', `${cleanTitle}.zh.zip`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2296,7 +2296,7 @@ async function _triggerAuthenticatedDownload(path, fallbackFilename = 'translate
 }
 
 function downloadProjectResult(projectId) {
-    _triggerAuthenticatedDownload(`/api/download-result/${encodeURIComponent(projectId)}`);
+    return _triggerAuthenticatedDownload(`/api/download-result/${encodeURIComponent(projectId)}`);
 }
 
 async function deleteSavedProject(projectId) {
@@ -2694,7 +2694,7 @@ function _loadVolumesIntoEpubMerger(vols, suggestedTitle, autoRun = false) {
     _setEpubMergeStatus('');
     _renderEpubMergeQueue();
     if (autoRun) {
-        runEpubMerge();
+        return runEpubMerge();
     } else {
         navigateTo('toc-editor');
         switchEpubToolsSubTab('merge');
@@ -2971,7 +2971,7 @@ function loadSeriesIntoEpubMerger(seriesId, autoRun = true) {
     const authorInput = document.getElementById('epubMergeAuthorInput');
     const savedAuthor = epubVols.map(v => (v.meta && v.meta.author) || '').find(Boolean) || '';
     if (authorInput) authorInput.value = savedAuthor;
-    _loadVolumesIntoEpubMerger(epubVols, entry.title || '', autoRun);
+    return _loadVolumesIntoEpubMerger(epubVols, entry.title || '', autoRun);
 }
 
 function moveEpubMergeItem(uid, delta) {
@@ -4140,16 +4140,45 @@ function useLoadedProjectInQuoteRestore() {
     }
 }
 
-function downloadQuoteRestoreTarget() {
+function _quoteRestoreSeriesCanMerge(seriesId) {
+    const entry = _getSeriesEntry(seriesId);
+    return Boolean(entry && entry.volumes.filter(_isCompletedMergeableProject).length >= 2);
+}
+
+async function downloadQuoteRestoreTarget() {
     const val = _quoteRestoreState.lastTargetVal || document.getElementById('quoteRestoreProjectSelect')?.value || '';
     if (!val) {
         showToast('請先選擇專案或合集');
         return;
     }
-    if (val.startsWith('series:')) {
-        downloadSeriesZip(val.slice('series:'.length));
-    } else if (val.startsWith('project:')) {
-        downloadProjectResult(val.slice('project:'.length));
+    const isSeries = val.startsWith('series:');
+    const sid = isSeries ? val.slice('series:'.length) : '';
+    const useMergeEpub = isSeries && _quoteRestoreSeriesCanMerge(sid);
+    const defaultLabel = isSeries ? (useMergeEpub ? '下載補回後合併 EPUB' : '下載補回後全部 ZIP') : '下載補回後檔案';
+    const btn = document.getElementById('btnDownloadQuoteRestoredProject');
+    const origText = btn ? btn.textContent : '';
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = useMergeEpub ? '正在合併並下載 EPUB...' : '正在打包下載...';
+    }
+    _setQuoteRestoreStatus(useMergeEpub ? '正在無損合併補回後的各卷並下載 EPUB，請稍候...' : '正在準備下載補回後的檔案，請稍候...', 'info');
+    try {
+        if (useMergeEpub) {
+            await loadSeriesIntoEpubMerger(sid, true);
+        } else if (isSeries) {
+            await downloadSeriesZip(sid);
+        } else if (val.startsWith('project:')) {
+            await downloadProjectResult(val.slice('project:'.length));
+        }
+        _setQuoteRestoreStatus('已開始下載補回對話引號後的檔案', 'success');
+    } catch (e) {
+        _setQuoteRestoreStatus('下載失敗：' + (e.message || e), 'error');
+        showToast('下載失敗：' + (e.message || e));
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = origText || defaultLabel;
+        }
     }
 }
 
@@ -4306,7 +4335,12 @@ async function runQuoteRestorerTool(dryRun) {
             const dlBtn = document.getElementById('btnDownloadQuoteRestoredProject');
             if (dlBtn) {
                 dlBtn.classList.toggle('hidden', Boolean(dryRun));
-                dlBtn.textContent = val.startsWith('series:') ? '下載補回後全部 ZIP' : '下載補回後檔案';
+                if (val.startsWith('series:')) {
+                    const useMerge = _quoteRestoreSeriesCanMerge(val.slice('series:'.length));
+                    dlBtn.textContent = useMerge ? '下載補回後合併 EPUB' : '下載補回後全部 ZIP';
+                } else {
+                    dlBtn.textContent = '下載補回後檔案';
+                }
             }
             _setQuoteRestoreStatus(
                 dryRun

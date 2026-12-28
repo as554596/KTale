@@ -521,13 +521,14 @@ def download_batch_zip():
     fd, tmp_zip_path = tempfile.mkstemp(suffix='.zip')
     os.close(fd)
     try:
-        with zipfile.ZipFile(tmp_zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        with zipfile.ZipFile(tmp_zip_path, 'w') as zf:
             for tid, filepath, arc_name in resolved_items:
                 tlang = _resolve_task_target_lang(tid, user_uid=user_uid)
                 norm_path, _ = _prepare_normalized_download_copy(
                     filepath, tlang, work_dir=tmp_norm_dir, post_replace_config=zip_pr_cfg
                 )
-                zf.write(str(norm_path), arcname=arc_name)
+                comp = zipfile.ZIP_STORED if str(arc_name).lower().endswith('.epub') else zipfile.ZIP_DEFLATED
+                zf.write(str(norm_path), arcname=arc_name, compress_type=comp)
     except Exception as exc:
         shutil.rmtree(tmp_norm_dir, ignore_errors=True)
         if os.path.exists(tmp_zip_path):

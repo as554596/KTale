@@ -235,6 +235,63 @@ def _split_xhtml_header(markup: str) -> Tuple[str, str]:
     return prefix_header, markup[len(prefix_header):]
 
 
+def _extract_xhtml_paragraphs_fast(body_markup: str) -> List[str]:
+    """
+    Fast C-accelerated paragraph extraction using xml.etree.ElementTree,
+    falling back to BeautifulSoup only on non-well-formed HTML.
+    """
+    import xml.etree.ElementTree as ET
+
+    try:
+        xml_root = ET.fromstring(body_markup)
+        body_el = None
+        for el in xml_root.iter():
+            if _local_name(el.tag).lower() == "body":
+                body_el = el
+                break
+        search_root = body_el if body_el is not None else xml_root
+
+        # Track element -> has_block_descendant in a single post-order or parent-walk pass
+        has_block_child: Dict[int, bool] = {}
+        parent_map: Dict[int, int] = {}
+        block_elems: List[ET.Element] = []
+
+        def _walk(node: ET.Element, pid: Optional[int]) -> bool:
+            nid = id(node)
+            if pid is not None:
+                parent_map[nid] = pid
+            is_blk = _local_name(node.tag).lower() in _BLOCK_TAG_SET
+            child_has_blk = False
+            for ch in node:
+                if _walk(ch, nid):
+                    child_has_blk = True
+            has_block_child[nid] = child_has_blk
+            if is_blk and not child_has_blk:
+                block_elems.append(node)
+            return is_blk or child_has_blk
+
+        _walk(search_root, None)
+        paras: List[str] = []
+        for elem in block_elems:
+            if len(elem) == 0:
+                t = _normalize_ws(elem.text or "")
+            else:
+                t = _normalize_ws(" ".join(seg.strip() for seg in elem.itertext() if seg and seg.strip()))
+            if t:
+                paras.append(t)
+        return paras
+    except Exception:
+        soup = BeautifulSoup(body_markup, "html.parser")
+        root = soup.body if soup.body is not None else soup
+        paras = []
+        for tag in root.find_all(_BLOCK_TAGS):
+            if _is_leaf_block(tag):
+                t = _normalize_ws(tag.get_text(" ", strip=True))
+                if t:
+                    paras.append(t)
+        return paras
+
+
 def _extract_epub_chapters_paragraphs(path: Path) -> List[List[str]]:
     """Extract non-empty leaf block paragraph strings grouped by spine XHTML file."""
     chapters: List[List[str]] = []
@@ -242,15 +299,7 @@ def _extract_epub_chapters_paragraphs(path: Path) -> List[List[str]]:
         for html_path in _get_spine_xhtml_paths(zf):
             raw = zf.read(html_path).decode("utf-8", errors="replace")
             _, body_markup = _split_xhtml_header(raw)
-            soup = BeautifulSoup(body_markup, "html.parser")
-            root = soup.body if soup.body is not None else soup
-            paras: List[str] = []
-            for tag in root.find_all(_BLOCK_TAGS):
-                if _is_leaf_block(tag):
-                    t = _normalize_ws(tag.get_text(" ", strip=True))
-                    if t:
-                        paras.append(t)
-            chapters.append(paras)
+            chapters.append(_extract_xhtml_paragraphs_fast(body_markup))
     return chapters
 
 
@@ -354,40 +403,46 @@ def _align_ko_to_zh_indices(
     ko_ends = [_end_sig(p) for p in ko_paras]
     zh_ends = [_end_sig(p) for p in zh_paras]
 
-    band = max(14, abs(n - m) + 10)
+    band = min(max(14, abs(n - m) + 10), 80)
     scale = n / max(m, 1)
     inf = 1e9
     skip_cost = 0.55
 
-    prev_dp: Dict[int, float] = {0: 0.0}
-    back_match: Dict[Tuple[int, int], int] = {}
+    prev_lo = 0
+    prev_row: List[float] = [0.0]
+    back_rows: List[Tuple[int, bytearray]] = []
 
-    for j in range(m + 1):
+    hi0 = min(n, band)
+    row0 = [i * skip_cost for i in range(hi0 + 1)]
+    b0 = bytearray([2] * (hi0 + 1))
+    b0[0] = 0
+    prev_row = row0
+    back_rows.append((0, b0))
+
+    for j in range(1, m + 1):
         center = int(round(j * scale))
         lo = max(0, center - band)
         hi = min(n, center + band)
-        cur_dp: Dict[int, float] = {}
-
-        if j == 0:
-            cur_dp[0] = 0.0
-            for i in range(1, hi + 1):
-                cur_dp[i] = i * skip_cost
-                back_match[(0, i)] = 2
-            prev_dp = cur_dp
-            continue
+        width = hi - lo + 1
+        cur_row = [inf] * width
+        b_row = bytearray(width)
 
         zj_len = zh_lens[j - 1]
         zj_q = zh_quotes[j - 1]
         zj_e = zh_ends[j - 1]
+        prev_len = len(prev_row)
+        prev_hi = prev_lo + prev_len - 1
 
-        for i in range(lo, hi + 1):
+        for idx_cur in range(width):
+            i = lo + idx_cur
             best = inf
             op = 0
-            c_skip_zh = prev_dp.get(i, inf) + skip_cost
-            if c_skip_zh < best:
-                best = c_skip_zh
-                op = 3
-            if i > 0 and (i - 1) in prev_dp:
+            if prev_lo <= i <= prev_hi:
+                c_skip_zh = prev_row[i - prev_lo] + skip_cost
+                if c_skip_zh < best:
+                    best = c_skip_zh
+                    op = 3
+            if i > 0 and prev_lo <= (i - 1) <= prev_hi:
                 exp_zh = ko_lens[i - 1] * 0.85
                 len_err = abs(zj_len - exp_zh) / max(zj_len, exp_zh, 6.0)
                 cost = len_err
@@ -397,26 +452,45 @@ def _align_ko_to_zh_indices(
                     cost += 0.25
                 if ko_ends[i - 1] and ko_ends[i - 1] == zj_e and ko_ends[i - 1] in ("?", "!", "…"):
                     cost -= 0.20
-                c_match = prev_dp[i - 1] + cost
+                c_match = prev_row[(i - 1) - prev_lo] + cost
                 if c_match < best:
                     best = c_match
                     op = 1
-            if i > lo and (i - 1) in cur_dp:
-                c_skip_ko = cur_dp[i - 1] + skip_cost
+            if idx_cur > 0:
+                c_skip_ko = cur_row[idx_cur - 1] + skip_cost
                 if c_skip_ko < best:
                     best = c_skip_ko
                     op = 2
 
-            if op:
-                cur_dp[i] = best
-                back_match[(j, i)] = op
-        prev_dp = cur_dp
+            cur_row[idx_cur] = best
+            b_row[idx_cur] = op
 
-    end_i = n if n in prev_dp else min(prev_dp.keys(), key=lambda k: prev_dp[k] + abs(n - k) * skip_cost)
+        prev_lo = lo
+        prev_row = cur_row
+        back_rows.append((lo, b_row))
+
+    prev_hi = prev_lo + len(prev_row) - 1
+    if prev_lo <= n <= prev_hi:
+        end_i = n
+    else:
+        best_end = prev_lo
+        best_val = inf
+        for idx_p, val in enumerate(prev_row):
+            cand_i = prev_lo + idx_p
+            score = val + abs(n - cand_i) * skip_cost
+            if score < best_val:
+                best_val = score
+                best_end = cand_i
+        end_i = best_end
+
     aligned: List[Optional[int]] = [None] * m
     j_cur, i_cur = m, end_i
     while j_cur > 0 or i_cur > 0:
-        op = back_match.get((j_cur, i_cur))
+        row_lo, b_row = back_rows[j_cur]
+        idx_b = i_cur - row_lo
+        if not (0 <= idx_b < len(b_row)):
+            break
+        op = b_row[idx_b]
         if op == 1 and j_cur > 0 and i_cur > 0:
             aligned[j_cur - 1] = i_cur - 1
             j_cur -= 1
@@ -562,24 +636,15 @@ def restore_quotes_between_files(
 
     with zipfile.ZipFile(zh_p, "r") as zin:
         spine_files = _get_spine_xhtml_paths(zin)
-        # Inspect leaf block counts per chapter first so chapter-to-chapter alignment works accurately
+        # Fast C-accelerated text extraction pass first; parse BeautifulSoup DOM lazily only for modified chapters
         zh_chapter_paras: List[List[str]] = []
-        parsed_chapters: Dict[str, Tuple[str, BeautifulSoup, List]] = {}
+        raw_chapters: Dict[str, Tuple[str, str]] = {}
         for member in spine_files:
             raw_str = zin.read(member).decode("utf-8", errors="replace")
             prefix_header, body_markup = _split_xhtml_header(raw_str)
-            soup = BeautifulSoup(body_markup, "html.parser")
-            root = soup.body if soup.body is not None else soup
-            tags = []
-            texts = []
-            for tag in root.find_all(_BLOCK_TAGS):
-                if _is_leaf_block(tag):
-                    t = _normalize_ws(tag.get_text(" ", strip=True))
-                    if t:
-                        tags.append(tag)
-                        texts.append(t)
+            texts = _extract_xhtml_paragraphs_fast(body_markup)
             zh_chapter_paras.append(texts)
-            parsed_chapters[member] = (prefix_header, soup, tags)
+            raw_chapters[member] = (prefix_header, body_markup)
 
         ko_nonempty = [ch for ch in ko_chapters if ch]
         zh_nonempty_indices = [i for i, ch in enumerate(zh_chapter_paras) if ch]
@@ -599,13 +664,12 @@ def restore_quotes_between_files(
         global_idx = 0
 
         for ch_idx, member in enumerate(spine_files):
-            prefix_header, soup, tags = parsed_chapters[member]
             texts = zh_chapter_paras[ch_idx]
-            ch_modified = False
             ko_pool = zh_to_ko_chapter.get(ch_idx, []) if use_chapter_alignment else ko_flat
             ch_aligned = _align_ko_to_zh_indices(ko_pool, texts) if use_chapter_alignment else flat_aligned
 
-            for local_i, (tag, zh_text) in enumerate(zip(tags, texts)):
+            pending_edits: List[Tuple[int, str, Tuple[str, str]]] = []
+            for local_i, zh_text in enumerate(texts):
                 lookup_i = local_i if use_chapter_alignment else global_idx
                 global_idx += 1
                 if has_zh_quote(zh_text):
@@ -617,8 +681,50 @@ def restore_quotes_between_files(
                     quote_style=quote_style,
                     aligned_ko_indices=ch_aligned,
                 )
-                if not q:
+                if q:
+                    pending_edits.append((local_i, zh_text, q))
+
+            if not pending_edits:
+                continue
+
+            if dry_run:
+                for _local_i, zh_text, q in pending_edits:
+                    fixed += 1
+                    if len(occurrences) < max_occurrences:
+                        snippet = zh_text[:60]
+                        preview_fixed = _normalize_and_complete_edge_string(snippet, q[0], q[1])
+                        occurrences.append(
+                            ReplacementOccurrence(
+                                rule_index=0,
+                                src=f"補回對話引號 {q[0]}…{q[1]}",
+                                dst=f"{q[0]}{q[1]}",
+                                regex=False,
+                                case_sensitive=True,
+                                before_context="",
+                                match_text=snippet,
+                                after_context="",
+                                replacement_text=preview_fixed,
+                                file_name=fname,
+                                location=member,
+                            )
+                        )
+                continue
+
+            prefix_header, body_markup = raw_chapters[member]
+            soup = BeautifulSoup(body_markup, "html.parser")
+            root = soup.body if soup.body is not None else soup
+            tags = []
+            for tag in root.find_all(_BLOCK_TAGS):
+                if _is_leaf_block(tag):
+                    t = _normalize_ws(tag.get_text(" ", strip=True))
+                    if t:
+                        tags.append(tag)
+
+            ch_modified = False
+            for local_i, zh_text, q in pending_edits:
+                if local_i >= len(tags):
                     continue
+                tag = tags[local_i]
                 if _add_quotes_to_tag(tag, q[0], q[1]):
                     fixed += 1
                     ch_modified = True

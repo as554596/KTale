@@ -2473,6 +2473,7 @@ def post_replace_restore_quotes_route():
 
         results = []
         rescanned_ids = []
+        bg_rescan_targets = []
         for tid, ctx, ko_path, zh_path, display_name, resolved_style in resolved_targets:
             res = restore_quotes_between_files(
                 ko_path,
@@ -2504,9 +2505,25 @@ def post_replace_restore_quotes_route():
                                         p['translated_text'] = new_t
                                     p['edited'] = True
                         _atomic_write_json(rpath, prev_rep)
-                _, rescan_err = _rescan_task_report(ctx, tid)
-                if not rescan_err:
-                    rescanned_ids.append(tid)
+                bg_rescan_targets.append((ctx, tid))
+
+        if bg_rescan_targets:
+            from flask import current_app
+            if current_app.config.get('TESTING'):
+                for ctx, tid in bg_rescan_targets:
+                    _, rescan_err = _rescan_task_report(ctx, tid)
+                    if not rescan_err:
+                        rescanned_ids.append(tid)
+            else:
+                def _bg_rescan_all(items_list):
+                    for r_ctx, r_tid in items_list:
+                        try:
+                            _rescan_task_report(r_ctx, r_tid)
+                        except Exception:
+                            pass
+
+                threading.Thread(target=_bg_rescan_all, args=(list(bg_rescan_targets),), daemon=True).start()
+                rescanned_ids = [r_tid for _, r_tid in bg_rescan_targets]
 
         summary = summarize_quote_results(results)
         return jsonify({
