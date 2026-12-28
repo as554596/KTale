@@ -862,7 +862,6 @@
                             <select class="form-select" id="quoteRestoreProjectSelect" style="flex:1;min-width:220px;" onchange="_onQuoteRestoreProjectChanged()">
                                 <option value="">選擇已完成的專案或合集...</option>
                             </select>
-                            <button type="button" class="btn btn-secondary btn-sm" id="btnUseLoadedQuoteProj" onclick="useLoadedProjectInQuoteRestore()">帶入目前載入專案</button>
                         </div>
                         <div id="quoteRestoreProjectPairInfo" style="font-size:12px;color:var(--text-muted);margin-top:6px;">自動對比專案內原韓文檔與已翻譯中文檔，補回後將寫回並重掃質量報告。</div>
                     </div>
@@ -896,7 +895,6 @@
                     </div>
 
                     <div class="epub-merge-sources">
-                        <div class="epub-merge-auto-bar hidden" id="epubMergeAutoBar"></div>
                         <div class="epub-merge-dropzone" id="epubMergeDropzone"
                              onclick="document.getElementById('epubMergeFileInput').click()"
                              ondragover="event.preventDefault(); this.classList.add('dragover')"
@@ -967,7 +965,7 @@
                         <div class="epub-merge-options-row">
                             <label class="epub-merge-option-check">
                                 <input type="checkbox" id="epubMergeAutoTranslateTitle" checked onchange="onEpubMergeOptionChange()">
-                                <span>合併時使用預設翻譯 API 翻譯書名（存為 <code>中文 原文書名.zh.epub</code>）</span>
+                                <span>合併時使用預設翻譯 API 翻譯書名（存為 <code>中文 原文書名.epub</code>）</span>
                             </label>
                             <label class="epub-merge-option-check">
                                 <input type="checkbox" id="epubMergeStripFonts" checked onchange="onEpubMergeOptionChange()">
@@ -1005,7 +1003,7 @@
                     </div>
 
                     <div class="toc-loader-row">
-                        <select class="form-select" id="tocSourceProjectSelect" style="flex:1;min-width:220px;">
+                        <select class="form-select" id="tocSourceProjectSelect" style="flex:1;min-width:220px;" onchange="onTocSourceProjectChanged()">
                             <option value="">選擇已保存專案或合集（含 TXT 多卷）...</option>
                         </select>
                         <button type="button" class="btn btn-secondary btn-sm" onclick="loadProjectIntoTocEditor()">載入專案章節</button>
@@ -1035,6 +1033,12 @@
                         <div class="cover-picked-status" id="tocCoverStatus">未指定新封面（將沿用原封面或自動生成乾淨純文字封面）</div>
                         <div class="cover-candidates-grid hidden" id="tocCoverCandidates"></div>
                     </div>
+
+                    <div class="br-footer hidden" id="tocTopSaveBar" style="margin-top:12px;">
+                        <button type="button" class="btn btn-primary btn-sm" id="btnSaveTocTopOnly" onclick="saveTocCardToProject(false)">儲存書名／作者／封面回原專案（不下載）</button>
+                        <button type="button" class="btn btn-secondary btn-sm" id="btnSaveTocTopDownload" onclick="saveTocCardToProject(true)">儲存並下載 EPUB</button>
+                    </div>
+                    <div class="alert hidden" id="tocTopStatus" style="margin-top:10px;margin-bottom:0;"></div>
                 </div>
 
                 <div class="card hidden" id="tocChaptersCard">
@@ -1117,6 +1121,21 @@
                                 </div>
                             </div>
                         </div>
+                        <div class="assistant-api-actions">
+                            <button type="button" class="btn btn-primary btn-sm" id="assistantSavePrefsBtn" onclick="saveAssistantApiPrefs()">儲存目前設定</button>
+                            <button type="button" class="btn btn-secondary btn-sm" id="assistantSaveConfigToggleBtn" onclick="toggleAssistantSaveBar()">儲存至加密配置</button>
+                            <span class="assistant-api-save-status" id="assistantApiSaveStatus"></span>
+                        </div>
+                        <div class="stage-save-bar hidden" id="assistantSaveInlineBar">
+                            <input type="text" class="form-input" id="assistantSaveLabel" placeholder="配置名稱（例如：custom - deepseek）">
+                            <label class="stage-save-default">
+                                <input type="checkbox" id="assistantSaveDefault">
+                                <span>設為預設</span>
+                            </label>
+                            <button type="button" class="btn btn-primary btn-sm" onclick="submitAssistantInlineConfig(false)">另存為新配置</button>
+                            <button type="button" class="btn btn-secondary btn-sm hidden" id="assistantUpdateExistingBtn" onclick="submitAssistantInlineConfig(true)">覆寫更新目前配置</button>
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="toggleAssistantSaveBar(false)">取消</button>
+                        </div>
                     </details>
                     <div class="assistant-quick-actions">
                         <button type="button" class="btn btn-primary btn-sm" onclick="switchAssistantSubTab('graph'); sendAssistantPrompt('relations')">整理角色關係圖</button>
@@ -1168,7 +1187,11 @@
                         </label>
                         <label class="assistant-fullrev-num">
                             <span>每批段數</span>
-                            <input type="number" class="form-input" id="assistantReviewBatchSize" min="5" max="40" value="20" onchange="saveAssistantReviewPrefs()">
+                            <input type="number" class="form-input" id="assistantReviewBatchSize" min="5" max="60" value="30" onchange="saveAssistantReviewPrefs()">
+                        </label>
+                        <label class="assistant-fullrev-num" title="單批 AI 校對回覆的 max_tokens 上限（建議 4096；批次較大或錯誤較多時可調高）">
+                            <span>輸出上限</span>
+                            <input type="number" class="form-input" id="assistantReviewMaxTokens" min="512" max="32768" step="512" value="4096" style="width:82px;" onchange="saveAssistantReviewPrefs()">
                         </label>
                         <button type="button" class="btn btn-primary btn-sm" id="btnStartFullReview" onclick="startAssistantFullReview(false)">啟動 AI 全書校對</button>
                         <button type="button" class="btn btn-secondary btn-sm hidden" id="btnResumeFullReview" onclick="startAssistantFullReview(true)">繼續上次校對</button>

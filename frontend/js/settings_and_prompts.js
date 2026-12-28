@@ -166,6 +166,7 @@ async function saveSettings() {
         delete guestSettings.extract_api_config_id;
         delete guestSettings.review_api_config_id;
         delete guestSettings.translate_api_config_id;
+        delete guestSettings.assistant_api_config_id;
         delete guestSettings.extract_prompt_id;
         delete guestSettings.review_prompt_id;
         delete guestSettings.translate_prompt_id;
@@ -612,7 +613,7 @@ function populateApiConfigSelectors(preferSettings = false) {
         updateKeyStatusBadge();
         updateSettingsStageTabPills();
         if (typeof renderAssistantApiSelector === 'function') {
-            renderAssistantApiSelector();
+            renderAssistantApiSelector(preferSettings);
         }
     } finally {
         state.isRestoringWorkspace = prevRestore;

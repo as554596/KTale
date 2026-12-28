@@ -5,6 +5,8 @@ const ASSISTANT_LLM_PREFS_KEY = 'ktale_assistant_llm_prefs';
 
 const _assistantState = {
     selectedProjectIds: [],
+    activeBookKey: '',
+    hasInitializedSelection: false,
     currentSessionId: null,
     savedSessions: [],
     historyLoadedForUid: null,
@@ -278,6 +280,36 @@ function _assistantGetVolumeList() {
     });
 }
 
+function _assistantResolveDefaultTarget(projects, seriesGroups, standalone) {
+    const curId = state.currentProjectId;
+    const curSid = state.currentSeriesId;
+    if (curSid && seriesGroups.has(curSid)) {
+        const grp = seriesGroups.get(curSid);
+        return { key: `series:${curSid}`, ids: grp.vols.map(v => v.id) };
+    }
+    const curProj = curId ? projects.find(p => p.id === curId) : null;
+    if (curProj) {
+        const sid = _assistantProjectSeriesId(curProj);
+        if (sid && seriesGroups.has(sid)) {
+            const grp = seriesGroups.get(sid);
+            return { key: `series:${sid}`, ids: grp.vols.map(v => v.id) };
+        }
+        return { key: `project:${curProj.id}`, ids: [curProj.id] };
+    }
+    if (seriesGroups.size > 0) {
+        const firstGrp = seriesGroups.values().next().value;
+        return { key: `series:${firstGrp.series_id}`, ids: firstGrp.vols.map(v => v.id) };
+    }
+    if (standalone.length > 0) {
+        return { key: `project:${standalone[0].id}`, ids: [standalone[0].id] };
+    }
+    return { key: '', ids: [] };
+}
+
+function renderAssistantScopePicker(skipHistoryFetch = false) {
+    return renderAssistantWorkspace(skipHistoryFetch);
+}
+
 function renderAssistantWorkspace(skipHistoryFetch = false) {
     const pickerEl = document.getElementById('assistantScopePicker');
     if (!pickerEl) return;
@@ -285,27 +317,13 @@ function renderAssistantWorkspace(skipHistoryFetch = false) {
     const projects = _assistantGetVolumeList();
     if (projects.length === 0) {
         _assistantState.selectedProjectIds = [];
+        _assistantState.activeBookKey = '';
+        _assistantState.hasInitializedSelection = false;
         const countBadge = document.getElementById('assistantSelectedVolBadge');
         if (countBadge) countBadge.textContent = '已選 0 卷';
         _renderAssistantHistoryBar();
         pickerEl.innerHTML = '<div style="font-size:13px;color:var(--text-muted);padding:8px 0;">目前尚無已保存專案。請先上傳或登入以載入您的書籍與合集。</div>';
         return;
-    }
-
-    // Default selection if empty: current project or first completed series/project
-    const validIds = new Set(projects.map(p => p.id));
-    _assistantState.selectedProjectIds = _assistantState.selectedProjectIds.filter(id => validIds.has(id));
-    if (_assistantState.selectedProjectIds.length === 0) {
-        const curId = state.currentProjectId;
-        const curProj = projects.find(p => p.id === curId) || projects[0];
-        const curSid = _assistantProjectSeriesId(curProj);
-        if (curSid) {
-            _assistantState.selectedProjectIds = projects
-                .filter(p => _assistantProjectSeriesId(p) === curSid)
-                .map(p => p.id);
-        } else if (curProj) {
-            _assistantState.selectedProjectIds = [curProj.id];
-        }
     }
 
     // Group by series + standalone (reading meta.series_id & flattening 1-vol series cleanly)
@@ -340,64 +358,102 @@ function renderAssistantWorkspace(skipHistoryFetch = false) {
         }
     });
 
-    const selectedSet = new Set(_assistantState.selectedProjectIds);
-    const parts = [];
+    const validIds = new Set(projects.map(p => p.id));
+    _assistantState.selectedProjectIds = _assistantState.selectedProjectIds.filter(id => validIds.has(id));
 
-    seriesGroups.forEach(grp => {
-        const volIds = grp.vols.map(v => v.id);
-        const selectedInGrp = volIds.filter(id => selectedSet.has(id)).length;
-        const allChecked = selectedInGrp === volIds.length;
-        const pills = grp.vols.map((v, idx) => {
-            const checked = selectedSet.has(v.id);
-            const volNum = _assistantProjectVolNum(v);
-            const fileName = _cleanDisplayProjectTitle(v.original_filename || v.filename || '');
-            const label = volNum ? `第${volNum}卷` : (fileName || `第${idx + 1}卷`);
-            return `
-                <label class="assistant-vol-pill ${checked ? 'checked' : ''}" title="${escapeHtml(fileName)}">
-                    <input type="checkbox" value="${escapeHtml(v.id)}" ${checked ? 'checked' : ''} onchange="onAssistantToggleProject('${escapeHtml(v.id)}', this.checked)">
-                    <span>${escapeHtml(label)}</span>
-                </label>
-            `;
-        }).join('');
-        parts.push(`
-            <div class="assistant-scope-group">
-                <div class="assistant-scope-group-head">
-                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                        <span class="badge badge-completed">合集專案</span>
-                        <span class="assistant-scope-title">${escapeHtml(_cleanDisplayProjectTitle(grp.title))}（已選 ${selectedInGrp} / ${grp.vols.length} 卷）</span>
-                    </div>
-                    <button type="button" class="btn btn-secondary btn-sm" onclick="onAssistantSelectSeries('${escapeHtml(grp.series_id)}', ${!allChecked})">${allChecked ? '取消整組' : '全選整組'}</button>
-                </div>
-                <div class="assistant-vol-pills">${pills}</div>
-            </div>
-        `);
-    });
+    const isKeyValid = key => {
+        if (!key) return false;
+        if (key.startsWith('series:')) return seriesGroups.has(key.slice('series:'.length));
+        if (key.startsWith('project:')) return standalone.some(p => p.id === key.slice('project:'.length));
+        return false;
+    };
 
-    if (standalone.length > 0) {
-        const selectedStandalone = standalone.filter(p => selectedSet.has(p.id)).length;
-        const allStandaloneChecked = selectedStandalone === standalone.length;
-        const pills = standalone.map(p => {
-            const checked = selectedSet.has(p.id);
-            const label = _cleanDisplayProjectTitle(p.original_filename || p.title || p.filename);
-            return `
-                <label class="assistant-vol-pill ${checked ? 'checked' : ''}">
-                    <input type="checkbox" value="${escapeHtml(p.id)}" ${checked ? 'checked' : ''} onchange="onAssistantToggleProject('${escapeHtml(p.id)}', this.checked)">
-                    <span>${escapeHtml(label)}</span>
-                </label>
-            `;
-        }).join('');
-        parts.push(`
-            <div class="assistant-scope-group">
-                <div class="assistant-scope-group-head">
-                    <span class="assistant-scope-title">單卷書籍（已選 ${selectedStandalone} / ${standalone.length} 本）</span>
-                    ${standalone.length > 1 ? `<button type="button" class="btn btn-secondary btn-sm" onclick="onAssistantSelectStandalone(${!allStandaloneChecked})">${allStandaloneChecked ? '取消單卷全選' : '全選單卷'}</button>` : ''}
-                </div>
-                <div class="assistant-vol-pills">${pills}</div>
-            </div>
-        `);
+    if (!_assistantState.hasInitializedSelection && _assistantState.selectedProjectIds.length === 0) {
+        const def = _assistantResolveDefaultTarget(projects, seriesGroups, standalone);
+        _assistantState.activeBookKey = def.key;
+        _assistantState.selectedProjectIds = def.ids;
+        _assistantState.hasInitializedSelection = true;
+    } else if (!isKeyValid(_assistantState.activeBookKey)) {
+        if (_assistantState.selectedProjectIds.length > 0) {
+            const firstSel = projects.find(p => p.id === _assistantState.selectedProjectIds[0]);
+            const sid = firstSel ? _assistantProjectSeriesId(firstSel) : '';
+            if (sid && seriesGroups.has(sid)) {
+                _assistantState.activeBookKey = `series:${sid}`;
+            } else if (firstSel) {
+                _assistantState.activeBookKey = `project:${firstSel.id}`;
+            }
+        } else {
+            const def = _assistantResolveDefaultTarget(projects, seriesGroups, standalone);
+            _assistantState.activeBookKey = def.key;
+            _assistantState.selectedProjectIds = def.ids;
+        }
     }
 
-    pickerEl.innerHTML = parts.join('');
+    const activeKey = _assistantState.activeBookKey;
+    const seriesOpts = [];
+    seriesGroups.forEach(grp => {
+        const key = `series:${grp.series_id}`;
+        const label = _cleanDisplayProjectTitle(grp.title);
+        seriesOpts.push(
+            `<option value="${escapeHtml(key)}"${activeKey === key ? ' selected' : ''}>【合集】${escapeHtml(label)}（共 ${grp.vols.length} 卷）</option>`
+        );
+    });
+    const singleOpts = standalone.map(p => {
+        const key = `project:${p.id}`;
+        const label = _cleanDisplayProjectTitle(p.original_filename || p.title || p.filename);
+        return `<option value="${escapeHtml(key)}"${activeKey === key ? ' selected' : ''}>${escapeHtml(label)}</option>`;
+    });
+
+    let selectHtml = '';
+    if (seriesOpts.length) selectHtml += `<optgroup label="合集專案">${seriesOpts.join('')}</optgroup>`;
+    if (singleOpts.length) selectHtml += `<optgroup label="單卷書籍">${singleOpts.join('')}</optgroup>`;
+
+    const selectedSet = new Set(_assistantState.selectedProjectIds);
+    let volumeDetailHtml = '';
+    if (activeKey.startsWith('series:')) {
+        const sid = activeKey.slice('series:'.length);
+        const grp = seriesGroups.get(sid);
+        if (grp) {
+            const volIds = grp.vols.map(v => v.id);
+            const selectedInGrp = volIds.filter(id => selectedSet.has(id)).length;
+            const allChecked = selectedInGrp === volIds.length;
+            const pills = grp.vols.map((v, idx) => {
+                const checked = selectedSet.has(v.id);
+                const volNum = _assistantProjectVolNum(v);
+                const fileName = _cleanDisplayProjectTitle(v.original_filename || v.filename || '');
+                const label = volNum ? `第${volNum}卷` : (fileName || `第${idx + 1}卷`);
+                return `
+                    <label class="assistant-vol-pill ${checked ? 'checked' : ''}" title="${escapeHtml(fileName)}">
+                        <input type="checkbox" value="${escapeHtml(v.id)}" ${checked ? 'checked' : ''} onchange="onAssistantToggleProject('${escapeHtml(v.id)}', this.checked)">
+                        <span>${escapeHtml(label)}</span>
+                    </label>
+                `;
+            }).join('');
+            volumeDetailHtml = `
+                <div class="assistant-scope-group">
+                    <div class="assistant-scope-group-head">
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                            <span class="badge badge-completed">合集專案</span>
+                            <span class="assistant-scope-title">${escapeHtml(_cleanDisplayProjectTitle(grp.title))}（已選 ${selectedInGrp} / ${grp.vols.length} 卷）</span>
+                        </div>
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="onAssistantSelectSeries('${escapeHtml(grp.series_id)}', ${!allChecked})">${allChecked ? '取消整組' : '全選整組'}</button>
+                    </div>
+                    <div class="assistant-vol-pills">${pills}</div>
+                </div>
+            `;
+        }
+    }
+
+    pickerEl.innerHTML = `
+        <div class="assistant-book-select-row">
+            <label class="form-label" for="assistantBookSelect" style="margin:0;white-space:nowrap;">選擇討論書籍 / 合集</label>
+            <select class="form-select" id="assistantBookSelect" style="flex:1;min-width:220px;" onchange="onAssistantBookSelectChange(this.value)">
+                ${selectHtml}
+            </select>
+        </div>
+        ${volumeDetailHtml}
+    `;
+
     const countBadge = document.getElementById('assistantSelectedVolBadge');
     if (countBadge) {
         countBadge.textContent = `已選 ${_assistantState.selectedProjectIds.length} 卷`;
@@ -408,6 +464,24 @@ function renderAssistantWorkspace(skipHistoryFetch = false) {
         refreshAssistantHistory(true);
         refreshAssistantFullReviewForSelection();
     }
+}
+
+function onAssistantBookSelectChange(val) {
+    const key = String(val || '').trim();
+    if (!key) return;
+    const prevScope = _assistantScopeKey(_assistantState.selectedProjectIds);
+    _assistantState.activeBookKey = key;
+    _assistantState.hasInitializedSelection = true;
+    if (key.startsWith('series:')) {
+        const sid = key.slice('series:'.length);
+        _assistantState.selectedProjectIds = _assistantGetVolumeList()
+            .filter(p => _assistantProjectSeriesId(p) === sid)
+            .map(p => p.id);
+    } else if (key.startsWith('project:')) {
+        const pid = key.slice('project:'.length);
+        _assistantState.selectedProjectIds = pid ? [pid] : [];
+    }
+    _resetAssistantConversationOnScopeChange(prevScope);
 }
 
 function _resetAssistantConversationOnScopeChange(prevScope) {
@@ -470,10 +544,12 @@ function onAssistantSelectStandalone(selectAll) {
     _resetAssistantConversationOnScopeChange(prevScope);
 }
 
-function _openAssistantWithProjectIds(projectIds) {
+function _openAssistantWithProjectIds(projectIds, bookKey = '') {
     const clean = (projectIds || []).map(x => String(x || '').trim()).filter(Boolean);
     if (clean.length > 0) {
         _assistantState.selectedProjectIds = clean;
+        if (bookKey) _assistantState.activeBookKey = bookKey;
+        _assistantState.hasInitializedSelection = true;
         _assistantState.currentSessionId = null;
         _assistantState.manualNewSession = false;
         _assistantState.history = [];
@@ -491,11 +567,11 @@ function _openAssistantWithProjectIds(projectIds) {
 
 function openSeriesInAssistant(seriesId) {
     const vols = _assistantGetVolumeList().filter(p => _assistantProjectSeriesId(p) === seriesId);
-    _openAssistantWithProjectIds(vols.map(v => v.id));
+    _openAssistantWithProjectIds(vols.map(v => v.id), vols.length > 1 ? `series:${seriesId}` : (vols[0] ? `project:${vols[0].id}` : ''));
 }
 
 function openProjectInAssistant(projectId) {
-    _openAssistantWithProjectIds([projectId]);
+    _openAssistantWithProjectIds([projectId], `project:${projectId}`);
 }
 
 function _assistantLoadLlmPrefs() {
@@ -597,16 +673,36 @@ function _updateAssistantApiBadge() {
     badge.textContent = effModel ? `${inherited.label} · ${effModel}` : inherited.label;
 }
 
-function renderAssistantApiSelector() {
+function _setAssistantApiSaveStatus(msg = '') {
+    const el = document.getElementById('assistantApiSaveStatus');
+    if (el) el.textContent = msg || '';
+}
+
+function renderAssistantApiSelector(preferSettings = false) {
     const sel = document.getElementById('assistantApiConfigSelect');
     const urlEl = document.getElementById('assistantApiUrl');
     const modelEl = document.getElementById('assistantApiModel');
     const keyEl = document.getElementById('assistantApiKey');
     if (!sel) return;
 
-    const prefs = _assistantLoadLlmPrefs();
     const isAuth = Boolean(state.authStatus && state.authStatus.authenticated);
     const configs = isAuth && Array.isArray(state.apiConfigs) ? state.apiConfigs : [];
+    const serverSettings = state.settings || {};
+    const hasServerPrefs = isAuth && (
+        Object.prototype.hasOwnProperty.call(serverSettings, 'assistant_api_config_id')
+        || Object.prototype.hasOwnProperty.call(serverSettings, 'assistant_api_url')
+        || Object.prototype.hasOwnProperty.call(serverSettings, 'assistant_api_model')
+    );
+
+    let prefs = _assistantLoadLlmPrefs();
+    if (preferSettings && hasServerPrefs) {
+        prefs = {
+            api_config_id: serverSettings.assistant_api_config_id || '',
+            base_url: serverSettings.assistant_api_url || '',
+            model: serverSettings.assistant_api_model || '',
+        };
+        _assistantSaveLlmPrefs(prefs);
+    }
 
     sel.innerHTML = '<option value="">預設（沿用校對／翻譯設定）</option>' +
         configs.map(cfg => `<option value="${escapeHtml(cfg.id)}">${escapeHtml(cfg.label)} (${escapeHtml(cfg.masked_key)})</option>`).join('');
@@ -625,6 +721,8 @@ function renderAssistantApiSelector() {
     if (keyEl && !keyEl.matches(':focus')) {
         keyEl.value = getStageSessionKey('assistant') || '';
     }
+    const updateBtn = document.getElementById('assistantUpdateExistingBtn');
+    if (updateBtn) updateBtn.classList.toggle('hidden', !targetId);
     _updateAssistantApiBadge();
 }
 
@@ -643,12 +741,18 @@ function onAssistantApiConfigChange(configId) {
         if (urlEl) urlEl.value = '';
         if (modelEl) modelEl.value = '';
     }
+    const updateBtn = document.getElementById('assistantUpdateExistingBtn');
+    if (updateBtn) updateBtn.classList.toggle('hidden', !cfg);
     _assistantSaveLlmPrefs({
         api_config_id: configId || '',
         base_url: urlEl?.value.trim() || '',
         model: modelEl?.value.trim() || '',
     });
+    _setAssistantApiSaveStatus('');
     _updateAssistantApiBadge();
+    if (typeof schedulePersistStageSelections === 'function') {
+        schedulePersistStageSelections();
+    }
 }
 
 function onAssistantApiInputChange() {
@@ -660,6 +764,7 @@ function onAssistantApiInputChange() {
         base_url: urlEl?.value.trim() || '',
         model: modelEl?.value.trim() || '',
     });
+    _setAssistantApiSaveStatus('');
     _updateAssistantApiBadge();
 }
 
@@ -669,7 +774,205 @@ function onAssistantApiKeyInput(val) {
         if (clean) sessionStorage.setItem(STAGE_KEY_STORAGE.assistant, clean);
         else sessionStorage.removeItem(STAGE_KEY_STORAGE.assistant);
     } catch (_) { /* ignore */ }
+    _setAssistantApiSaveStatus('');
     _updateAssistantApiBadge();
+}
+
+async function saveAssistantApiPrefs() {
+    const selEl = document.getElementById('assistantApiConfigSelect');
+    const urlEl = document.getElementById('assistantApiUrl');
+    const modelEl = document.getElementById('assistantApiModel');
+    const keyEl = document.getElementById('assistantApiKey');
+    const apiConfigId = selEl?.value || '';
+    const baseUrl = typeof _normalizeUrlKey === 'function'
+        ? _normalizeUrlKey(urlEl?.value || '')
+        : (urlEl?.value.trim().replace(/\/+$/, '') || '');
+    if (urlEl && urlEl.value.trim() !== baseUrl) {
+        urlEl.value = baseUrl;
+    }
+    const model = modelEl?.value.trim() || '';
+    const rawKey = keyEl?.value.trim() || '';
+    onAssistantApiKeyInput(rawKey);
+
+    _assistantSaveLlmPrefs({
+        api_config_id: apiConfigId,
+        base_url: baseUrl,
+        model,
+    });
+    _updateAssistantApiBadge();
+
+    if (!state.authStatus || !state.authStatus.authenticated) {
+        _setAssistantApiSaveStatus('✓ 已儲存至本機瀏覽器');
+        showToast(rawKey
+            ? '已儲存助手端點與模型（訪客模式下 API Key 僅暫存於目前分頁）'
+            : '已儲存助手 API 與模型設定至本機瀏覽器');
+        return;
+    }
+
+    const patch = {
+        assistant_api_config_id: apiConfigId,
+        assistant_api_url: baseUrl,
+        assistant_api_model: model,
+    };
+    state.settings = { ...(state.settings || {}), ...patch };
+    try {
+        const resp = await apiFetch('/api/settings', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ settings: patch }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || '儲存失敗');
+        }
+        if (data.settings) {
+            state.settings = { ...state.settings, ...data.settings };
+        }
+        if (rawKey) {
+            _setAssistantApiSaveStatus('✓ 已儲存端點／模型（如需永久保存金鑰請點「儲存至加密配置」）');
+            showToast('已儲存端點與模型；臨時金鑰僅保留於本分頁，可點「儲存至加密配置」永久保存');
+        } else {
+            _setAssistantApiSaveStatus('✓ 已儲存至帳號設定');
+            showToast('已儲存 AI 閱讀助手 API 與模型設定');
+        }
+    } catch (e) {
+        _setAssistantApiSaveStatus('');
+        showToast('儲存失敗: ' + e.message);
+    }
+}
+
+function toggleAssistantSaveBar(forceOpen = null) {
+    if (!state.authStatus || !state.authStatus.authenticated) {
+        openAuthModal('login', '請先登入以加密儲存 API 配置');
+        return;
+    }
+    const bar = document.getElementById('assistantSaveInlineBar');
+    if (!bar) return;
+    const shouldOpen = forceOpen !== null ? forceOpen : bar.classList.contains('hidden');
+    if (!shouldOpen) {
+        bar.classList.add('hidden');
+        return;
+    }
+
+    const apiKey = document.getElementById('assistantApiKey')?.value.trim() || '';
+    const selectedId = document.getElementById('assistantApiConfigSelect')?.value || '';
+    const selectedCfg = selectedId && Array.isArray(state.apiConfigs)
+        ? state.apiConfigs.find(c => c.id === selectedId)
+        : null;
+    if (!apiKey && !selectedCfg) {
+        showToast('請先輸入 API Key，或先選擇一個已保存加密配置');
+        document.getElementById('assistantApiKey')?.focus();
+        return;
+    }
+
+    const rawUrl = document.getElementById('assistantApiUrl')?.value || selectedCfg?.base_url || 'https://api.deepseek.com';
+    const baseUrl = typeof _normalizeUrlKey === 'function' ? _normalizeUrlKey(rawUrl) : rawUrl.trim().replace(/\/+$/, '');
+    const provider = typeof _detectProviderPreset === 'function' ? _detectProviderPreset(baseUrl) : 'custom';
+    const model = document.getElementById('assistantApiModel')?.value.trim() || selectedCfg?.model_name || 'deepseek-chat';
+    const labelInput = document.getElementById('assistantSaveLabel');
+    const defCheckbox = document.getElementById('assistantSaveDefault');
+    const updateBtn = document.getElementById('assistantUpdateExistingBtn');
+    if (labelInput) {
+        const sameTarget = selectedCfg
+            && (selectedCfg.model_name || '') === model
+            && (typeof _normalizeUrlKey === 'function' ? _normalizeUrlKey(selectedCfg.base_url) : selectedCfg.base_url) === baseUrl;
+        labelInput.value = sameTarget ? selectedCfg.label : `${provider} - ${model}`;
+    }
+    if (defCheckbox) defCheckbox.checked = Array.isArray(state.apiConfigs) && state.apiConfigs.length === 0;
+    if (updateBtn) updateBtn.classList.toggle('hidden', !selectedCfg);
+    bar.classList.remove('hidden');
+    labelInput?.focus();
+}
+
+async function _finalizeAssistantSavedConfig(configId, baseUrl, modelName, statusMsg, toastMsg) {
+    const keyEl = document.getElementById('assistantApiKey');
+    if (keyEl) keyEl.value = '';
+    onAssistantApiKeyInput('');
+    toggleAssistantSaveBar(false);
+
+    const prefs = { api_config_id: configId || '', base_url: baseUrl, model: modelName };
+    _assistantSaveLlmPrefs(prefs);
+    state.settings = {
+        ...(state.settings || {}),
+        assistant_api_config_id: configId || '',
+        assistant_api_url: baseUrl,
+        assistant_api_model: modelName,
+    };
+    await loadApiConfigs();
+    const selEl = document.getElementById('assistantApiConfigSelect');
+    if (selEl && configId) selEl.value = configId;
+    const urlEl = document.getElementById('assistantApiUrl');
+    const modelEl = document.getElementById('assistantApiModel');
+    if (urlEl) urlEl.value = baseUrl;
+    if (modelEl) modelEl.value = modelName;
+    const updateBtn = document.getElementById('assistantUpdateExistingBtn');
+    if (updateBtn) updateBtn.classList.toggle('hidden', !configId);
+    _updateAssistantApiBadge();
+    _setAssistantApiSaveStatus(statusMsg);
+    if (typeof schedulePersistStageSelections === 'function') {
+        schedulePersistStageSelections(true);
+    }
+    showToast(toastMsg);
+}
+
+async function submitAssistantInlineConfig(updateExisting = false) {
+    if (!state.authStatus || !state.authStatus.authenticated) {
+        openAuthModal('login', '請先登入以加密儲存 API 配置');
+        return;
+    }
+    const apiKey = document.getElementById('assistantApiKey')?.value.trim() || '';
+    const selectedId = document.getElementById('assistantApiConfigSelect')?.value || '';
+    const selectedCfg = selectedId && Array.isArray(state.apiConfigs)
+        ? state.apiConfigs.find(c => c.id === selectedId)
+        : null;
+    const rawUrl = document.getElementById('assistantApiUrl')?.value || selectedCfg?.base_url || 'https://api.deepseek.com';
+    const baseUrl = (typeof _normalizeUrlKey === 'function' ? _normalizeUrlKey(rawUrl) : rawUrl.trim().replace(/\/+$/, '')) || 'https://api.deepseek.com';
+    const provider = typeof _detectProviderPreset === 'function' ? _detectProviderPreset(baseUrl) : 'custom';
+    const modelName = document.getElementById('assistantApiModel')?.value.trim() || selectedCfg?.model_name || 'deepseek-chat';
+    const label = document.getElementById('assistantSaveLabel')?.value.trim() || `${provider} - ${modelName}`;
+    const isDefault = Boolean(document.getElementById('assistantSaveDefault')?.checked);
+
+    if (!updateExisting && !apiKey && !selectedCfg) {
+        showToast('請先輸入 API Key，或先選擇一個已保存配置');
+        return;
+    }
+
+    const payload = {
+        label,
+        provider,
+        base_url: baseUrl,
+        model_name: modelName,
+        is_default: isDefault,
+    };
+    if (apiKey) {
+        payload.api_key = apiKey;
+    } else if (!updateExisting && selectedCfg) {
+        payload.source_config_id = selectedCfg.id;
+    }
+
+    const isUpdate = Boolean(updateExisting && selectedCfg);
+    const endpoint = isUpdate ? `/api/api-configs/${encodeURIComponent(selectedCfg.id)}` : '/api/api-configs';
+    const method = isUpdate ? 'PUT' : 'POST';
+
+    try {
+        const resp = await apiFetch(endpoint, {
+            method,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || (isUpdate ? '更新失敗' : '儲存失敗'));
+        }
+        const savedId = isUpdate ? selectedCfg.id : (data.config?.id || '');
+        const statusMsg = isUpdate ? `✓ 已覆寫更新「${label}」` : `✓ 已加密儲存「${label}」`;
+        const toastMsg = isUpdate
+            ? `已覆寫更新並套用配置「${label}」`
+            : (apiKey ? `已加密保存並套用配置「${label}」` : `已沿用金鑰並另存新配置「${label}」`);
+        await _finalizeAssistantSavedConfig(savedId, baseUrl, modelName, statusMsg, toastMsg);
+    } catch (e) {
+        showToast((isUpdate ? '更新失敗: ' : '保存失敗: ') + e.message);
+    }
 }
 
 function toggleAssistantKeyVisibility(btn) {
@@ -1411,16 +1714,19 @@ function _loadAssistantReviewPrefs() {
         const prefs = raw ? JSON.parse(raw) : {};
         const cEl = document.getElementById('assistantReviewConcurrency');
         const bEl = document.getElementById('assistantReviewBatchSize');
+        const mEl = document.getElementById('assistantReviewMaxTokens');
         if (cEl && prefs.concurrency) cEl.value = prefs.concurrency;
         if (bEl && prefs.batchSize) bEl.value = prefs.batchSize;
+        if (mEl && prefs.maxTokens) mEl.value = prefs.maxTokens;
     } catch (_) { /* ignore */ }
 }
 
 function saveAssistantReviewPrefs() {
     try {
         const cVal = Math.max(1, Math.min(900, parseInt(document.getElementById('assistantReviewConcurrency')?.value, 10) || 4));
-        const bVal = Math.max(5, Math.min(40, parseInt(document.getElementById('assistantReviewBatchSize')?.value, 10) || 20));
-        localStorage.setItem(ASSISTANT_REVIEW_PREFS_KEY, JSON.stringify({ concurrency: cVal, batchSize: bVal }));
+        const bVal = Math.max(5, Math.min(60, parseInt(document.getElementById('assistantReviewBatchSize')?.value, 10) || 30));
+        const mVal = Math.max(512, Math.min(32768, parseInt(document.getElementById('assistantReviewMaxTokens')?.value, 10) || 4096));
+        localStorage.setItem(ASSISTANT_REVIEW_PREFS_KEY, JSON.stringify({ concurrency: cVal, batchSize: bVal, maxTokens: mVal }));
     } catch (_) { /* ignore */ }
 }
 
@@ -1511,7 +1817,8 @@ async function startAssistantFullReview(resume = false) {
     saveAssistantReviewPrefs();
     const focus = document.getElementById('assistantReviewFocusInput')?.value.trim() || '';
     const concurrency = Math.max(1, Math.min(900, parseInt(document.getElementById('assistantReviewConcurrency')?.value, 10) || 4));
-    const batchSize = Math.max(5, Math.min(40, parseInt(document.getElementById('assistantReviewBatchSize')?.value, 10) || 20));
+    const batchSize = Math.max(5, Math.min(60, parseInt(document.getElementById('assistantReviewBatchSize')?.value, 10) || 30));
+    const maxTokens = Math.max(512, Math.min(32768, parseInt(document.getElementById('assistantReviewMaxTokens')?.value, 10) || 4096));
 
     const llm = _assistantGetLlmPayload();
     const reqRole = llm.role;
@@ -1531,6 +1838,7 @@ async function startAssistantFullReview(resume = false) {
                 focus,
                 concurrency,
                 batch_size: batchSize,
+                max_tokens: maxTokens,
                 resume_job_id: resumeJobId,
                 ...llm,
             }),
@@ -1625,7 +1933,8 @@ async function resolveAssistantNameConflict(term, chosenName) {
             body: JSON.stringify({
                 term,
                 chosen_name: chosenName,
-                concurrency: Math.max(1, Math.min(20, parseInt(document.getElementById('assistantReviewConcurrency')?.value, 10) || 4)),
+                concurrency: Math.max(1, Math.min(900, parseInt(document.getElementById('assistantReviewConcurrency')?.value, 10) || 4)),
+                max_tokens: Math.max(512, Math.min(32768, parseInt(document.getElementById('assistantReviewMaxTokens')?.value, 10) || 4096)),
                 ...llm,
             }),
         });

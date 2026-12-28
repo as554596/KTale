@@ -615,11 +615,13 @@ def run_ai_review_batch(
     target_lang: str = "zh-TW",
     custom_brief: str = "",
     max_retries: int = 2,
+    max_tokens: int = 4096,
 ) -> Dict[str, object]:
     """Call LLM once (with backoff retries on transient errors) and return gated AI review suggestions."""
     if not items:
         return {"suggestions": [], "rejected": [], "reviewed_ids": [], "usage": {"total_tokens": 0}}
 
+    safe_max_tokens = max(512, min(int(max_tokens or 4096), 32768))
     sys_prompt, user_prompt = build_review_prompts(
         items,
         context_items=context_items,
@@ -643,7 +645,7 @@ def run_ai_review_batch(
                     {"role": "user", "content": user_prompt},
                 ],
                 temperature=0.1,
-                max_tokens=2048,
+                max_tokens=safe_max_tokens,
             )
             raw_reply = (resp.choices[0].message.content or "").strip()
             usage = getattr(resp, "usage", None)

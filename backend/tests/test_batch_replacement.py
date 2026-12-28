@@ -824,4 +824,56 @@ def test_simplified_post_replace_rules_and_protection(client, tmp_path, monkeypa
     assert "「" not in out_text
 
 
+def test_quote_restorer_half_quotes_and_offset_alignment_no_false_positive(tmp_path):
+    from quality.quote_restorer import restore_pair_dialogue_quote, restore_quotes_between_files
+
+    # 1. Half-open / half-close quotes must normalize cleanly instead of creating 「“...」
+    assert restore_pair_dialogue_quote('“얼른 나시덴을 데려와.”', '“快去把納希登找來。')[0] == '「快去把納希登找來。」'
+    assert restore_pair_dialogue_quote('“틀렸어.”', '錯了。”')[0] == '「錯了。」'
+    assert restore_pair_dialogue_quote('‘왜 이러지.’', '‘怎麼這樣。')[0] == '『怎麼這樣。』'
+
+    # 2. EPUB offset drift: extra narrative paragraph in Chinese EPUB must NOT cause adjacent monologue
+    # quotes to falsely wrap unquoted narrative paragraphs.
+    ko_ep = tmp_path / "drift_ko.epub"
+    zh_ep = tmp_path / "drift_zh.epub"
+    _create_synthetic_epub(
+        ko_ep,
+        body_xhtml=(
+            '<?xml version="1.0" encoding="utf-8"?><html><body>'
+            '<p>차례</p>'
+            '<p>“어서 출발하지.”</p>'
+            '<p>미카엘은 앞발을 작은 샘에 담갔고 따뜻한 물이 털을 감쌌다. 하지만 그리 유쾌한 기분은 아니었기에 곧장 물러섰다.</p>'
+            '<p>‘이상하다. 원래는 족욕을 무척 좋아했는데.’</p>'
+            '<p>유렐은 눈을 깜빡였다.</p>'
+            '</body></html>'
+        ),
+    )
+    _create_synthetic_epub(
+        zh_ep,
+        body_xhtml=(
+            '<?xml version="1.0" encoding="utf-8"?><html><body>'
+            '<p>目錄</p>'
+            '<p>第一卷 序幕</p>'  # Extra inserted line causing +1 offset!
+            '<p>“快點出發吧。</p>'  # Half-open quote -> must become 「快點出發吧。」 (NO 「“)
+            '<p>米迦勒將前爪浸入小泉中，溫暖的水包裹住像蒲公英種子般的毛髮。那感覺並不怎麼好，於是他退開。</p>'
+            '<p>奇怪，原本應該非常喜歡足浴才對。</p>'  # Truly missing 『...』!
+            '<p>尤雷爾眨了眨眼。</p>'
+            '</body></html>'
+        ),
+    )
+    res = restore_quotes_between_files(str(ko_ep), str(zh_ep), dry_run=False)
+    assert res.changed is True
+    assert res.replacement_count == 2
+    with zipfile.ZipFile(zh_ep, "r") as zf:
+        out_html = zf.read("OEBPS/Text/ch1.xhtml").decode("utf-8")
+
+    assert '「“' not in out_html
+    assert '<p>「快點出發吧。」</p>' in out_html
+    assert '<p>『奇怪，原本應該非常喜歡足浴才對。』</p>' in out_html
+    # Narrative sentences MUST remain unquoted!
+    assert '<p>米迦勒將前爪浸入小泉中，溫暖的水包裹住像蒲公英種子般的毛髮。那感覺並不怎麼好，於是他退開。</p>' in out_html
+    assert '<p>尤雷爾眨了眨眼。</p>' in out_html
+
+
+
 

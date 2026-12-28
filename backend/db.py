@@ -461,6 +461,7 @@ def update_project(
     user_uid: str,
     status: Optional[str] = None,
     meta: Optional[Dict[str, Any]] = None,
+    filename: Optional[str] = None,
     db_path: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     init_db(db_path)
@@ -473,9 +474,10 @@ def update_project(
         if not row:
             return None
         new_status = status if status is not None else row['status']
+        new_filename = filename if filename is not None else row['filename']
         conn.execute(
-            'UPDATE projects SET status = ?, updated_at = ? WHERE id = ? AND user_uid = ?',
-            (new_status, now, project_id, user_uid),
+            'UPDATE projects SET filename = ?, status = ?, updated_at = ? WHERE id = ? AND user_uid = ?',
+            (new_filename, new_status, now, project_id, user_uid),
         )
         if meta:
             _set_project_meta(conn, user_uid, project_id, meta)

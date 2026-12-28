@@ -20,8 +20,9 @@ from quality.reading_assistant import _display_project_title, _load_volume_parag
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_BATCH_SIZE = 20
+DEFAULT_BATCH_SIZE = 30
 DEFAULT_CONCURRENCY = 4
+DEFAULT_MAX_TOKENS = 4096
 MAX_CONCURRENCY = 900
 CONTEXT_BEFORE = 4
 CONTEXT_AFTER = 1
@@ -470,10 +471,12 @@ def run_name_recheck(
     existing_suggestions: Sequence[Dict[str, Any]],
     output_language: str = 'zh-HK',
     concurrency: int = DEFAULT_CONCURRENCY,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
 ) -> Tuple[List[Dict[str, Any]], int]:
     """Recheck all segments mentioning a confirmed character term against chosen_name."""
     norm_lang = normalize_output_language(output_language or 'zh-HK')
     safe_conc = max(1, min(int(concurrency or DEFAULT_CONCURRENCY), MAX_CONCURRENCY))
+    safe_max_tokens = max(512, min(int(max_tokens or DEFAULT_MAX_TOKENS), 32768))
     volumes, segments, glossary_by_pid = load_book_review_segments(user_uid, project_ids)
 
     # Gather conflicting variants to locate every relevant segment
@@ -542,6 +545,7 @@ def run_name_recheck(
             target_lang=norm_lang,
             custom_brief=brief,
             max_retries=2,
+            max_tokens=safe_max_tokens,
         )
         return pid, res, seg_lookup
 
@@ -632,14 +636,16 @@ def run_full_book_review_agent(
     issues_filter: Optional[Sequence[str]] = None,
     batch_size: int = DEFAULT_BATCH_SIZE,
     concurrency: int = DEFAULT_CONCURRENCY,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
     stop_event: Optional[threading.Event] = None,
     on_update: Optional[Callable[[Dict[str, Any]], None]] = None,
     existing_job: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Execute 2-stage cast survey + concurrent batch AI review + auto-relay + conflict holds."""
     norm_lang = normalize_output_language(output_language or 'zh-HK')
-    safe_batch_size = max(5, min(int(batch_size or DEFAULT_BATCH_SIZE), 40))
+    safe_batch_size = max(5, min(int(batch_size or DEFAULT_BATCH_SIZE), 60))
     safe_conc = max(1, min(int(concurrency or DEFAULT_CONCURRENCY), MAX_CONCURRENCY))
+    safe_max_tokens = max(512, min(int(max_tokens or DEFAULT_MAX_TOKENS), 32768))
     allowed_issues = {str(x).strip().lower() for x in (issues_filter or []) if str(x).strip()}
 
     volumes, segments, glossary_by_pid = load_book_review_segments(user_uid, project_ids)
@@ -685,11 +691,21 @@ def run_full_book_review_agent(
             'conflict_count': len([c for c in conflicts if not c.get('resolved_name')]),
             'total_tokens': total_tokens,
         }
+        job_cfg = {
+            'model': model,
+            'output_language': norm_lang,
+            'focus': focus,
+            'issues': sorted(allowed_issues),
+            'batch_size': safe_batch_size,
+            'concurrency': safe_conc,
+            'max_tokens': safe_max_tokens,
+        }
         snapshot = {
             'id': job_id,
             'title': title,
             'project_ids': list(project_ids),
             'status': status,
+            'config': job_cfg,
             'survey': survey_data,
             'progress': prog,
             'reviewed_keys': sorted(reviewed_keys),
@@ -704,14 +720,7 @@ def run_full_book_review_agent(
                 project_ids=list(project_ids),
                 title=title,
                 status=status,
-                config={
-                    'model': model,
-                    'output_language': norm_lang,
-                    'focus': focus,
-                    'issues': sorted(allowed_issues),
-                    'batch_size': safe_batch_size,
-                    'concurrency': safe_conc,
-                },
+                config=job_cfg,
                 survey=survey_data,
                 progress=prog,
                 reviewed_keys=sorted(reviewed_keys),
@@ -786,6 +795,7 @@ def run_full_book_review_agent(
                 target_lang=norm_lang,
                 custom_brief=custom_brief,
                 max_retries=5,
+                max_tokens=safe_max_tokens,
             )
             remapped_suggs = []
             for sg in (res.get('suggestions') or []):

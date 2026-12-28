@@ -1114,3 +1114,104 @@ def test_full_review_resolve_applies_post_replace_config(tmp_path, monkeypatch):
     disk_txt = out_txt.read_text(encoding='utf-8')
     assert '「完全沒關係。」' in disk_txt
 
+
+def test_full_review_default_batch30_and_configurable_max_tokens(tmp_path, monkeypatch):
+    import time
+    from types import SimpleNamespace
+    import app_new
+    import app_state
+    import auth
+    import db
+    import quality.full_book_reviewer as fbr
+
+    test_db = str(tmp_path / 'ktale_fr_tokens.db')
+    monkeypatch.setenv('DB_PATH', test_db)
+    db.init_db(test_db)
+    monkeypatch.setattr(auth, 'is_auth_enabled', lambda: True)
+    uid = 'uid-fr-tokens'
+    db.upsert_user(uid, email='frtokens@example.com')
+    monkeypatch.setattr(app_new.auth, 'verify_request_token', lambda req, **kwargs: {'uid': uid, 'email': 'frtokens@example.com'})
+
+    outputs_dir = tmp_path / 'outputs'
+    outputs_dir.mkdir()
+    monkeypatch.setattr(app_state, 'OUTPUT_FOLDER', str(outputs_dir))
+    app_new.tasks.clear()
+    app_new.app.config['TESTING'] = True
+
+    assert fbr.DEFAULT_BATCH_SIZE == 30
+    assert fbr.DEFAULT_MAX_TOKENS == 4096
+
+    src_txt = outputs_dir / 'tok_src.txt'
+    out_txt = outputs_dir / 'tok_out.txt'
+    src_txt.write_text('첫 번째 문장입니다.\n두 번째 문장입니다.', encoding='utf-8')
+    out_txt.write_text('第一句話。\n第二句話。', encoding='utf-8')
+
+    proj = db.create_project(
+        user_uid=uid,
+        filename='tok.txt',
+        file_type='txt',
+        target_lang='zh-HK',
+        status='completed',
+        meta={'file_path': str(src_txt), 'result_file': str(out_txt)},
+    )
+    db.upsert_chunk(proj['id'], 0, 0, '첫 번째 문장입니다.', '第一句話。', status='completed', user_uid=uid)
+    db.upsert_chunk(proj['id'], 0, 1, '두 번째 문장입니다.', '第二句話。', status='completed', user_uid=uid)
+
+    seen_max_tokens = []
+
+    class _FakeTokensCompletions:
+        def create(self, **kwargs):
+            seen_max_tokens.append(kwargs.get('max_tokens'))
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='OK'))],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+            )
+
+    monkeypatch.setattr(
+        fbr,
+        '_build_openai_client',
+        lambda *a, **kw: SimpleNamespace(chat=SimpleNamespace(completions=_FakeTokensCompletions())),
+    )
+
+    client = app_new.app.test_client()
+
+    # 1. Defaults: batch_size=30, max_tokens=4096
+    r1 = client.post(
+        '/api/assistant/full-review/start',
+        headers={'X-User-API-Key': 'sk-test'},
+        json={'project_ids': [proj['id']], 'model': 'deepseek-chat'},
+    )
+    assert r1.status_code == 200
+    jid1 = r1.get_json()['job_id']
+    j1 = None
+    for _ in range(30):
+        j1 = client.get(f'/api/assistant/full-review/{jid1}').get_json()['job']
+        if j1['status'] in ('completed', 'error'):
+            break
+        time.sleep(0.05)
+    assert j1['status'] == 'completed'
+    assert j1['config']['batch_size'] == 30
+    assert j1['config']['max_tokens'] == 4096
+    assert 4096 in seen_max_tokens
+
+    # 2. Custom batch_size=45 and max_tokens=8192
+    seen_max_tokens.clear()
+    r2 = client.post(
+        '/api/assistant/full-review/start',
+        headers={'X-User-API-Key': 'sk-test'},
+        json={'project_ids': [proj['id']], 'model': 'deepseek-chat', 'batch_size': 45, 'max_tokens': 8192},
+    )
+    assert r2.status_code == 200
+    jid2 = r2.get_json()['job_id']
+    j2 = None
+    for _ in range(30):
+        j2 = client.get(f'/api/assistant/full-review/{jid2}').get_json()['job']
+        if j2['status'] in ('completed', 'error'):
+            break
+        time.sleep(0.05)
+    assert j2['status'] == 'completed'
+    assert j2['config']['batch_size'] == 45
+    assert j2['config']['max_tokens'] == 8192
+    assert 8192 in seen_max_tokens
+
+

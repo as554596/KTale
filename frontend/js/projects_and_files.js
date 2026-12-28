@@ -1347,14 +1347,27 @@ function renderSavedProjects() {
                     seriesMenuItems.push({ label: '一鍵無損合併 EPUB', onclick: `loadSeriesIntoEpubMerger('${sid}', true)` });
                     seriesMenuItems.push({ label: '調順序後合併 EPUB', onclick: `loadSeriesIntoEpubMerger('${sid}', false)` });
                 }
+                seriesMenuItems.push({ label: '重新命名合集', onclick: `startSeriesRename('${sid}')` });
                 seriesMenuItems.push({ label: '拆分為單卷', onclick: `ungroupSeries('${sid}')` });
                 seriesMenuItems.push('divider');
                 seriesMenuItems.push({ label: '刪除整套合集', onclick: `deleteSavedSeries('${sid}')`, danger: true });
 
+                const isRenamingSeries = (_renamingSeriesId === entry.seriesId);
+                const seriesTitleHtml = isRenamingSeries
+                    ? `<div class="proj-rename-row" onclick="event.stopPropagation()">
+                           <input type="text" class="form-input proj-rename-input" id="renameSeriesInput_${sid}" value="${escapeHtml(_cleanDisplayProjectTitle(entry.title))}" placeholder="輸入合集名稱" onkeydown="onRenameKeydown(event, 'series', '${sid}')">
+                           <button type="button" class="btn btn-primary btn-sm" onclick="submitSeriesRename('${sid}')">儲存</button>
+                           <button type="button" class="btn btn-secondary btn-sm" onclick="cancelProjectRename()">取消</button>
+                       </div>`
+                    : `<div class="project-card-title-row">
+                           <span class="project-card-title">${escapeHtml(_cleanDisplayProjectTitle(entry.title))}</span>
+                           <button type="button" class="btn-icon-inline" title="重新命名合集" onclick="event.stopPropagation(); startSeriesRename('${sid}')">✎</button>
+                       </div>`;
+
                 return `
                     <div class="file-item project-card project-series-card${isLoaded ? ' project-card-active' : ''}">
                         <div class="project-card-header">
-                            <div class="project-card-title">${escapeHtml(_cleanDisplayProjectTitle(entry.title))}</div>
+                            ${seriesTitleHtml}
                             <div class="project-card-meta">
                                 <span class="badge ${stage.badgeClass}">${escapeHtml(stage.stepLabel)}</span>
                                 ${isLoaded ? '<span class="badge badge-completed">✓ 已載入</span>' : ''}
@@ -1401,15 +1414,27 @@ function renderSavedProjects() {
             }
             projMenuItems.push({ label: 'AI 閱讀與全書助手', onclick: `openProjectInAssistant('${pid}')` });
             projMenuItems.push({ label: '目錄 / 封面 / 轉 EPUB', onclick: `openProjectInTocEditor('${pid}')` });
+            projMenuItems.push({ label: '重新命名', onclick: `startProjectRename('${pid}')` });
             projMenuItems.push('divider');
             projMenuItems.push({ label: '刪除專案', onclick: `deleteSavedProject('${pid}')`, danger: true });
+
+            const isRenamingProj = (_renamingProjectId === p.id);
+            const editableBaseName = _stripProjectExt(cleanName);
+            const projTitleInner = isRenamingProj
+                ? `<div class="proj-rename-row" onclick="event.stopPropagation()">
+                       <input type="text" class="form-input proj-rename-input" id="renameProjInput_${pid}" value="${escapeHtml(editableBaseName)}" placeholder="輸入專案名稱" onkeydown="onRenameKeydown(event, 'project', '${pid}')">
+                       <button type="button" class="btn btn-primary btn-sm" onclick="submitProjectRename('${pid}')">儲存</button>
+                       <button type="button" class="btn btn-secondary btn-sm" onclick="cancelProjectRename()">取消</button>
+                   </div>`
+                : `<span class="project-card-title" title="${escapeHtml(p.filename)}">${escapeHtml(cleanName)}</span>
+                   <button type="button" class="btn-icon-inline" title="重新命名專案" onclick="event.stopPropagation(); startProjectRename('${pid}')">✎</button>`;
 
             return `
                 <div class="file-item project-card${isLoaded ? ' project-card-active' : ''}">
                     <div class="project-card-header">
                         <div class="project-card-title-row">
                             <input type="checkbox" class="proj-merge-cb" value="${pid}" ${isChecked ? 'checked' : ''} onchange="onToggleProjectMergeCheck('${pid}', this.checked)" onclick="event.stopPropagation()" title="勾選以合併為單一專案">
-                            <span class="project-card-title" title="${escapeHtml(p.filename)}">${escapeHtml(cleanName)}</span>
+                            ${projTitleInner}
                         </div>
                         <div class="project-card-meta">
                             <span class="badge ${stage.badgeClass}">${escapeHtml(stage.stepLabel)}</span>
@@ -1433,6 +1458,127 @@ function renderSavedProjects() {
 
 let _editingSeriesOrderSid = '';
 const _pendingSeriesOrderIds = {};
+let _renamingProjectId = '';
+let _renamingSeriesId = '';
+
+function _stripProjectExt(name) {
+    return String(name || '').replace(/\.(epub|txt)$/i, '').trim();
+}
+
+function startProjectRename(projectId) {
+    _renamingSeriesId = '';
+    _renamingProjectId = String(projectId || '').trim();
+    renderSavedProjects();
+    requestAnimationFrame(() => {
+        const input = document.getElementById(`renameProjInput_${_renamingProjectId}`);
+        if (input) {
+            input.focus();
+            input.select();
+        }
+    });
+}
+
+function startSeriesRename(seriesId) {
+    _renamingProjectId = '';
+    _renamingSeriesId = String(seriesId || '').trim();
+    renderSavedProjects();
+    requestAnimationFrame(() => {
+        const input = document.getElementById(`renameSeriesInput_${_renamingSeriesId}`);
+        if (input) {
+            input.focus();
+            input.select();
+        }
+    });
+}
+
+function cancelProjectRename() {
+    _renamingProjectId = '';
+    _renamingSeriesId = '';
+    renderSavedProjects();
+}
+
+function onRenameKeydown(event, kind, targetId) {
+    if (!event) return;
+    if (event.key === 'Enter') {
+        event.preventDefault();
+        if (kind === 'series') submitSeriesRename(targetId);
+        else submitProjectRename(targetId);
+    } else if (event.key === 'Escape') {
+        event.preventDefault();
+        cancelProjectRename();
+    }
+}
+
+async function submitProjectRename(projectId) {
+    const input = document.getElementById(`renameProjInput_${projectId}`);
+    const rawName = input ? input.value.trim() : '';
+    if (!rawName) {
+        showToast('請輸入新的專案名稱');
+        input?.focus();
+        return;
+    }
+    try {
+        const resp = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/rename`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: rawName })
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || '重新命名失敗');
+        }
+        const newFilename = data.filename || rawName;
+        _renamingProjectId = '';
+        if (state.currentProjectId === projectId && !state.currentSeriesId) {
+            const p = (state.projects || []).find(x => x.id === projectId) || { status: 'uploaded' };
+            const stage = _describeProjectStage(p);
+            (state.files || []).forEach(f => {
+                if (f.projectId === projectId) f.name = newFilename;
+            });
+            updateLoadedProjectFileBanner(`${_cleanDisplayProjectTitle(newFilename)}（${stage.stepLabel}）`);
+        }
+        await loadSavedProjects();
+        if (typeof renderAssistantScopePicker === 'function') renderAssistantScopePicker();
+        showToast(`已重新命名為「${_cleanDisplayProjectTitle(newFilename)}」`);
+    } catch (e) {
+        showToast('重新命名失敗: ' + e.message);
+    }
+}
+
+async function submitSeriesRename(seriesId) {
+    const input = document.getElementById(`renameSeriesInput_${seriesId}`);
+    const rawTitle = input ? input.value.trim() : '';
+    if (!rawTitle) {
+        showToast('請輸入新的合集名稱');
+        input?.focus();
+        return;
+    }
+    try {
+        const resp = await apiFetch(`/api/projects/series/${encodeURIComponent(seriesId)}/rename`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ series_title: rawTitle })
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || '重新命名合集失敗');
+        }
+        const newTitle = data.series_title || rawTitle;
+        _renamingSeriesId = '';
+        await loadSavedProjects();
+        if (state.currentSeriesId === seriesId) {
+            const entry = _getSeriesEntry(seriesId);
+            if (entry) {
+                const stage = _describeSeriesStage(entry.volumes);
+                updateLoadedProjectFileBanner(`${_cleanDisplayProjectTitle(newTitle)}（共 ${entry.volumes.length} 卷 · ${stage.stepLabel}）`);
+            }
+        }
+        if (typeof renderAssistantScopePicker === 'function') renderAssistantScopePicker();
+        showToast(`合集已重新命名為「${_cleanDisplayProjectTitle(newTitle)}」`);
+    } catch (e) {
+        showToast('重新命名合集失敗: ' + e.message);
+    }
+}
 
 function toggleSeriesOrderEditor(seriesId, forceOpen = null) {
     const open = forceOpen !== null ? Boolean(forceOpen) : (_editingSeriesOrderSid !== seriesId);
@@ -2322,13 +2468,39 @@ async function handleFileSelect(event) {
     const upCov = _coverState.upload || {};
     let uploadedCount = 0;
     let maxInheritedGlossary = 0;
+    let sharedTranslatedZhTitle = '';
     const failedNames = [];
+
+    const upSettings = typeof loadSettings === 'function' ? loadSettings() : {};
+    const upInlineKey = typeof getStageSessionKey === 'function' ? getStageSessionKey('translate') : '';
+    const upSelectCfgId = document.getElementById('translateApiConfigSelect')?.value || '';
+    const upSettingsCfgId = (upSettings.translate_api_config_id || '').trim();
+    const upDefaultCfg = Array.isArray(state.apiConfigs)
+        ? (state.apiConfigs.find(c => c.is_default) || state.apiConfigs[0])
+        : null;
+    const upApiConfigId = upInlineKey ? '' : (upSelectCfgId || upSettingsCfgId || (upDefaultCfg && upDefaultCfg.id) || '');
+    const upOutLang = typeof normalizeOutputLanguage === 'function'
+        ? normalizeOutputLanguage(upSettings.output_language)
+        : (upSettings.output_language || 'zh-HK');
+    const upBaseUrl = document.getElementById('translateApiUrl')?.value.trim() || upSettings.translate_api_url || '';
+    const upModel = document.getElementById('translateApiModel')?.value.trim() || upSettings.translate_api_model || '';
 
     for (let idx = 0; idx < validFiles.length; idx++) {
         const file = validFiles[idx];
         const vInfo = _parseVolumeInfo(file.name);
         const formData = new FormData();
         formData.append('file', file);
+        formData.append('translate_title', 'true');
+        if (upOutLang) formData.append('output_language', upOutLang);
+        if (upApiConfigId) {
+            formData.append('api_config_id', upApiConfigId);
+        } else {
+            if (upBaseUrl) formData.append('base_url', upBaseUrl);
+            if (upModel) formData.append('model', upModel);
+        }
+        if (sharedTranslatedZhTitle) {
+            formData.append('translated_zh_title', sharedTranslatedZhTitle);
+        }
         if (shouldGroupAsSeries) {
             formData.append('series_id', batchSeriesId);
             formData.append('series_title', batchSeriesTitle);
@@ -2342,6 +2514,7 @@ async function handleFileSelect(event) {
         try {
             const response = await apiFetch('/api/upload', {
                 method: 'POST',
+                byokRole: 'translate',
                 body: formData
             });
 
@@ -2352,13 +2525,20 @@ async function handleFileSelect(event) {
             const data = await response.json();
             if (data.status === 'success') {
                 uploadedCount++;
+                if (data.translated_zh_title && !sharedTranslatedZhTitle) {
+                    sharedTranslatedZhTitle = data.translated_zh_title;
+                }
+                if (data.series_title) {
+                    batchSeriesTitle = data.series_title;
+                }
+                const displayFileName = data.filename || file.name;
                 if (Number(data.inherited_glossary_count || 0) > maxInheritedGlossary) {
                     maxInheritedGlossary = Number(data.inherited_glossary_count || 0);
                 }
                 state.currentProjectId = data.project_id || state.currentProjectId;
                 if (batchSeriesId) state.currentSeriesId = batchSeriesId;
                 state.files.push({
-                    name: file.name,
+                    name: displayFileName,
                     path: data.filepath,
                     size: file.size,
                     type: data.file_type,
@@ -2368,7 +2548,7 @@ async function handleFileSelect(event) {
                     volumeIndex: vInfo.volNum || (idx + 1)
                 });
                 if (!shouldGroupAsSeries) {
-                    showToast(`${file.name} 上傳成功`);
+                    showToast(`${displayFileName} 上傳成功`);
                 }
             } else {
                 failedNames.push(file.name);
@@ -2474,7 +2654,6 @@ const _epubMergeState = {
     coverFile: null,
     dragUid: null,
     isMerging: false,
-    detectedGroups: [],
 };
 
 function _isCompletedMergeableProject(p) {
@@ -2485,88 +2664,6 @@ function _isCompletedMergeableProject(p) {
 
 function _isCompletedEpubProject(p) {
     return _isCompletedMergeableProject(p);
-}
-
-function _detectAutoMergeGroups() {
-    const entries = _groupProjectsIntoDisplayEntries(state.projects || []);
-    const groups = [];
-    const groupedProjectIds = new Set();
-
-    entries.forEach(entry => {
-        if (entry.kind === 'series') {
-            const epubs = entry.volumes.filter(_isCompletedEpubProject);
-            if (epubs.length >= 2) {
-                epubs.forEach(v => groupedProjectIds.add(v.id));
-                const cleanTitle = _stripVolumeSuffixForBase(entry.title) || entry.title;
-                groups.push({
-                    id: `series:${entry.seriesId}`,
-                    title: cleanTitle,
-                    displayTitle: entry.title,
-                    volumes: epubs,
-                    sourceLabel: '合集專案',
-                });
-            }
-        }
-    });
-
-    // Also auto-group standalone completed EPUBs sharing the same normalized series stem
-    const standaloneByBase = new Map();
-    (state.projects || []).forEach(p => {
-        if (!_isCompletedEpubProject(p) || groupedProjectIds.has(p.id)) return;
-        const raw = p.original_filename || p.filename || '';
-        const base = _stripVolumeSuffixForBase(raw);
-        const key = base.toLowerCase();
-        if (!key) return;
-        if (!standaloneByBase.has(key)) standaloneByBase.set(key, { base, volumes: [] });
-        standaloneByBase.get(key).volumes.push(p);
-    });
-    standaloneByBase.forEach((bucket, key) => {
-        if (bucket.volumes.length >= 2) {
-            bucket.volumes.sort((a, b) => _epubVolumeSortCompare(a.original_filename || a.filename, b.original_filename || b.filename));
-            groups.push({
-                id: `auto:${key}`,
-                title: bucket.base,
-                displayTitle: `${bucket.base}（自動分組）`,
-                volumes: bucket.volumes,
-                sourceLabel: '同名多卷自動識別',
-            });
-        }
-    });
-
-    return groups;
-}
-
-function _renderEpubMergeAutoBar() {
-    const bar = document.getElementById('epubMergeAutoBar');
-    if (!bar) return;
-    const groups = _detectAutoMergeGroups();
-    _epubMergeState.detectedGroups = groups;
-    if (!groups.length) {
-        bar.classList.add('hidden');
-        bar.innerHTML = '';
-        return;
-    }
-    bar.classList.remove('hidden');
-    bar.innerHTML =
-        '<div class="epub-merge-auto-header">自動識別到的多卷已翻譯 EPUB（一鍵整套加入或直接合併下載，不用逐卷點選）</div>' +
-        groups.map((g, idx) => `
-            <div class="epub-merge-auto-row">
-                <div class="epub-merge-auto-title">
-                    <strong>${escapeHtml(g.displayTitle)}</strong>
-                    <span class="epub-merge-tag" style="margin-left:6px;">${escapeHtml(g.sourceLabel)} · ${g.volumes.length} 卷</span>
-                </div>
-                <div class="epub-merge-auto-actions">
-                    <button type="button" class="btn btn-primary btn-sm" onclick="quickMergeDetectedGroup(${idx}, true)">一鍵無損合併下載</button>
-                    <button type="button" class="btn btn-secondary btn-sm" onclick="quickMergeDetectedGroup(${idx}, false)">匯入書單微調</button>
-                </div>
-            </div>
-        `).join('');
-}
-
-function quickMergeDetectedGroup(groupIdx, autoRun = true) {
-    const grp = (_epubMergeState.detectedGroups || [])[groupIdx];
-    if (!grp || !grp.volumes || grp.volumes.length < 2) return;
-    _loadVolumesIntoEpubMerger(grp.volumes, grp.title, autoRun);
 }
 
 function _loadVolumesIntoEpubMerger(vols, suggestedTitle, autoRun = false) {
@@ -2601,7 +2698,6 @@ function _loadVolumesIntoEpubMerger(vols, suggestedTitle, autoRun = false) {
 }
 
 function _refreshEpubMergeProjectSelect() {
-    _renderEpubMergeAutoBar();
     _refreshBatchReplaceProjectSelect();
     if (typeof _refreshQuoteRestoreProjectSelect === 'function') {
         _refreshQuoteRestoreProjectSelect();
@@ -2623,11 +2719,11 @@ function _refreshEpubMergeProjectSelect() {
                 seriesOpts.push(
                     `<option value="series:${escapeHtml(entry.seriesId)}">【整個合集】${escapeHtml(_cleanDisplayProjectTitle(entry.title))}（共 ${epubs.length} 卷）</option>`
                 );
-            }
-            epubs.forEach(p => {
+            } else if (epubs.length === 1) {
+                const p = epubs[0];
                 const label = _cleanDisplayProjectTitle(p.original_filename || p.filename || p.id);
                 singleOpts.push(`<option value="project:${escapeHtml(p.id)}">${escapeHtml(label)}</option>`);
-            });
+            }
         } else if (_isCompletedEpubProject(entry.project)) {
             const p = entry.project;
             const label = _cleanDisplayProjectTitle(p.original_filename || p.filename || p.id);
@@ -3642,12 +3738,8 @@ function _populateCompletedProjectSelect(selId) {
         if (entry.kind === 'series') {
             const doneVols = entry.volumes.filter(isCompletedTranslatable);
             if (doneVols.length >= 1) {
-                seriesOpts.push(`<option value="series:${escapeHtml(entry.seriesId)}">【整個合集】${escapeHtml(entry.title)}（${doneVols.length} 卷）</option>`);
+                seriesOpts.push(`<option value="series:${escapeHtml(entry.seriesId)}">【整個合集】${escapeHtml(_cleanDisplayProjectTitle(entry.title))}（${doneVols.length} 卷）</option>`);
             }
-            doneVols.forEach(p => {
-                const label = _cleanDisplayProjectTitle(p.original_filename || p.filename || p.id);
-                singleOpts.push(`<option value="project:${escapeHtml(p.id)}">${escapeHtml(label)}</option>`);
-            });
         } else if (isCompletedTranslatable(entry.project)) {
             const p = entry.project;
             const label = _cleanDisplayProjectTitle(p.original_filename || p.filename || p.id);
@@ -3981,8 +4073,6 @@ function _syncQuoteRestoreLoadedProjectUI() {
             hintBox.classList.add('hidden');
         }
     }
-    const useBtn = document.getElementById('btnUseLoadedQuoteProj');
-    if (useBtn) useBtn.disabled = !candidate;
 
     const sel = document.getElementById('quoteRestoreProjectSelect');
     const infoEl = document.getElementById('quoteRestoreProjectPairInfo');
@@ -4373,6 +4463,8 @@ function _cleanCoverSearchTitleClient(rawTitle) {
         if (!next || next === t) break;
         t = next;
     }
+    const biMatch = t.match(/^[\u4e00-\u9fff\u3000-\u303f\s·・:：\-—/!&]+?\s+([\uac00-\ud7af].+)$/);
+    if (biMatch && biMatch[1]) t = biMatch[1].trim();
     return t || rawTitle;
 }
 
@@ -4476,6 +4568,7 @@ const _tocState = {
     sourceProjectIds: [],
     localFile: null,
     chapters: [], // { uid, title, body_html, paragraphs, paragraph_count, preview, checked }
+    chaptersDirty: false,
     dragUid: null,
     busy: false,
 };
@@ -4489,11 +4582,7 @@ function _refreshTocSourceProjectSelect() {
     const singleOpts = [];
     entries.forEach(entry => {
         if (entry.kind === 'series') {
-            seriesOpts.push(`<option value="series:${escapeHtml(entry.seriesId)}">【合集 / 多卷合併】${escapeHtml(entry.title)}（共 ${entry.volumes.length} 卷）</option>`);
-            entry.volumes.forEach(p => {
-                const label = _cleanDisplayProjectTitle(p.original_filename || p.filename || p.id);
-                singleOpts.push(`<option value="project:${escapeHtml(p.id)}">${escapeHtml(label)}</option>`);
-            });
+            seriesOpts.push(`<option value="series:${escapeHtml(entry.seriesId)}">【合集 / 多卷合併】${escapeHtml(_cleanDisplayProjectTitle(entry.title))}（共 ${entry.volumes.length} 卷）</option>`);
         } else if (entry.project) {
             const p = entry.project;
             const label = _cleanDisplayProjectTitle(p.original_filename || p.filename || p.id);
@@ -4555,7 +4644,89 @@ function openSeriesInTocEditor(seriesId) {
     loadProjectIntoTocEditor();
 }
 
-function _applyInspectedChaptersToUI(data, titleOverride = '') {
+function _resolveTocTargetSelection() {
+    const val = document.getElementById('tocSourceProjectSelect')?.value || '';
+    if (val.startsWith('series:')) {
+        const entry = _getSeriesEntry(val.slice('series:'.length));
+        if (entry && entry.volumes.length) {
+            return {
+                kind: 'series',
+                seriesId: entry.seriesId,
+                projectId: '',
+                projectIds: entry.volumes.map(v => v.id),
+                title: _stripVolumeSuffixForBase(entry.title) || entry.title,
+                author: (entry.volumes[0]?.meta && entry.volumes[0].meta.author) || '',
+                hasCover: entry.volumes.some(v => v.meta && (v.meta.cover_path || v.meta.cover_url)),
+            };
+        }
+    } else if (val.startsWith('project:')) {
+        const pid = val.slice('project:'.length);
+        const proj = (state.projects || []).find(p => p.id === pid);
+        if (proj) {
+            const pmeta = proj.meta || {};
+            const cleanName = _stripVolumeSuffixForBase(_cleanDisplayProjectTitle(proj.original_filename || proj.filename || ''));
+            return {
+                kind: 'project',
+                seriesId: '',
+                projectId: pid,
+                projectIds: [pid],
+                title: pmeta.book_title || cleanName || '書籍',
+                author: pmeta.author || '',
+                hasCover: Boolean(pmeta.cover_path || pmeta.cover_url),
+            };
+        }
+    }
+    return null;
+}
+
+function _setTocTopStatus(msg, variant = '') {
+    const el = document.getElementById('tocTopStatus');
+    if (!el) return;
+    if (!msg) {
+        el.className = 'alert hidden';
+        el.textContent = '';
+        return;
+    }
+    el.className = variant === 'error' ? 'alert alert-error' : (variant === 'success' ? 'alert alert-success' : 'alert alert-info');
+    el.textContent = msg;
+}
+
+function _syncTocTopSaveBarVisibility() {
+    const selVal = document.getElementById('tocSourceProjectSelect')?.value || '';
+    const hasProj = Boolean(selVal || _tocState.sourceProjectId || (_tocState.sourceProjectIds && _tocState.sourceProjectIds.length));
+    document.getElementById('tocTopSaveBar')?.classList.toggle('hidden', !hasProj);
+    document.getElementById('btnClearTocEditor')?.classList.toggle('hidden', !(hasProj || _tocState.chapters.length));
+}
+
+function onTocSourceProjectChanged() {
+    const target = _resolveTocTargetSelection();
+    _tocState.localFile = null;
+    _tocState.chapters = [];
+    _tocState.chaptersDirty = false;
+    document.getElementById('tocChaptersCard')?.classList.add('hidden');
+    _setTocEditorStatus('');
+    _setTocTopStatus('');
+    if (!target) {
+        _tocState.sourceProjectId = '';
+        _tocState.sourceProjectIds = [];
+        _syncTocTopSaveBarVisibility();
+        return;
+    }
+    _tocState.sourceProjectId = target.projectId;
+    _tocState.sourceProjectIds = target.projectIds;
+    clearPickedCover('toc');
+    const titleEl = document.getElementById('tocBookTitleInput');
+    const authorEl = document.getElementById('tocBookAuthorInput');
+    if (titleEl) titleEl.value = target.title || '書籍';
+    if (authorEl) authorEl.value = target.author || '';
+    const covStatusEl = document.getElementById('tocCoverStatus');
+    if (covStatusEl && target.hasCover) {
+        covStatusEl.textContent = '✓ 已偵測到原專案封面（將沿用原封面，或於上方選擇／貼上新封面取代）';
+    }
+    _syncTocTopSaveBarVisibility();
+}
+
+function _applyInspectedChaptersToUI(data, titleOverride = '', preserveMeta = false) {
     const chs = Array.isArray(data.chapters) ? data.chapters : [];
     _tocState.chapters = chs.map((c, idx) => ({
         uid: `toc_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
@@ -4565,17 +4736,27 @@ function _applyInspectedChaptersToUI(data, titleOverride = '') {
         paragraph_count: Number(c.paragraph_count || 0),
         preview: String(c.preview || ''),
         source_href: String(c.source_href || ''),
+        source_project_id: String(c.source_project_id || ''),
+        volume_label: String(c.volume_label || ''),
         checked: false,
     }));
+    _tocState.chaptersDirty = false;
     _tocState.onlyIssues = false;
     _tocState.tocAudit = data.toc_audit || null;
-    const titleEl = document.getElementById('tocBookTitleInput');
-    const authorEl = document.getElementById('tocBookAuthorInput');
-    if (titleEl) titleEl.value = titleOverride || data.title || '書籍';
-    if (authorEl) authorEl.value = data.author || '';
+    if (!preserveMeta) {
+        const titleEl = document.getElementById('tocBookTitleInput');
+        const authorEl = document.getElementById('tocBookAuthorInput');
+        if (titleEl) titleEl.value = titleOverride || data.title || '書籍';
+        if (authorEl) authorEl.value = data.author || '';
+        clearPickedCover('toc');
+        const covStatusEl = document.getElementById('tocCoverStatus');
+        if (covStatusEl && data.has_cover) {
+            covStatusEl.textContent = '✓ 已偵測到原專案封面（將沿用原封面，或於上方選擇／貼上新封面取代）';
+        }
+    }
     document.getElementById('tocChaptersCard')?.classList.remove('hidden');
-    document.getElementById('btnClearTocEditor')?.classList.remove('hidden');
-    const hasSrcProj = Boolean(_tocState.sourceProjectId);
+    _syncTocTopSaveBarVisibility();
+    const hasSrcProj = Boolean(_tocState.sourceProjectId || (_tocState.sourceProjectIds && _tocState.sourceProjectIds.length));
     const saveOnlyBtn = document.getElementById('btnSaveTocOnly');
     const saveProjBtn = document.getElementById('btnSaveTocToProject');
     const exportBtn = document.getElementById('btnExportTocEpub');
@@ -4586,6 +4767,7 @@ function _applyInspectedChaptersToUI(data, titleOverride = '') {
         exportBtn.classList.toggle('btn-secondary', hasSrcProj);
     }
     _setTocEditorStatus('');
+    _setTocTopStatus('');
     _refreshLocalTocAudit();
     _renderTocChapters();
 }
@@ -4730,6 +4912,7 @@ async function unifyTocTitlesWithAi() {
                 _tocState.chapters[idx].title = String(u.title);
             }
         });
+        if (Number(data.changed_count || 0) > 0) _tocState.chaptersDirty = true;
         _tocState.onlyIssues = false;
         _refreshLocalTocAudit();
         _renderTocChapters();
@@ -4749,11 +4932,11 @@ async function unifyTocTitlesWithAi() {
     }
 }
 
-async function loadProjectIntoTocEditor() {
+async function loadProjectIntoTocEditor(preserveMeta = false) {
     const val = document.getElementById('tocSourceProjectSelect')?.value || '';
     if (!val) {
         showToast('請先選擇要編輯目錄的專案或合集');
-        return;
+        return false;
     }
     let projectIds = [];
     let titleOverride = '';
@@ -4761,7 +4944,7 @@ async function loadProjectIntoTocEditor() {
         const entry = _getSeriesEntry(val.slice('series:'.length));
         if (!entry || !entry.volumes.length) {
             showToast('找不到該合集');
-            return;
+            return false;
         }
         projectIds = entry.volumes.map(v => v.id);
         titleOverride = _stripVolumeSuffixForBase(entry.title) || entry.title;
@@ -4781,10 +4964,83 @@ async function loadProjectIntoTocEditor() {
         });
         const data = await resp.json();
         if (!resp.ok || data.status !== 'success') throw new Error(data.error || '載入章節失敗');
-        _applyInspectedChaptersToUI(data, titleOverride);
-        showToast(`已載入 ${_tocState.chapters.length} 個章節（可重新排序、合併、拆分與編輯目錄）`);
+        _applyInspectedChaptersToUI(data, titleOverride, preserveMeta);
+        if (!preserveMeta) {
+            showToast(`已載入 ${_tocState.chapters.length} 個章節（可重新排序、合併、拆分與編輯目錄）`);
+        }
+        return true;
     } catch (e) {
         showToast('載入章節失敗：' + e.message);
+        return false;
+    }
+}
+
+async function saveTocCardToProject(downloadFile = false) {
+    if (_tocState.busy) return;
+    const target = _resolveTocTargetSelection();
+    const projectIds = (_tocState.sourceProjectIds && _tocState.sourceProjectIds.length)
+        ? _tocState.sourceProjectIds
+        : (target ? target.projectIds : []);
+    if (!projectIds.length) {
+        showToast('請先選擇要儲存的已保存專案或合集');
+        return;
+    }
+    _tocState.sourceProjectIds = projectIds;
+    if (projectIds.length === 1 && !_tocState.sourceProjectId) {
+        _tocState.sourceProjectId = projectIds[0];
+    }
+
+    if (downloadFile) {
+        if (!_tocState.chapters.length) {
+            const ok = await loadProjectIntoTocEditor(true);
+            if (!ok || !_tocState.chapters.length) return;
+        }
+        return exportEditedTocEpub(true, true);
+    }
+
+    if (_tocState.chapters.length && _tocState.chaptersDirty) {
+        return exportEditedTocEpub(true, false);
+    }
+
+    _tocState.busy = true;
+    const title = document.getElementById('tocBookTitleInput')?.value.trim() || '書籍';
+    const author = document.getElementById('tocBookAuthorInput')?.value.trim() || '';
+    _setTocTopStatus('正在儲存書名、作者與封面設定回原專案...', 'info');
+    try {
+        const fd = new FormData();
+        fd.append('title', title);
+        fd.append('author', author);
+        fd.append('project_ids', JSON.stringify(projectIds));
+        if (_tocState.sourceProjectId) fd.append('project_id', _tocState.sourceProjectId);
+        const cov = _coverState.toc || {};
+        if (cov.file) fd.append('cover', cov.file, cov.file.name);
+        else if (cov.url) fd.append('cover_url', cov.url);
+        else if (cov.palette) fd.append('cover_palette', cov.palette);
+
+        const resp = await apiFetch('/api/epub/save-project-meta', { method: 'POST', body: fd });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || '儲存失敗');
+        }
+        await loadSavedProjects();
+        if (typeof renderAssistantScopePicker === 'function') renderAssistantScopePicker();
+        const covStatusEl = document.getElementById('tocCoverStatus');
+        if (covStatusEl && (data.has_cover || cov.file || cov.url || cov.palette)) {
+            covStatusEl.textContent = '✓ 已儲存封面至原專案';
+        }
+        const nVols = Number(data.saved_count || projectIds.length || 1);
+        const updatedEpubs = Number(data.updated_epubs || 0);
+        const detail = updatedEpubs > 0
+            ? `（已同步更新 ${updatedEpubs} 份 EPUB 檔案）`
+            : `（已更新 ${nVols} 個專案設定，翻譯或匯出時將套用）`;
+        _setTocTopStatus(`已儲存回原專案：「${title}」${detail}`, 'success');
+        _setTocEditorStatus(`已儲存回原專案：「${title}」${detail}`, 'success');
+        showToast(`已儲存「${title}」至原專案`);
+    } catch (e) {
+        _setTocTopStatus(e.message || '儲存失敗', 'error');
+        showToast('儲存失敗：' + e.message);
+    } finally {
+        _tocState.busy = false;
     }
 }
 
@@ -4813,9 +5069,18 @@ function clearTocEditor() {
     _tocState.sourceProjectIds = [];
     _tocState.localFile = null;
     _tocState.chapters = [];
+    _tocState.chaptersDirty = false;
+    const sel = document.getElementById('tocSourceProjectSelect');
+    if (sel) sel.value = '';
+    const titleEl = document.getElementById('tocBookTitleInput');
+    const authorEl = document.getElementById('tocBookAuthorInput');
+    if (titleEl) titleEl.value = '';
+    if (authorEl) authorEl.value = '';
+    clearPickedCover('toc');
     document.getElementById('tocChaptersCard')?.classList.add('hidden');
-    document.getElementById('btnClearTocEditor')?.classList.add('hidden');
+    _syncTocTopSaveBarVisibility();
     _setTocEditorStatus('');
+    _setTocTopStatus('');
 }
 
 function _setTocEditorStatus(msg, variant = '') {
@@ -4864,6 +5129,9 @@ function _renderTocChapters() {
         const tagHtml = isUntrans
             ? '<span class="badge" style="background:var(--accent-amber-bg);color:#7D490D;border-color:#E5C896;font-size:11px;flex-shrink:0;">目錄漏翻</span>'
             : (isIncon ? '<span class="badge" style="background:var(--bg-canvas);color:var(--text-secondary);font-size:11px;flex-shrink:0;">格式/譯名不統一</span>' : '');
+        const volTagHtml = ch.volume_label
+            ? `<span class="badge" style="font-size:11px;padding:2px 6px;flex-shrink:0;" title="所屬分卷（僅供編輯辨識，不會寫入閱讀器章節標題）">${escapeHtml(ch.volume_label)}</span>`
+            : '';
         return `
         <div class="toc-chapter-row${isUntrans ? ' toc-chapter-row-warn' : ''}" draggable="true" data-uid="${uidEsc}"
              ondragstart="_onTocDragStart(event, '${uidEsc}')"
@@ -4872,6 +5140,7 @@ function _renderTocChapters() {
             <div class="toc-chapter-main">
                 <input type="checkbox" class="toc-row-cb" ${ch.checked ? 'checked' : ''} onchange="toggleTocChapterCheck('${uidEsc}', this.checked)" title="勾選以合併章節">
                 <span class="toc-row-drag" title="拖拽調整章節順序">⋮⋮</span>
+                ${volTagHtml}
                 <input type="text" class="form-input toc-row-title-input" value="${escapeHtml(ch.title)}" oninput="renameTocChapter('${uidEsc}', this.value)" placeholder="章節標題">
                 ${tagHtml}
                 <div class="toc-chapter-actions">
@@ -4894,7 +5163,10 @@ function toggleTocChapterCheck(uid, checked) {
 
 function renameTocChapter(uid, newTitle) {
     const ch = _tocState.chapters.find(c => c.uid === uid);
-    if (ch) ch.title = newTitle;
+    if (ch) {
+        ch.title = newTitle;
+        _tocState.chaptersDirty = true;
+    }
     _refreshLocalTocAudit();
 }
 
@@ -4904,6 +5176,7 @@ function moveTocChapter(uid, delta) {
     if (idx < 0 || next < 0 || next >= _tocState.chapters.length) return;
     const [item] = _tocState.chapters.splice(idx, 1);
     _tocState.chapters.splice(next, 0, item);
+    _tocState.chaptersDirty = true;
     _renderTocChapters();
 }
 
@@ -4922,6 +5195,7 @@ function _onTocDrop(event, targetUid) {
     if (sIdx < 0 || tIdx < 0) return;
     const [moved] = _tocState.chapters.splice(sIdx, 1);
     _tocState.chapters.splice(tIdx, 0, moved);
+    _tocState.chaptersDirty = true;
     _renderTocChapters();
 }
 
@@ -4931,6 +5205,7 @@ function deleteTocChapter(uid) {
         return;
     }
     _tocState.chapters = _tocState.chapters.filter(c => c.uid !== uid);
+    _tocState.chaptersDirty = true;
     _renderTocChapters();
 }
 
@@ -4943,8 +5218,10 @@ function addBlankTocChapter() {
         paragraphs: ['（新章節內容）'],
         paragraph_count: 1,
         preview: '（新章節內容）',
+        source_project_id: _tocState.sourceProjectId || (_tocState.sourceProjectIds?.[_tocState.sourceProjectIds.length - 1] || ''),
         checked: false,
     });
+    _tocState.chaptersDirty = true;
     _renderTocChapters();
 }
 
@@ -4968,6 +5245,7 @@ function mergeSelectedTocChapters() {
     const keepSet = new Set(indices.slice(1));
     _tocState.chapters[indices[0]] = merged;
     _tocState.chapters = _tocState.chapters.filter((_c, idx) => !keepSet.has(idx));
+    _tocState.chaptersDirty = true;
     _renderTocChapters();
     showToast(`已將 ${indices.length} 個章節合併為「${merged.title}」`);
 }
@@ -4984,13 +5262,16 @@ async function exportEditedTocEpub(saveToProject = false, downloadFile = true) {
         fd.append('title', title);
         if (author) fd.append('author', author);
         if (_tocState.sourceProjectId) fd.append('project_id', _tocState.sourceProjectId);
+        if (Array.isArray(_tocState.sourceProjectIds) && _tocState.sourceProjectIds.length) {
+            fd.append('project_ids', JSON.stringify(_tocState.sourceProjectIds));
+        }
         if (_tocState.localFile && _tocState.localFile.name.toLowerCase().endsWith('.epub')) {
             fd.append('file', _tocState.localFile, _tocState.localFile.name);
         }
         const chaptersJson = JSON.stringify(_tocState.chapters.map(c => (
             c.body_html
-                ? { title: c.title, body_html: c.body_html }
-                : { title: c.title, body_html: '', paragraphs: c.paragraphs || [] }
+                ? { title: c.title, body_html: c.body_html, source_project_id: c.source_project_id || '' }
+                : { title: c.title, body_html: '', paragraphs: c.paragraphs || [], source_project_id: c.source_project_id || '' }
         )));
         fd.append('chapters_file', new Blob([chaptersJson], { type: 'application/json' }), 'chapters.json');
         fd.append('save_to_project', saveToProject ? 'true' : 'false');
@@ -5006,10 +5287,15 @@ async function exportEditedTocEpub(saveToProject = false, downloadFile = true) {
             throw new Error(errJson.error || '重建 EPUB 失敗');
         }
         if (saveOnly) {
-            await resp.json().catch(() => ({}));
+            const saveData = await resp.json().catch(() => ({}));
+            _tocState.chaptersDirty = false;
             await loadSavedProjects();
-            _setTocEditorStatus(`已儲存回原專案：「${title}」（未下載檔案）`, 'success');
-            showToast('已更新並儲存回原專案');
+            if (typeof renderAssistantScopePicker === 'function') renderAssistantScopePicker();
+            const nVols = Number(saveData.saved_count || 0);
+            const volMsg = nVols > 1 ? `（已更新全部 ${nVols} 卷）` : '（未下載檔案）';
+            _setTocEditorStatus(`已儲存回原專案：「${title}」${volMsg}`, 'success');
+            _setTocTopStatus(`已儲存回原專案：「${title}」${volMsg}`, 'success');
+            showToast(`已更新並儲存回原專案${volMsg}`);
             return;
         }
         const blob = await resp.blob();
@@ -5022,7 +5308,11 @@ async function exportEditedTocEpub(saveToProject = false, downloadFile = true) {
         a.click();
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
-        if (saveToProject) await loadSavedProjects();
+        if (saveToProject) {
+            _tocState.chaptersDirty = false;
+            await loadSavedProjects();
+            if (typeof renderAssistantScopePicker === 'function') renderAssistantScopePicker();
+        }
         _setTocEditorStatus(`完成！已更新目錄並下載：${dlName}`, 'success');
         showToast(`EPUB 目錄重建完成：${dlName}`);
     } catch (e) {

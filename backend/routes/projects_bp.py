@@ -79,9 +79,75 @@ def _collect_series_glossary(user_uid: str, series_id: str) -> list:
     return list(merged.values())
 
 
+def _auto_translate_upload_names(
+    orig_filename: str,
+    series_title: str = '',
+    *,
+    user_uid=None,
+    api_config_id: str = '',
+    base_url: str = '',
+    model: str = '',
+    output_language: str = 'zh-TW',
+    preset_zh_title: str = '',
+):
+    """Translate non-Chinese uploaded book filename (and optional series_title) cleanly.
+
+    Uses 1 LLM call at most when an API key is configured; returns originals untouched
+    without raising or blocking upload if no key is configured or the API call fails.
+    """
+    raw_name = Path(orig_filename or '').name or 'novel.txt'
+    ext = Path(raw_name).suffix
+    stem = raw_name[:-len(ext)] if ext else raw_name
+    clean_stem = re.sub(r'^(?:\d{10,16}[_-]+)+', '', stem).strip() or stem
+
+    # Skip generic single-word ASCII placeholders like "upload.epub" or "vol1.txt"
+    has_ko_ja = bool(re.search(r'[\uac00-\ud7af\u3040-\u30ff]', clean_stem))
+    has_han = bool(re.search(r'[\u4e00-\u9fff]', clean_stem))
+    if not has_ko_ja and not has_han:
+        ascii_words = re.findall(r'[A-Za-z]+', clean_stem)
+        placeholder_words = {'upload', 'file', 'document', 'untitled', 'test', 'sample', 'book', 'novel', 'ebook', 'txt', 'epub', 'vol', 'ch', 'chapter', 'part'}
+        if not ascii_words or (len(ascii_words) == 1 and ascii_words[0].lower() in placeholder_words):
+            return raw_name, series_title, '', 'skipped_placeholder'
+
+    if preset_zh_title:
+        zh = str(preset_zh_title).strip()
+    else:
+        source_for_title = re.sub(
+            r'\s*[\(（]\s*\d+\s*[～~\-]\s*\d+\s*[卷集冊話]?[\)）]\s*$',
+            '',
+            series_title.strip(),
+        ).strip() if series_title.strip() else clean_stem
+        # Strip trailing single-volume markers when deriving pure book title so AI translates book name cleanly
+        if not series_title.strip():
+            trimmed = re.sub(
+                r'[\s_\-]*(?:(?:제\s*)?\d+(?:\s*[～~\-]\s*\d+)?\s*(?:권|화|회|장|부|편|卷|話|章|回|集|冊)(?:\s*(?:완결?|完))?|[\(（\[](?:\d+\s*[～~\-]\s*\d+|\d+\s*[권화회卷話]|완결?|外傳|番外)[\)）\]])$',
+                '',
+                source_for_title,
+                flags=re.IGNORECASE,
+            ).strip()
+            if trimmed:
+                source_for_title = trimmed
+        _, zh, note = _translate_book_title_with_default_api(
+            source_for_title,
+            user_uid=user_uid,
+            api_config_id=api_config_id,
+            base_url=base_url,
+            model=model,
+            output_language=output_language,
+        )
+        if not zh:
+            return raw_name, series_title, '', note
+
+    new_filename = raw_name if zh in clean_stem else f"{zh} {clean_stem}{ext}"
+    new_series_title = series_title
+    if series_title.strip() and zh not in series_title:
+        new_series_title = f"{zh} {series_title.strip()}"
+    return new_filename, new_series_title, zh, ('reused' if preset_zh_title else 'translated')
+
+
 @projects_bp.route('/api/upload', methods=['POST'])
 def upload_file():
-    """Upload a file (EPUB or TXT), with optional series grouping, cover attachment, and glossary inheritance."""
+    """Upload a file (EPUB or TXT), with optional series grouping, cover attachment, title translation, and glossary inheritance."""
     from upload_handler import handle_upload
 
     if 'file' not in request.files:
@@ -100,11 +166,34 @@ def upload_file():
     if result['status'] == 'error':
         return jsonify(result), 500
 
+    user_uid = g.current_user['uid'] if g.current_user else None
+    series_id = (request.form.get('series_id') or '').strip()
+    series_title = (request.form.get('series_title') or '').strip()
+    orig_display_name = result.get('filename') or secure_filename(file.filename)
+
+    translated_zh_title = ''
+    title_note = 'disabled'
+    if _parse_bool_flag(request.form.get('translate_title'), default=True):
+        try:
+            orig_display_name, series_title, translated_zh_title, title_note = _auto_translate_upload_names(
+                orig_display_name,
+                series_title,
+                user_uid=user_uid,
+                api_config_id=(request.form.get('api_config_id') or '').strip(),
+                base_url=(request.form.get('base_url') or '').strip(),
+                model=(request.form.get('model') or '').strip(),
+                output_language=(request.form.get('output_language') or 'zh-HK').strip(),
+                preset_zh_title=(request.form.get('translated_zh_title') or '').strip(),
+            )
+        except Exception:
+            title_note = 'error'
+
+    result['filename'] = orig_display_name
+    result['translated_zh_title'] = translated_zh_title
+    result['title_translation_note'] = title_note
+
     if g.current_user:
-        user_uid = g.current_user['uid']
         meta = {'file_path': result.get('filepath', '')}
-        series_id = (request.form.get('series_id') or '').strip()
-        series_title = (request.form.get('series_title') or '').strip()
         raw_vol_idx = request.form.get('volume_index')
         inherited_terms = []
         if series_id:
@@ -128,7 +217,7 @@ def upload_file():
 
         project = db.create_project(
             user_uid=user_uid,
-            filename=result.get('filename') or secure_filename(file.filename),
+            filename=orig_display_name,
             file_type=result.get('file_type', 'txt'),
             source_lang=request.form.get('source_lang', 'ko'),
             target_lang=request.form.get('target_lang', 'zh'),
@@ -143,6 +232,7 @@ def upload_file():
         result['inherited_glossary_count'] = len(inherited_terms)
     else:
         result['project_id'] = None
+        result['series_title'] = series_title or None
         result['inherited_glossary_count'] = 0
     return jsonify(result)
 
@@ -644,6 +734,50 @@ def api_delete_project(project_id):
     return jsonify({'status': 'success'})
 
 
+def _clean_rename_text(raw: Any, max_len: int = 240) -> str:
+    text = re.sub(r'[\\/\x00\r\n]+', ' ', str(raw or ''))
+    text = re.sub(r'\s+', ' ', text).strip()
+    if len(text) > max_len:
+        text = text[:max_len].strip()
+    return text
+
+
+@projects_bp.route('/api/projects/<project_id>/rename', methods=['PUT', 'POST'])
+def api_rename_project(project_id):
+    if not g.current_user:
+        return jsonify({'status': 'error', 'error': 'Unauthorized'}), 401
+    user_uid = g.current_user['uid']
+    ownership = db.check_project_ownership(project_id, user_uid)
+    if ownership == 'not_found':
+        return jsonify({'status': 'error', 'error': '專案不存在'}), 404
+    if ownership == 'forbidden':
+        return jsonify({'status': 'error', 'error': '無權重新命名該專案'}), 403
+
+    proj = db.get_project(project_id, user_uid=user_uid)
+    if not proj:
+        return jsonify({'status': 'error', 'error': '專案不存在'}), 404
+
+    data = request.get_json(silent=True) or {}
+    new_name = _clean_rename_text(data.get('name') or data.get('filename') or data.get('title'))
+    if not new_name:
+        return jsonify({'status': 'error', 'error': '請輸入新的專案名稱'}), 400
+
+    orig_name = str(proj.get('filename') or '').strip()
+    orig_ext = Path(orig_name).suffix.lower() if orig_name else ''
+    if orig_ext not in ('.epub', '.txt'):
+        ftype = str(proj.get('file_type') or '').strip().lower().lstrip('.')
+        orig_ext = f'.{ftype}' if ftype in ('epub', 'txt') else ''
+    if orig_ext and not new_name.lower().endswith(orig_ext):
+        new_name = f'{new_name}{orig_ext}'
+
+    updated = db.update_project(project_id, user_uid=user_uid, filename=new_name)
+    if project_id in tasks and isinstance(tasks[project_id], dict):
+        tasks[project_id]['filename'] = new_name
+        tasks[project_id]['original_filename'] = new_name
+
+    return jsonify({'status': 'success', 'project': updated, 'filename': new_name})
+
+
 @projects_bp.route('/api/projects/<project_id>/glossary', methods=['GET', 'PUT'])
 def api_project_glossary(project_id):
     user_uid = g.current_user['uid']
@@ -980,6 +1114,40 @@ def api_delete_series(series_id):
         tasks.pop(pid, None)
 
     return jsonify({'status': 'success', 'deleted_ids': target_ids})
+
+
+@projects_bp.route('/api/projects/series/<series_id>/rename', methods=['PUT', 'POST'])
+def api_rename_series(series_id):
+    """Rename a grouped series collection across all its member volume projects."""
+    if not g.current_user:
+        return jsonify({'status': 'error', 'error': 'Unauthorized'}), 401
+    user_uid = g.current_user['uid']
+    sid = str(series_id or '').strip()
+    if not sid:
+        return jsonify({'status': 'error', 'error': '缺少 series_id'}), 400
+
+    data = request.get_json(silent=True) or {}
+    new_title = _clean_rename_text(data.get('series_title') or data.get('title') or data.get('name'))
+    if not new_title:
+        return jsonify({'status': 'error', 'error': '請輸入新的合集名稱'}), 400
+
+    all_projs = db.list_projects(user_uid)
+    target_ids = [
+        p['id'] for p in all_projs
+        if ((p.get('meta') or {}).get('series_id') or '') == sid
+    ]
+    if not target_ids:
+        return jsonify({'status': 'error', 'error': '找不到該合集專案'}), 404
+
+    for pid in target_ids:
+        db.update_project(pid, user_uid=user_uid, meta={'series_title': new_title})
+
+    return jsonify({
+        'status': 'success',
+        'series_id': sid,
+        'series_title': new_title,
+        'updated_ids': target_ids,
+    })
 
 
 def _parse_bool_flag(val, default: bool = False) -> bool:
@@ -1422,7 +1590,7 @@ def api_merge_epub():
         dl_filename = build_merged_download_filename(
             raw_filename or effective_title or meta.get('title') or first_label,
             default_stem=default_stem,
-            append_zh=auto_translate_title,
+            append_zh=False,
         )
 
         resp = send_file(
@@ -1674,6 +1842,17 @@ def api_txt_regex_ai():
         return jsonify({'status': 'error', 'error': f'AI 生成正則失敗: {exc}'}), 500
 
 
+def _extract_clean_volume_label(filename: str, fallback_idx: int) -> str:
+    """Extract a short display-only volume badge (e.g. '第1卷', '外傳') without raw author/title clutter."""
+    s = str(filename or '').strip()
+    m = re.search(r'(?:제\s*)?(\d+)\s*(?:권|卷|부|편|vol(?:ume)?\.?)', s, flags=re.IGNORECASE)
+    if m:
+        return f'第{int(m.group(1))}卷'
+    if re.search(r'외전|번외|外傳|番外|side\s*story|extra', s, flags=re.IGNORECASE):
+        return '外傳'
+    return f'第{fallback_idx}卷'
+
+
 @projects_bp.route('/api/epub/inspect-chapters', methods=['POST'])
 def api_inspect_epub_chapters():
     """Inspect editable chapters/TOC from uploaded EPUB/TXT files or saved projects."""
@@ -1703,37 +1882,47 @@ def api_inspect_epub_chapters():
 
         combined_chapters = []
         first_info = None
+        first_proj_meta = {}
         for idx, pid in enumerate(project_ids):
+            proj_obj = db.get_project(pid, user_uid=user_uid) if user_uid else None
+            if idx == 0 and proj_obj:
+                first_proj_meta = proj_obj.get('meta') or {}
             fpath, dl_name, err = _locate_downloadable_result(pid, user_uid)
             if err is not None:
                 # Fallback to uploaded source file if untranslated yet
-                if user_uid:
-                    proj = db.get_project(pid, user_uid=user_uid)
-                    if proj:
-                        src_p = (proj.get('meta') or {}).get('file_path')
-                        if src_p and Path(src_p).exists():
-                            fpath = Path(src_p)
-                            dl_name = proj.get('original_filename') or proj.get('filename') or fpath.name
-                            err = None
+                if proj_obj:
+                    src_p = (proj_obj.get('meta') or {}).get('file_path')
+                    if src_p and Path(src_p).exists():
+                        fpath = Path(src_p)
+                        dl_name = proj_obj.get('original_filename') or proj_obj.get('filename') or fpath.name
+                        err = None
             if err is not None:
                 return err
             clean_stem = re.sub(r'(\.zh)?\.(epub|txt)$', '', dl_name or fpath.name, flags=re.IGNORECASE).strip() or f'第 {idx + 1} 卷'
+            vol_label = _extract_clean_volume_label(dl_name or fpath.name, idx + 1) if len(project_ids) > 1 else ''
             info = inspect_chapters_from_file(fpath, fallback_title=clean_stem)
             if first_info is None:
                 first_info = info
             for ch in info['chapters']:
                 ch_copy = dict(ch)
                 ch_copy['id'] = f"ch_{len(combined_chapters)}"
-                if len(project_ids) > 1 and not str(ch_copy['title']).startswith(clean_stem):
-                    ch_copy['title'] = f"{clean_stem} · {ch_copy['title']}"
+                ch_copy['source_project_id'] = pid
+                if vol_label:
+                    ch_copy['volume_label'] = vol_label
                 combined_chapters.append(ch_copy)
 
-        res_title = (first_info or {}).get('title') or '書籍合集'
+        res_title = (first_proj_meta.get('series_title') if len(project_ids) > 1 else '') or first_proj_meta.get('book_title') or (first_info or {}).get('title') or '書籍合集'
+        res_author = first_proj_meta.get('author') if first_proj_meta.get('author') is not None else ((first_info or {}).get('author') or '')
+        has_saved_cov = bool(
+            (first_info or {}).get('has_cover')
+            or (first_proj_meta.get('cover_path') and os.path.exists(first_proj_meta.get('cover_path')))
+            or first_proj_meta.get('cover_url')
+        )
         return jsonify({
             'status': 'success',
             'title': res_title,
-            'author': (first_info or {}).get('author') or '',
-            'has_cover': bool((first_info or {}).get('has_cover')),
+            'author': res_author or (first_info or {}).get('author') or '',
+            'has_cover': has_saved_cov,
             'file_type': (first_info or {}).get('file_type') or 'epub',
             'chapters': combined_chapters,
             'toc_audit': audit_toc_and_title(res_title, combined_chapters),
@@ -1846,6 +2035,222 @@ def api_unify_epub_toc_titles():
     })
 
 
+def _persist_project_book_meta(
+    target_project_ids: list,
+    user_uid: str,
+    *,
+    title: Optional[str] = None,
+    author: Optional[str] = None,
+    cover_bytes: Optional[bytes] = None,
+    cover_filename: Optional[str] = None,
+    cover_url: str = '',
+    cover_palette: str = '',
+    has_explicit_cover: bool = False,
+) -> Dict[str, Any]:
+    """Persist edited book title, author, and cover metadata onto saved project records."""
+    from app_state import OUTPUT_FOLDER
+
+    meta_patch: Dict[str, Any] = {}
+    clean_title = str(title or '').strip()
+    if clean_title:
+        meta_patch['book_title'] = clean_title
+        if len(target_project_ids) > 1:
+            meta_patch['series_title'] = clean_title
+    if author is not None:
+        meta_patch['author'] = str(author or '').strip()
+
+    saved_cov_path = ''
+    if cover_bytes and has_explicit_cover:
+        os.makedirs(OUTPUT_FOLDER, exist_ok=True)
+        cext = Path(cover_filename or 'cover.jpg').suffix.lower()
+        if cext not in ('.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg'):
+            cext = '.jpg'
+        cov_key = target_project_ids[0] if target_project_ids else uuid.uuid4().hex[:10]
+        cov_dest = Path(OUTPUT_FOLDER) / f"{cov_key}_cover{cext}"
+        cov_dest.write_bytes(cover_bytes)
+        saved_cov_path = str(cov_dest)
+        meta_patch['cover_path'] = saved_cov_path
+        meta_patch['cover_url'] = cover_url or ''
+    elif cover_url:
+        meta_patch['cover_url'] = cover_url
+    elif cover_palette and has_explicit_cover:
+        meta_patch['cover_palette'] = cover_palette
+        meta_patch['cover_path'] = ''
+        meta_patch['cover_url'] = ''
+
+    if meta_patch:
+        for pid in target_project_ids:
+            if db.check_project_ownership(pid, user_uid) == 'ok':
+                db.update_project(pid, user_uid=user_uid, meta=dict(meta_patch))
+    return meta_patch
+
+
+def _resolve_cover_payload(
+    cover_file,
+    cover_url: str,
+    primary_project_id: str,
+    user_uid: Optional[str],
+):
+    """Resolve explicit cover upload/URL or fall back to saved project cover metadata."""
+    from epub.epub_builder import fetch_cover_from_url
+
+    cover_bytes = None
+    cover_filename = None
+    explicit = False
+    if cover_file and getattr(cover_file, 'filename', ''):
+        cname = Path(cover_file.filename).name
+        cext = Path(cname).suffix.lower()
+        if cext not in ('.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg'):
+            raise ValueError('封面圖片僅支援 JPG、PNG、WEBP、GIF 或 SVG')
+        cover_bytes = cover_file.read()
+        cover_filename = cname
+        explicit = True
+    elif cover_url:
+        cover_bytes, cover_filename = fetch_cover_from_url(cover_url)
+        explicit = True
+    elif primary_project_id and user_uid:
+        proj_obj = db.get_project(primary_project_id, user_uid=user_uid) or {}
+        pmeta = proj_obj.get('meta') or {}
+        if pmeta.get('cover_path') and os.path.exists(pmeta['cover_path']):
+            cover_bytes = Path(pmeta['cover_path']).read_bytes()
+            cover_filename = Path(pmeta['cover_path']).name
+        elif pmeta.get('cover_url'):
+            try:
+                cover_bytes, cover_filename = fetch_cover_from_url(pmeta['cover_url'])
+            except Exception:
+                pass
+    return cover_bytes, cover_filename, explicit
+
+
+@projects_bp.route('/api/epub/save-project-meta', methods=['POST'])
+def api_save_epub_project_meta():
+    """Save edited book title, author, and cover back to saved single/series projects without needing full chapter upload."""
+    from epub.epub_builder import inspect_chapters_from_file, rebuild_epub_chapters
+    from language.traditional_converter import normalize_output_language, resolve_post_replace_config
+    from quality.batch_replacement import normalize_file_default_traditional_rules
+
+    if not g.current_user:
+        return jsonify({'status': 'error', 'error': '請先登入以儲存變更回原專案'}), 401
+    user_uid = g.current_user['uid']
+    tmp_dir = Path(tempfile.mkdtemp(prefix='ktale_meta_save_'))
+    try:
+        if request.is_json:
+            body = request.get_json(silent=True) or {}
+            title = str(body.get('title') or '').strip()
+            author = body.get('author')
+            language = str(body.get('language') or 'zh-TW').strip()
+            project_id = str(body.get('project_id') or '').strip()
+            raw_project_ids = body.get('project_ids') or []
+            cover_url = str(body.get('cover_url') or '').strip()
+            cover_palette = str(body.get('cover_palette') or '').strip()
+            cover_file = None
+        else:
+            title = str(request.form.get('title') or '').strip()
+            author = request.form.get('author')
+            language = str(request.form.get('language') or 'zh-TW').strip()
+            project_id = str(request.form.get('project_id') or '').strip()
+            raw_pids_str = request.form.get('project_ids') or ''
+            raw_project_ids = []
+            if raw_pids_str:
+                try:
+                    parsed_pids = json.loads(raw_pids_str)
+                    if isinstance(parsed_pids, list):
+                        raw_project_ids = parsed_pids
+                except ValueError:
+                    raw_project_ids = [s.strip() for s in raw_pids_str.split(',') if s.strip()]
+            cover_url = str(request.form.get('cover_url') or '').strip()
+            cover_palette = str(request.form.get('cover_palette') or '').strip()
+            cover_file = request.files.get('cover')
+
+        target_project_ids = [str(x).strip() for x in raw_project_ids if str(x or '').strip()]
+        if project_id and project_id not in target_project_ids:
+            target_project_ids.insert(0, project_id)
+        if not target_project_ids:
+            return jsonify({'status': 'error', 'error': '請先選擇要儲存的專案或合集'}), 400
+
+        for pid in target_project_ids:
+            ownership = db.check_project_ownership(pid, user_uid)
+            if ownership == 'not_found':
+                return jsonify({'status': 'error', 'error': '專案不存在'}), 404
+            if ownership == 'forbidden':
+                return jsonify({'status': 'error', 'error': '無權修改該專案'}), 403
+
+        primary_pid = target_project_ids[0]
+        cover_bytes, cover_filename, explicit_cover = _resolve_cover_payload(
+            cover_file, cover_url, primary_pid, user_uid
+        )
+        effective_palette = cover_palette or 'pine'
+        _persist_project_book_meta(
+            target_project_ids,
+            user_uid,
+            title=title,
+            author=author,
+            cover_bytes=cover_bytes,
+            cover_filename=cover_filename,
+            cover_url=cover_url,
+            cover_palette=cover_palette,
+            has_explicit_cover=explicit_cover or bool(cover_palette),
+        )
+
+        try:
+            from routes.quality_bp import _authorize_and_locate_report, _rescan_task_report
+        except Exception:
+            _authorize_and_locate_report = None
+            _rescan_task_report = None
+        pr_cfg = resolve_post_replace_config(user_uid=user_uid)
+
+        updated_epubs = 0
+        for idx, pid in enumerate(target_project_ids, start=1):
+            proj = db.get_project(pid, user_uid=user_uid) or {}
+            pmeta = proj.get('meta') or {}
+            res_path = pmeta.get('result_file') or ''
+            if res_path and str(res_path).lower().endswith('.epub') and os.path.exists(res_path):
+                info = inspect_chapters_from_file(res_path, fallback_title=title or Path(res_path).stem)
+                vol_chs = info.get('chapters') or []
+                if vol_chs:
+                    vol_out = tmp_dir / f'meta_{idx:03d}.epub'
+                    rebuild_epub_chapters(
+                        vol_chs,
+                        vol_out,
+                        source_epub_path=Path(res_path),
+                        title=title or None,
+                        author=(str(author).strip() if author is not None else None),
+                        language=language or 'zh-TW',
+                        cover_bytes=cover_bytes,
+                        cover_filename=cover_filename,
+                        cover_palette=effective_palette,
+                    )
+                    vol_lang = _resolve_task_target_lang(pid, user_uid=user_uid)
+                    if pr_cfg is not None or normalize_output_language(vol_lang) != 'simplified':
+                        normalize_file_default_traditional_rules(str(vol_out), target_lang=vol_lang, post_replace_config=pr_cfg)
+                    shutil.copy2(str(vol_out), res_path)
+                    updated_epubs += 1
+                    if _authorize_and_locate_report and _rescan_task_report:
+                        try:
+                            ctx, _ = _authorize_and_locate_report(pid, user_uid=user_uid, flask_response=False)
+                            if ctx:
+                                _rescan_task_report(ctx, pid)
+                        except Exception:
+                            pass
+
+        return jsonify({
+            'status': 'success',
+            'saved': True,
+            'saved_count': len(target_project_ids),
+            'updated_epubs': updated_epubs,
+            'project_ids': target_project_ids,
+            'title': title,
+            'author': str(author or '').strip() if author is not None else '',
+            'has_cover': bool(cover_bytes or cover_url),
+        })
+    except ValueError as exc:
+        return jsonify({'status': 'error', 'error': str(exc)}), 400
+    except Exception as exc:
+        return jsonify({'status': 'error', 'error': f'儲存專案設定失敗: {exc}'}), 500
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 @projects_bp.route('/api/epub/rebuild-chapters', methods=['POST'])
 def api_rebuild_epub_chapters():
     """Rebuild an EPUB with edited chapters/TOC (nav.xhtml + toc.ncx) and optional custom/URL/SVG cover."""
@@ -1868,6 +2273,7 @@ def api_rebuild_epub_chapters():
             author = str(body.get('author') or '').strip()
             language = str(body.get('language') or 'zh-TW').strip()
             project_id = str(body.get('project_id') or '').strip()
+            raw_project_ids = body.get('project_ids') or []
             cover_url = str(body.get('cover_url') or '').strip()
             cover_palette = str(body.get('cover_palette') or 'pine').strip()
             save_only = bool(body.get('save_only', False))
@@ -1889,6 +2295,15 @@ def api_rebuild_epub_chapters():
             author = str(request.form.get('author') or '').strip()
             language = str(request.form.get('language') or 'zh-TW').strip()
             project_id = str(request.form.get('project_id') or '').strip()
+            raw_pids_str = request.form.get('project_ids') or ''
+            raw_project_ids = []
+            if raw_pids_str:
+                try:
+                    parsed_pids = json.loads(raw_pids_str)
+                    if isinstance(parsed_pids, list):
+                        raw_project_ids = parsed_pids
+                except ValueError:
+                    raw_project_ids = [s.strip() for s in raw_pids_str.split(',') if s.strip()]
             cover_url = str(request.form.get('cover_url') or '').strip()
             cover_palette = str(request.form.get('cover_palette') or 'pine').strip()
             save_only = _parse_bool_flag(request.form.get('save_only'), default=False)
@@ -1900,6 +2315,11 @@ def api_rebuild_epub_chapters():
             _cleanup()
             return jsonify({'status': 'error', 'error': '請至少保留 1 個章節'}), 400
 
+        target_project_ids = [str(x).strip() for x in raw_project_ids if str(x or '').strip()]
+        if project_id and project_id not in target_project_ids:
+            target_project_ids.insert(0, project_id)
+        primary_project_id = project_id or (target_project_ids[0] if target_project_ids else '')
+
         source_epub_path = None
         if src_file and getattr(src_file, 'filename', ''):
             ext = Path(src_file.filename).suffix.lower()
@@ -1907,76 +2327,135 @@ def api_rebuild_epub_chapters():
                 tmp_src = tmp_dir / 'src.epub'
                 src_file.save(str(tmp_src))
                 source_epub_path = tmp_src
-        elif project_id:
-            fpath, _dl, err = _locate_downloadable_result(project_id, user_uid)
-            if err is None and fpath.suffix.lower() == '.epub':
-                source_epub_path = fpath
+        elif target_project_ids:
+            for cand_pid in target_project_ids:
+                fpath, _dl, err = _locate_downloadable_result(cand_pid, user_uid)
+                if err is None and fpath.suffix.lower() == '.epub':
+                    source_epub_path = fpath
+                    break
 
-        cover_bytes = None
-        cover_filename = None
-        if cover_file and getattr(cover_file, 'filename', ''):
-            cname = Path(cover_file.filename).name
-            cext = Path(cname).suffix.lower()
-            if cext not in ('.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg'):
-                _cleanup()
-                return jsonify({'status': 'error', 'error': '封面圖片僅支援 JPG、PNG、WEBP、GIF 或 SVG'}), 400
-            cover_bytes = cover_file.read()
-            cover_filename = cname
-        elif cover_url:
-            cover_bytes, cover_filename = fetch_cover_from_url(cover_url)
-        elif project_id and user_uid:
-            proj_obj = db.get_project(project_id, user_uid=user_uid) or {}
-            pmeta = proj_obj.get('meta') or {}
-            if pmeta.get('cover_path') and os.path.exists(pmeta['cover_path']):
-                cover_bytes = Path(pmeta['cover_path']).read_bytes()
-                cover_filename = Path(pmeta['cover_path']).name
-            elif pmeta.get('cover_url'):
-                try:
-                    cover_bytes, cover_filename = fetch_cover_from_url(pmeta['cover_url'])
-                except Exception:
-                    pass
-
-        out_epub = tmp_dir / 'rebuilt.epub'
-        meta = rebuild_epub_chapters(
-            chapters,
-            out_epub,
-            source_epub_path=source_epub_path,
-            title=title or None,
-            author=author or None,
-            language=language or 'zh-TW',
-            cover_bytes=cover_bytes,
-            cover_filename=cover_filename,
-            cover_palette=cover_palette or 'pine',
+        cover_bytes, cover_filename, explicit_cover = _resolve_cover_payload(
+            cover_file, cover_url, primary_project_id, user_uid
         )
 
         pr_cfg = resolve_post_replace_config(user_uid=user_uid)
-        t_lang = _resolve_task_target_lang(project_id, user_uid=user_uid) if project_id else 'zh-HK'
-        if pr_cfg is not None or normalize_output_language(t_lang) != 'simplified':
-            normalize_file_default_traditional_rules(str(out_epub), target_lang=t_lang, post_replace_config=pr_cfg)
+        t_lang = _resolve_task_target_lang(primary_project_id, user_uid=user_uid) if primary_project_id else 'zh-HK'
 
-        if save_only and (not project_id or not user_uid):
+        out_epub = tmp_dir / 'rebuilt.epub'
+        meta = {'title': title or 'edited_book'}
+        if not save_only or len(target_project_ids) <= 1:
+            meta = rebuild_epub_chapters(
+                chapters,
+                out_epub,
+                source_epub_path=source_epub_path,
+                title=title or None,
+                author=author or None,
+                language=language or 'zh-TW',
+                cover_bytes=cover_bytes,
+                cover_filename=cover_filename,
+                cover_palette=cover_palette or 'pine',
+            )
+            if pr_cfg is not None or normalize_output_language(t_lang) != 'simplified':
+                normalize_file_default_traditional_rules(str(out_epub), target_lang=t_lang, post_replace_config=pr_cfg)
+
+        if save_only and (not target_project_ids or not user_uid):
             _cleanup()
-            return jsonify({'status': 'error', 'error': '僅已登入且已保存的單卷專案可直接儲存回原專案'}), 400
+            return jsonify({'status': 'error', 'error': '僅已登入且已保存的專案或合集可直接儲存回原專案'}), 400
 
-        if save_to_project and project_id and user_uid and db.check_project_ownership(project_id, user_uid) == 'ok':
-            proj = db.get_project(project_id, user_uid=user_uid) or {}
-            pmeta = proj.get('meta') or {}
-            existing_res = pmeta.get('result_file') or ''
-            if existing_res and str(existing_res).lower().endswith('.epub') and os.path.exists(existing_res):
-                shutil.copy2(str(out_epub), existing_res)
-            else:
-                from app_state import OUTPUT_FOLDER
-                os.makedirs(OUTPUT_FOLDER, exist_ok=True)
-                dest_res = Path(OUTPUT_FOLDER) / f"{project_id}_edited.epub"
-                shutil.copy2(str(out_epub), str(dest_res))
-                db.update_project(project_id, user_uid=user_uid, meta={'result_file': str(dest_res)})
+        saved_count = 0
+        if save_to_project and target_project_ids and user_uid:
+            from app_state import OUTPUT_FOLDER
             try:
                 from routes.quality_bp import _authorize_and_locate_report, _rescan_task_report
-                ctx, _ = _authorize_and_locate_report(project_id, user_uid=user_uid, flask_response=False)
-                if ctx:
-                    _rescan_task_report(ctx, project_id)
             except Exception:
-                pass
+                _authorize_and_locate_report = None
+                _rescan_task_report = None
+
+            _persist_project_book_meta(
+                target_project_ids,
+                user_uid,
+                title=title,
+                author=author,
+                cover_bytes=cover_bytes,
+                cover_filename=cover_filename,
+                cover_url=cover_url,
+                cover_palette=cover_palette,
+                has_explicit_cover=explicit_cover,
+            )
+
+            if len(target_project_ids) == 1:
+                pid_only = target_project_ids[0]
+                if db.check_project_ownership(pid_only, user_uid) == 'ok':
+                    proj = db.get_project(pid_only, user_uid=user_uid) or {}
+                    pmeta = proj.get('meta') or {}
+                    existing_res = pmeta.get('result_file') or ''
+                    if existing_res and str(existing_res).lower().endswith('.epub') and os.path.exists(existing_res):
+                        shutil.copy2(str(out_epub), existing_res)
+                    else:
+                        os.makedirs(OUTPUT_FOLDER, exist_ok=True)
+                        dest_res = Path(OUTPUT_FOLDER) / f"{pid_only}_edited.epub"
+                        shutil.copy2(str(out_epub), str(dest_res))
+                        db.update_project(pid_only, user_uid=user_uid, meta={'result_file': str(dest_res)})
+                    saved_count = 1
+                    if _authorize_and_locate_report and _rescan_task_report:
+                        try:
+                            ctx, _ = _authorize_and_locate_report(pid_only, user_uid=user_uid, flask_response=False)
+                            if ctx:
+                                _rescan_task_report(ctx, pid_only)
+                        except Exception:
+                            pass
+            else:
+                chapters_by_pid = {pid: [] for pid in target_project_ids}
+                fallback_pid = target_project_ids[-1]
+                for ch in chapters:
+                    src_pid = str(ch.get('source_project_id') or '').strip() if isinstance(ch, dict) else ''
+                    if src_pid in chapters_by_pid:
+                        chapters_by_pid[src_pid].append(ch)
+                    else:
+                        chapters_by_pid[fallback_pid].append(ch)
+
+                for vol_idx, vol_pid in enumerate(target_project_ids, start=1):
+                    vol_chs = chapters_by_pid.get(vol_pid) or []
+                    if not vol_chs or db.check_project_ownership(vol_pid, user_uid) != 'ok':
+                        continue
+                    vol_proj = db.get_project(vol_pid, user_uid=user_uid) or {}
+                    vol_meta = vol_proj.get('meta') or {}
+                    vol_res = vol_meta.get('result_file') or ''
+                    vol_src_epub = Path(vol_res) if (vol_res and str(vol_res).lower().endswith('.epub') and os.path.exists(vol_res)) else None
+                    if vol_src_epub is None:
+                        fpath, _dl, err = _locate_downloadable_result(vol_pid, user_uid)
+                        if err is None and fpath.suffix.lower() == '.epub':
+                            vol_src_epub = fpath
+                    vol_out = tmp_dir / f'rebuilt_{vol_idx:03d}.epub'
+                    rebuild_epub_chapters(
+                        vol_chs,
+                        vol_out,
+                        source_epub_path=vol_src_epub,
+                        title=title or None,
+                        author=author or None,
+                        language=language or 'zh-TW',
+                        cover_bytes=cover_bytes,
+                        cover_filename=cover_filename,
+                        cover_palette=cover_palette or 'pine',
+                    )
+                    vol_lang = _resolve_task_target_lang(vol_pid, user_uid=user_uid)
+                    if pr_cfg is not None or normalize_output_language(vol_lang) != 'simplified':
+                        normalize_file_default_traditional_rules(str(vol_out), target_lang=vol_lang, post_replace_config=pr_cfg)
+                    if vol_res and str(vol_res).lower().endswith('.epub') and os.path.exists(vol_res):
+                        shutil.copy2(str(vol_out), vol_res)
+                    else:
+                        os.makedirs(OUTPUT_FOLDER, exist_ok=True)
+                        dest_res = Path(OUTPUT_FOLDER) / f"{vol_pid}_edited.epub"
+                        shutil.copy2(str(vol_out), str(dest_res))
+                        db.update_project(vol_pid, user_uid=user_uid, meta={'result_file': str(dest_res)})
+                    saved_count += 1
+                    if _authorize_and_locate_report and _rescan_task_report:
+                        try:
+                            ctx, _ = _authorize_and_locate_report(vol_pid, user_uid=user_uid, flask_response=False)
+                            if ctx:
+                                _rescan_task_report(ctx, vol_pid)
+                        except Exception:
+                            pass
 
         if save_only:
             saved_title = title or meta.get('title') or 'edited_book'
@@ -1984,7 +2463,9 @@ def api_rebuild_epub_chapters():
             return jsonify({
                 'status': 'success',
                 'saved': True,
-                'project_id': project_id,
+                'saved_count': saved_count,
+                'project_id': primary_project_id,
+                'project_ids': target_project_ids,
                 'title': saved_title,
             })
 

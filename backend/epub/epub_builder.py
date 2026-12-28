@@ -186,20 +186,19 @@ _COVER_PALETTES: Dict[str, Dict[str, str]] = {
 
 _DEFAULT_EPUB_CSS = """
 body {
-    font-family: "Noto Serif TC", "Songti TC", "Source Serif 4", Georgia, serif;
-    line-height: 1.85;
-    color: #1F1D1A;
-    margin: 5% 6%;
+    line-height: 1.8;
+    margin: 0 5%;
 }
-h1, h2.chapter-title {
-    font-size: 1.35em;
-    line-height: 1.4;
-    margin: 1.2em 0 1em;
-    padding-bottom: 0.45em;
-    border-bottom: 1px solid #DDD6CA;
+h1, h2, h3, .chapter-title {
+    font-size: 1.3em;
+    font-weight: 600;
+    line-height: 1.45;
+    text-align: center;
+    margin: 1.6em 0 1.4em;
+    border: none;
 }
 p {
-    margin: 0.65em 0;
+    margin: 0.7em 0;
     text-indent: 0;
 }
 .cover-wrap {
@@ -412,6 +411,9 @@ def _clean_cover_search_title(title: str) -> str:
         if updated == clean_title or not updated:
             break
         clean_title = updated
+    m_bi = re.match(r"^[\u4e00-\u9fff\u3000-\u303f\s·・:：\-—/!&]+?\s+([\uac00-\ud7af].+)$", clean_title)
+    if m_bi and m_bi.group(1).strip():
+        clean_title = m_bi.group(1).strip()
     return clean_title
 
 

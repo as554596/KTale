@@ -1548,6 +1548,72 @@ def test_group_ungroup_and_delete_series_projects(client, tmp_path):
         assert db.get_project(pid, "uid-qc-a") is None
 
 
+def test_rename_single_project_and_series(client, tmp_path):
+    db.upsert_user("uid-qc-a", "qca@example.com", "QC User A", "password")
+    db.upsert_user("uid-qc-b", "qcb@example.com", "QC User B", "password")
+
+    db.create_project(
+        project_id="ren_v1",
+        user_uid="uid-qc-a",
+        filename="1798000_韓文原名 1권.epub",
+        file_type="epub",
+        status="uploaded",
+        meta={"file_path": str(tmp_path / "v1.epub")},
+    )
+    db.create_project(
+        project_id="ren_v2",
+        user_uid="uid-qc-a",
+        filename="韓文原名 2권.epub",
+        file_type="epub",
+        status="uploaded",
+        meta={"file_path": str(tmp_path / "v2.epub")},
+    )
+
+    # Foreign user cannot rename
+    forb = client.put(
+        "/api/projects/ren_v1/rename",
+        headers={"Authorization": "Bearer token-qc-b"},
+        json={"name": "偷改書名"},
+    )
+    assert forb.status_code == 403
+
+    # Empty name fails with 400
+    empty_resp = client.put(
+        "/api/projects/ren_v1/rename",
+        headers={"Authorization": "Bearer token-qc-a"},
+        json={"name": "   "},
+    )
+    assert empty_resp.status_code == 400
+
+    # Valid rename preserves .epub extension automatically and cleans slashes
+    ok_resp = client.put(
+        "/api/projects/ren_v1/rename",
+        headers={"Authorization": "Bearer token-qc-a"},
+        json={"name": "中文書名 / 第1卷"},
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.get_json()["filename"] == "中文書名 第1卷.epub"
+    assert db.get_project("ren_v1", "uid-qc-a")["filename"] == "中文書名 第1卷.epub"
+
+    # Group into a series and rename series title
+    grp = client.post(
+        "/api/projects/group",
+        headers={"Authorization": "Bearer token-qc-a"},
+        json={"project_ids": ["ren_v1", "ren_v2"], "series_title": "舊合集名稱"},
+    )
+    sid = grp.get_json()["series_id"]
+
+    s_ren = client.put(
+        f"/api/projects/series/{sid}/rename",
+        headers={"Authorization": "Bearer token-qc-a"},
+        json={"series_title": "新合集書名 (1～2卷)"},
+    )
+    assert s_ren.status_code == 200
+    assert s_ren.get_json()["series_title"] == "新合集書名 (1～2卷)"
+    assert db.get_project("ren_v1", "uid-qc-a")["meta"]["series_title"] == "新合集書名 (1～2卷)"
+    assert db.get_project("ren_v2", "uid-qc-a")["meta"]["series_title"] == "新合集書名 (1～2卷)"
+
+
 def test_batch_retry_multi_sentence_single_api_call_with_selective_fallback(client, tmp_path, monkeypatch):
     from types import SimpleNamespace
 

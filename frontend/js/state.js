@@ -84,6 +84,9 @@ function _collectStageSelectionSettings() {
         extract_api_config_id: document.getElementById('extractApiConfigSelect')?.value || '',
         review_api_config_id: document.getElementById('reviewApiConfigSelect')?.value || '',
         translate_api_config_id: document.getElementById('translateApiConfigSelect')?.value || '',
+        assistant_api_config_id: document.getElementById('assistantApiConfigSelect')?.value || '',
+        assistant_api_url: document.getElementById('assistantApiUrl')?.value.trim() || '',
+        assistant_api_model: document.getElementById('assistantApiModel')?.value.trim() || '',
         extract_prompt_id: document.getElementById('extractPromptSelect')?.value || '',
         review_prompt_id: document.getElementById('reviewPromptSelect')?.value || '',
         translate_prompt_id: document.getElementById('translatePromptSelect')?.value || ''

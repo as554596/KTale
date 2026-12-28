@@ -497,7 +497,8 @@ def test_strip_fonts_option_and_auto_translate_title(client, tmp_path, monkeypat
         assert resp.headers.get("X-Epub-Title-Note") == "translated"
         assert resp.headers.get("X-Epub-Fonts-Removed") == "2"
         disp = urllib.parse.unquote(resp.headers.get("Content-Disposition", ""))
-        assert "天使不會等待天秤傾斜 천사는 천칭이 기울길 기다리지 않는다.zh.epub" in disp
+        assert "天使不會等待天秤傾斜 천사는 천칭이 기울길 기다리지 않는다.epub" in disp
+        assert ".zh.epub" not in disp
         merged_bytes = resp.get_data()
 
     assert len(captured_calls) == 1
@@ -556,7 +557,8 @@ def test_strip_fonts_option_and_auto_translate_title(client, tmp_path, monkeypat
         assert resp2.headers.get("X-Epub-Title-Note") == "translated"
         assert resp2.headers.get("X-Epub-Fonts-Removed") == "2"
         disp2 = urllib.parse.unquote(resp2.headers.get("Content-Disposition", ""))
-        assert "天使不會等待天秤傾斜 천사는 천칭이 기울길 기다리지 않는다.zh.epub" in disp2
+        assert "天使不會等待天秤傾斜 천사는 천칭이 기울길 기다리지 않는다.epub" in disp2
+        assert ".zh.epub" not in disp2
 
     assert custom_seen == [("sk-custom-flash", "https://custom.llm.local/v1"), "deepseek-flash"]
 
@@ -1273,6 +1275,257 @@ def test_selected_cover_never_falls_back_to_auto_svg_in_txt_or_epub_merge(client
             opf = ET.fromstring(zf.read("OEBPS/content.opf").decode("utf-8"))
             spine_first = opf.find(".//{*}spine/{*}itemref")
             assert spine_first is not None and spine_first.get("idref") == "master_cover_page"
+
+
+def test_series_toc_save_only_updates_each_volume_in_place(client, tmp_path, monkeypatch):
+    import routes.projects_bp as projects_bp
+    from epub.epub_builder import rebuild_epub_chapters
+
+    monkeypatch.setattr(projects_bp, "_is_safe_download_path", lambda _p: True)
+    db.upsert_user("uid-epub-a", "epuba@example.com", "EPUB User A", "password")
+    headers = {"Authorization": "Bearer token-epub-a"}
+
+    ep1 = tmp_path / "series_v1.epub"
+    ep2 = tmp_path / "series_v2.epub"
+    rebuild_epub_chapters([{"title": "원제 1화", "paragraphs": ["第一卷內容"]}], ep1, title="원제")
+    rebuild_epub_chapters([{"title": "원제 2화", "paragraphs": ["第二卷內容"]}], ep2, title="원제")
+
+    p1 = db.create_project("uid-epub-a", "v1.epub", "epub", status="completed", meta={"result_file": str(ep1), "series_id": "s_save"})
+    p2 = db.create_project("uid-epub-a", "v2.epub", "epub", status="completed", meta={"result_file": str(ep2), "series_id": "s_save"})
+
+    insp = client.post("/api/epub/inspect-chapters", headers=headers, json={"project_ids": [p1["id"], p2["id"]]})
+    assert insp.status_code == 200
+    chs = insp.get_json()["chapters"]
+    assert chs[0]["source_project_id"] == p1["id"]
+    assert chs[1]["source_project_id"] == p2["id"]
+    assert chs[0]["title"] == "원제 1화"
+    assert chs[1]["title"] == "원제 2화"
+    assert chs[0]["volume_label"] == "第1卷"
+    assert chs[1]["volume_label"] == "第2卷"
+
+    edited = [
+        {**chs[0], "title": "新譯名 第1話"},
+        {**chs[1], "title": "新譯名 第2話"},
+    ]
+    save_resp = client.post(
+        "/api/epub/rebuild-chapters",
+        headers=headers,
+        json={
+            "title": "新譯名",
+            "project_ids": [p1["id"], p2["id"]],
+            "save_only": True,
+            "chapters": edited,
+        },
+    )
+    assert save_resp.status_code == 200
+    assert "application/json" in save_resp.content_type
+    sj = save_resp.get_json()
+    assert sj["saved"] is True
+    assert sj["saved_count"] == 2
+
+    with zipfile.ZipFile(ep1, "r") as z1, zipfile.ZipFile(ep2, "r") as z2:
+        assert "新譯名 第1話" in z1.read("OEBPS/nav.xhtml").decode("utf-8")
+        assert "新譯名 第2話" in z2.read("OEBPS/nav.xhtml").decode("utf-8")
+        main_css = z1.read("OEBPS/Styles/main.css").decode("utf-8")
+        assert "text-align: center;" in main_css
+        assert "border-bottom" not in main_css
+
+
+def test_upload_auto_translates_book_title_when_api_works_and_falls_back_safely(client, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import crypto
+    import routes.projects_bp as projects_bp
+    from epub.epub_builder import _clean_cover_search_title
+
+    up_dir = tmp_path / "uploads"
+    up_dir.mkdir()
+    monkeypatch.setattr(projects_bp, "UPLOAD_FOLDER", str(up_dir))
+    monkeypatch.setattr(projects_bp, "_is_safe_download_path", lambda _p: True)
+
+    db.upsert_user("uid-epub-a", "epuba@example.com", "EPUB User A", "password")
+    headers = {"Authorization": "Bearer token-epub-a"}
+
+    # 1. No API key configured -> upload succeeds cleanly keeping original Korean filename
+    r_no_key = client.post(
+        "/api/upload",
+        headers=headers,
+        data={"file": (io.BytesIO("본문".encode("utf-8")), "브로드웨이 블루스 - 체심.txt")},
+        content_type="multipart/form-data",
+    )
+    assert r_no_key.status_code == 200
+    assert r_no_key.get_json()["filename"] == "브로드웨이 블루스 - 체심.txt"
+    assert r_no_key.get_json()["title_translation_note"] == "no_api_key"
+
+    # Configure default encrypted API key
+    db.create_api_config(
+        user_uid="uid-epub-a",
+        label="Title Translator",
+        provider="deepseek",
+        base_url="https://api.deepseek.com",
+        model_name="deepseek-chat",
+        api_key_encrypted=crypto.encrypt_secret("sk-title-ok"),
+        key_last4="leok",
+        is_default=True,
+    )
+
+    # 2. When API call fails -> upload STILL succeeds cleanly keeping original filename
+    class _BrokenCompletions:
+        def create(self, **kwargs):
+            raise RuntimeError("API unreachable")
+
+    monkeypatch.setattr(
+        projects_bp,
+        "_build_openai_client",
+        lambda *a, **kw: SimpleNamespace(chat=SimpleNamespace(completions=_BrokenCompletions())),
+    )
+    r_broken = client.post(
+        "/api/upload",
+        headers=headers,
+        data={"file": (io.BytesIO("본문".encode("utf-8")), "뒤집힌 보드.txt")},
+        content_type="multipart/form-data",
+    )
+    assert r_broken.status_code == 200
+    assert r_broken.get_json()["filename"] == "뒤집힌 보드.txt"
+    assert r_broken.get_json()["title_translation_note"].startswith("llm_error:")
+
+    # 3. Working API -> single upload translates title + multi-volume upload reuses zh_title with only 1 LLM call
+    llm_calls = []
+
+    class _WorkingCompletions:
+        def create(self, **kwargs):
+            llm_calls.append(kwargs["messages"][1]["content"])
+            user_txt = kwargs["messages"][1]["content"]
+            if "브로드웨이 블루스" in user_txt:
+                out = "百老匯藍調"
+            else:
+                out = "天使不會等待天秤傾斜"
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=out))])
+
+    monkeypatch.setattr(
+        projects_bp,
+        "_build_openai_client",
+        lambda *a, **kw: SimpleNamespace(chat=SimpleNamespace(completions=_WorkingCompletions())),
+    )
+
+    r_single = client.post(
+        "/api/upload",
+        headers=headers,
+        data={"file": (io.BytesIO("본문".encode("utf-8")), "브로드웨이 블루스 - 체심.txt")},
+        content_type="multipart/form-data",
+    )
+    assert r_single.status_code == 200
+    j_single = r_single.get_json()
+    assert j_single["filename"] == "百老匯藍調 브로드웨이 블루스 - 체심.txt"
+    assert j_single["translated_zh_title"] == "百老匯藍調"
+    assert len(llm_calls) == 1
+
+    # Placeholder upload.txt skips LLM
+    r_placeholder = client.post(
+        "/api/upload",
+        headers=headers,
+        data={"file": (io.BytesIO("hello".encode("utf-8")), "upload.txt")},
+        content_type="multipart/form-data",
+    )
+    assert r_placeholder.status_code == 200
+    assert r_placeholder.get_json()["filename"] == "upload.txt"
+    assert len(llm_calls) == 1
+
+    # Series vol 1 translates ONCE; vol 2 passes translated_zh_title with 0 additional LLM calls
+    r_v1 = client.post(
+        "/api/upload",
+        headers=headers,
+        data={
+            "series_id": "s_bi",
+            "series_title": "천사는 천칭이 기울길 기다리지 않는다 (1～2卷)",
+            "volume_index": "1",
+            "file": (io.BytesIO("1권 내용".encode("utf-8")), "천사는 천칭이 기울길 기다리지 않는다 1권.txt"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert r_v1.status_code == 200
+    j_v1 = r_v1.get_json()
+    assert j_v1["translated_zh_title"] == "天使不會等待天秤傾斜"
+    assert j_v1["series_title"] == "天使不會等待天秤傾斜 천사는 천칭이 기울길 기다리지 않는다 (1～2卷)"
+    assert j_v1["filename"] == "天使不會等待天秤傾斜 천사는 천칭이 기울길 기다리지 않는다 1권.txt"
+    assert len(llm_calls) == 2
+
+    r_v2 = client.post(
+        "/api/upload",
+        headers=headers,
+        data={
+            "series_id": "s_bi",
+            "series_title": j_v1["series_title"],
+            "translated_zh_title": j_v1["translated_zh_title"],
+            "volume_index": "2",
+            "file": (io.BytesIO("2권 내용".encode("utf-8")), "천사는 천칭이 기울길 기다리지 않는다 2권.txt"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert r_v2.status_code == 200
+    j_v2 = r_v2.get_json()
+    assert j_v2["filename"] == "天使不會等待天秤傾斜 천사는 천칭이 기울길 기다리지 않는다 2권.txt"
+    assert j_v2["title_translation_note"] == "reused"
+    assert len(llm_calls) == 2
+
+    # Cover search helper still isolates original Korean title from bilingual name
+    assert _clean_cover_search_title(j_v1["filename"]) == "천사는 천칭이 기울길 기다리지 않는다"
+
+
+def test_save_epub_project_meta_updates_title_author_cover_on_series(client, tmp_path):
+    import json
+    from epub.epub_builder import inspect_chapters_from_file, rebuild_epub_chapters
+
+    db.upsert_user("uid-epub-a", "epuba@example.com", "EPUB User A", "password")
+    headers = {"Authorization": "Bearer token-epub-a"}
+
+    ep1 = tmp_path / "tokki1.epub"
+    ep2 = tmp_path / "tokki2.epub"
+    rebuild_epub_chapters([{"title": "1話", "paragraphs": ["第一卷內容"]}], ep1, title="토끼탕", author="@tokki")
+    rebuild_epub_chapters([{"title": "2話", "paragraphs": ["第二卷內容"]}], ep2, title="토끼탕", author="@tokki")
+
+    p1 = db.create_project("uid-epub-a", "토끼탕 1권.epub", "epub", status="completed", meta={"result_file": str(ep1), "series_id": "s_tokki", "series_title": "토끼탕"})
+    p2 = db.create_project("uid-epub-a", "토끼탕 2권.epub", "epub", status="completed", meta={"result_file": str(ep2), "series_id": "s_tokki", "series_title": "토끼탕"})
+
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc`\x00\x00\x00\x02\x00\x01"
+        b"\xe2!\xbc3\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    resp = client.post(
+        "/api/epub/save-project-meta",
+        headers=headers,
+        data={
+            "project_ids": json.dumps([p1["id"], p2["id"]]),
+            "title": "兔湯 토끼탕",
+            "author": "tokki 新筆名",
+            "cover": (io.BytesIO(png_bytes), "new_cover.png"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert resp.status_code == 200
+    j = resp.get_json()
+    assert j["saved"] is True
+    assert j["saved_count"] == 2
+    assert j["updated_epubs"] == 2
+    assert j["has_cover"] is True
+
+    # Project metadata persisted (series_title, book_title, author, cover_path)
+    u1 = db.get_project(p1["id"], "uid-epub-a")
+    u2 = db.get_project(p2["id"], "uid-epub-a")
+    assert u1["meta"]["series_title"] == "兔湯 토끼탕"
+    assert u2["meta"]["series_title"] == "兔湯 토끼탕"
+    assert u1["meta"]["author"] == "tokki 新筆名"
+    assert Path(u1["meta"]["cover_path"]).exists()
+
+    # Rebuilt EPUBs reflect updated OPF title, author, and PNG cover
+    insp1 = inspect_chapters_from_file(ep1)
+    assert insp1["title"] == "兔湯 토끼탕"
+    assert insp1["author"] == "tokki 新筆名"
+    assert insp1["has_cover"] is True
+    with zipfile.ZipFile(ep1, "r") as z1:
+        assert "OEBPS/Images/cover.png" in z1.namelist()
+
+
 
 
 

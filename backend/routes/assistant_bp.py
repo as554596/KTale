@@ -520,8 +520,10 @@ def assistant_full_review_start():
     output_language = normalize_output_language(data.get('output_language') or 'zh-HK')
     focus = str(data.get('focus') or '').strip()
     issues_filter = data.get('issues') if isinstance(data.get('issues'), list) else None
-    batch_size = int(data.get('batch_size') or 20)
-    concurrency = int(data.get('concurrency') or 4)
+    prev_cfg = (existing_job or {}).get('config') or {}
+    batch_size = int(data.get('batch_size') or prev_cfg.get('batch_size') or 30)
+    concurrency = int(data.get('concurrency') or prev_cfg.get('concurrency') or 4)
+    max_tokens = int(data.get('max_tokens') or prev_cfg.get('max_tokens') or 4096)
     stop_event = threading.Event()
 
     init_snapshot = dict(existing_job) if existing_job else {
@@ -577,6 +579,7 @@ def assistant_full_review_start():
                 issues_filter=issues_filter,
                 batch_size=batch_size,
                 concurrency=concurrency,
+                max_tokens=max_tokens,
                 stop_event=stop_event,
                 on_update=_on_update,
                 existing_job=existing_job,
@@ -783,6 +786,7 @@ def assistant_full_review_recheck(job_id):
     cfg = (snap or {}).get('config') or {}
     output_language = normalize_output_language(data.get('output_language') or cfg.get('output_language') or 'zh-HK')
     concurrency = int(data.get('concurrency') or cfg.get('concurrency') or 4)
+    max_tokens = int(data.get('max_tokens') or cfg.get('max_tokens') or 4096)
 
     updated_suggestions, used_tokens = run_name_recheck(
         user_uid=user_uid,
@@ -795,6 +799,7 @@ def assistant_full_review_recheck(job_id):
         existing_suggestions=(snap or {}).get('suggestions') or [],
         output_language=output_language,
         concurrency=concurrency,
+        max_tokens=max_tokens,
     )
 
     with _FULL_REVIEW_LOCK:

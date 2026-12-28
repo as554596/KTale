@@ -64,12 +64,24 @@ _EXPECTED_KO_CLOSE = {
     "『": "』",
 }
 
-_ZH_QUOTE_CHARS = frozenset("「」『』“”‘’\"'")
+_OPEN_EDGE_QUOTES = frozenset("「『“‘\"'")
+_CLOSE_EDGE_QUOTES = frozenset("」』”’\"'")
+_ZH_QUOTE_CHARS = _OPEN_EDGE_QUOTES | _CLOSE_EDGE_QUOTES
 _TRAILING_AFTER_QUOTE = frozenset(".!?…~。！？")
 
 
 def _normalize_ws(s: str) -> str:
     return re.sub(r"\s+", " ", str(s or "")).strip()
+
+
+def _detect_zh_edge_quotes(zh_text: str) -> Tuple[bool, bool]:
+    """Return (has_open_quote, has_close_quote) near the outer edges of Chinese text."""
+    t = _normalize_ws(zh_text)
+    if not t:
+        return True, True
+    has_open = any(ch in _OPEN_EDGE_QUOTES for ch in t[:2])
+    has_close = any(ch in _CLOSE_EDGE_QUOTES for ch in t[-2:])
+    return has_open, has_close
 
 
 def detect_wrapped_quote(ko_text: str, *, quote_style: str = "traditional") -> Optional[Tuple[str, str]]:
@@ -97,12 +109,42 @@ def detect_wrapped_quote(ko_text: str, *, quote_style: str = "traditional") -> O
 
 def has_zh_quote(zh_text: str) -> bool:
     """Return True if the Chinese paragraph already has opening & closing dialogue quotes at its edges."""
-    t = _normalize_ws(zh_text)
-    if not t:
-        return True
-    has_open = any(ch in _ZH_QUOTE_CHARS for ch in t[:2])
-    has_close = any(ch in _ZH_QUOTE_CHARS for ch in t[-2:])
+    has_open, has_close = _detect_zh_edge_quotes(zh_text)
     return has_open and has_close
+
+
+def _normalize_and_complete_edge_string(text: str, open_q: str, close_q: str) -> str:
+    """Add only the missing opening/closing quote and replace any mismatched half-quote cleanly (never double-wrap)."""
+    s = str(text or "")
+    l_stripped = s.lstrip()
+    l_pad = s[: len(s) - len(l_stripped)]
+    r_stripped = l_stripped.rstrip()
+    r_pad = l_stripped[len(r_stripped):]
+    core = r_stripped
+    if not core:
+        return s
+
+    has_open, has_close = _detect_zh_edge_quotes(core)
+    if has_open and has_close:
+        return s
+
+    if has_open:
+        if core[0] in _OPEN_EDGE_QUOTES and core[0] not in ("「", "『"):
+            core = open_q + core[1:]
+        elif core[0] not in _OPEN_EDGE_QUOTES and len(core) >= 2 and core[1] in _OPEN_EDGE_QUOTES:
+            if core[1] not in ("「", "『"):
+                core = core[0] + open_q + core[2:]
+        return f"{l_pad}{core}{close_q}{r_pad}"
+
+    if has_close:
+        if core[-1] in _CLOSE_EDGE_QUOTES and core[-1] not in ("」", "』"):
+            core = core[:-1] + close_q
+        elif core[-1] not in _CLOSE_EDGE_QUOTES and len(core) >= 2 and core[-2] in _CLOSE_EDGE_QUOTES:
+            if core[-2] not in ("」", "』"):
+                core = core[:-2] + close_q + core[-1]
+        return f"{l_pad}{open_q}{core}{r_pad}"
+
+    return f"{l_pad}{open_q}{core}{close_q}{r_pad}"
 
 
 def restore_pair_dialogue_quote(
@@ -117,12 +159,10 @@ def restore_pair_dialogue_quote(
     q = detect_wrapped_quote(ko_text, quote_style=quote_style)
     if not q or has_zh_quote(zh_text):
         return zh_text, None
-    s = str(zh_text)
-    l_stripped = s.lstrip()
-    l_pad = s[: len(s) - len(l_stripped)]
-    r_stripped = l_stripped.rstrip()
-    r_pad = l_stripped[len(r_stripped):]
-    return f"{l_pad}{q[0]}{r_stripped}{q[1]}{r_pad}", q
+    new_text = _normalize_and_complete_edge_string(str(zh_text), q[0], q[1])
+    if new_text == zh_text:
+        return zh_text, None
+    return new_text, q
 
 
 def _is_leaf_block(tag) -> bool:
@@ -220,7 +260,7 @@ def _extract_txt_paragraphs(path: Path) -> List[str]:
 
 
 def _add_quotes_to_tag(tag, open_q: str, close_q: str) -> bool:
-    """Insert open_q / close_q into the first and last visible text nodes, leaving all HTML/CSS intact."""
+    """Insert missing open_q / close_q into edge text nodes, replacing mismatched half-quotes and preserving HTML/CSS."""
     text_nodes = [
         n for n in tag.descendants
         if isinstance(n, NavigableString) and not _should_skip_navigable_string(n) and str(n).strip()
@@ -228,13 +268,20 @@ def _add_quotes_to_tag(tag, open_q: str, close_q: str) -> bool:
     if not text_nodes:
         return False
 
+    full_text = _normalize_ws(tag.get_text(" ", strip=True))
+    has_open, has_close = _detect_zh_edge_quotes(full_text)
+    if has_open and has_close:
+        return False
+
     first_node = text_nodes[0]
     first_str = str(first_node)
     l_stripped = first_str.lstrip()
     l_pad = first_str[: len(first_str) - len(l_stripped)]
-    first_node.replace_with(NavigableString(l_pad + open_q + l_stripped))
+    if not has_open:
+        first_node.replace_with(NavigableString(l_pad + open_q + l_stripped))
+    elif l_stripped and l_stripped[0] in _OPEN_EDGE_QUOTES and l_stripped[0] not in ("「", "『"):
+        first_node.replace_with(NavigableString(l_pad + open_q + l_stripped[1:]))
 
-    # Re-read last text node cleanly (first and last may be the exact same node)
     updated_nodes = [
         n for n in tag.descendants
         if isinstance(n, NavigableString) and not _should_skip_navigable_string(n) and str(n).strip()
@@ -243,57 +290,178 @@ def _add_quotes_to_tag(tag, open_q: str, close_q: str) -> bool:
     last_str = str(last_node)
     r_stripped = last_str.rstrip()
     r_pad = last_str[len(r_stripped):]
-    last_node.replace_with(NavigableString(r_stripped + close_q + r_pad))
+    if not has_close:
+        last_node.replace_with(NavigableString(r_stripped + close_q + r_pad))
+    elif r_stripped and r_stripped[-1] in _CLOSE_EDGE_QUOTES and r_stripped[-1] not in ("」", "』"):
+        last_node.replace_with(NavigableString(r_stripped[:-1] + close_q + r_pad))
     return True
+
+
+def _clean_content_len(s: str) -> int:
+    return len(re.sub(r"[\s\"'“”‘’「」『』.,!?;:。，！？；：…~—\-()（）\[\]【】]", "", str(s or "")))
+
+
+def _is_plausible_ko_zh_pair(ko_text: str, zh_text: str) -> bool:
+    """Reject misaligned narrative-vs-dialogue matches based on Korean/Chinese length consistency."""
+    ko_len = _clean_content_len(ko_text)
+    zh_len = _clean_content_len(zh_text)
+    if ko_len == 0 or zh_len == 0:
+        return False
+    if ko_len <= 6 and zh_len <= 10:
+        return True
+    ratio = zh_len / max(ko_len, 1)
+    return 0.30 <= ratio <= 1.85
+
+
+def _align_ko_to_zh_indices(
+    ko_paras: Sequence[str],
+    zh_paras: Sequence[str],
+) -> List[Optional[int]]:
+    """
+    Align each Chinese paragraph j -> matched Korean paragraph index i (or None) using
+    banded dynamic programming over paragraph lengths, quote anchors, and terminal punctuation.
+    """
+    n = len(ko_paras)
+    m = len(zh_paras)
+    if n == 0 or m == 0:
+        return [None] * m
+    if n == m:
+        return list(range(n))
+
+    ko_lens = [max(_clean_content_len(p), 1) for p in ko_paras]
+    zh_lens = [max(_clean_content_len(p), 1) for p in zh_paras]
+    ko_quotes = [detect_wrapped_quote(p) is not None for p in ko_paras]
+    zh_quotes = [
+        any(bool(x) for x in _detect_zh_edge_quotes(p)) and (
+            _normalize_ws(p)[:1] in _OPEN_EDGE_QUOTES or _normalize_ws(p)[-1:] in _CLOSE_EDGE_QUOTES
+        )
+        for p in zh_paras
+    ]
+
+    def _end_sig(s: str) -> str:
+        t = re.sub(r"[\"'”’」』\s]+$", "", _normalize_ws(s))
+        if not t:
+            return ""
+        ch = t[-1]
+        if ch in "?？":
+            return "?"
+        if ch in "!！":
+            return "!"
+        if ch in "…~":
+            return "…"
+        return "."
+
+    ko_ends = [_end_sig(p) for p in ko_paras]
+    zh_ends = [_end_sig(p) for p in zh_paras]
+
+    band = max(14, abs(n - m) + 10)
+    scale = n / max(m, 1)
+    inf = 1e9
+    skip_cost = 0.55
+
+    prev_dp: Dict[int, float] = {0: 0.0}
+    back_match: Dict[Tuple[int, int], int] = {}
+
+    for j in range(m + 1):
+        center = int(round(j * scale))
+        lo = max(0, center - band)
+        hi = min(n, center + band)
+        cur_dp: Dict[int, float] = {}
+
+        if j == 0:
+            cur_dp[0] = 0.0
+            for i in range(1, hi + 1):
+                cur_dp[i] = i * skip_cost
+                back_match[(0, i)] = 2
+            prev_dp = cur_dp
+            continue
+
+        zj_len = zh_lens[j - 1]
+        zj_q = zh_quotes[j - 1]
+        zj_e = zh_ends[j - 1]
+
+        for i in range(lo, hi + 1):
+            best = inf
+            op = 0
+            c_skip_zh = prev_dp.get(i, inf) + skip_cost
+            if c_skip_zh < best:
+                best = c_skip_zh
+                op = 3
+            if i > 0 and (i - 1) in prev_dp:
+                exp_zh = ko_lens[i - 1] * 0.85
+                len_err = abs(zj_len - exp_zh) / max(zj_len, exp_zh, 6.0)
+                cost = len_err
+                if ko_quotes[i - 1] and zj_q:
+                    cost -= 0.45
+                elif ko_quotes[i - 1] != zj_q:
+                    cost += 0.25
+                if ko_ends[i - 1] and ko_ends[i - 1] == zj_e and ko_ends[i - 1] in ("?", "!", "…"):
+                    cost -= 0.20
+                c_match = prev_dp[i - 1] + cost
+                if c_match < best:
+                    best = c_match
+                    op = 1
+            if i > lo and (i - 1) in cur_dp:
+                c_skip_ko = cur_dp[i - 1] + skip_cost
+                if c_skip_ko < best:
+                    best = c_skip_ko
+                    op = 2
+
+            if op:
+                cur_dp[i] = best
+                back_match[(j, i)] = op
+        prev_dp = cur_dp
+
+    end_i = n if n in prev_dp else min(prev_dp.keys(), key=lambda k: prev_dp[k] + abs(n - k) * skip_cost)
+    aligned: List[Optional[int]] = [None] * m
+    j_cur, i_cur = m, end_i
+    while j_cur > 0 or i_cur > 0:
+        op = back_match.get((j_cur, i_cur))
+        if op == 1 and j_cur > 0 and i_cur > 0:
+            aligned[j_cur - 1] = i_cur - 1
+            j_cur -= 1
+            i_cur -= 1
+        elif op == 2 and i_cur > 0:
+            i_cur -= 1
+        elif op == 3 and j_cur > 0:
+            j_cur -= 1
+        else:
+            break
+    return aligned
 
 
 def _pick_aligned_ko_quote(
     ko_paras: Sequence[str],
     zh_idx: int,
-    zh_total: int,
     zh_text: str,
     *,
     quote_style: str,
-    zh_has_heading_offset: bool = False,
+    aligned_ko_indices: Optional[Sequence[Optional[int]]] = None,
 ) -> Optional[Tuple[str, str]]:
     """
-    Match `zh_idx` against `ko_paras` with exact 1-to-1 preference when paragraph counts match,
-    falling back to a small proportional +/-2 window only when counts diverge.
+    Resolve the paired Korean paragraph for `zh_idx` via sequence alignment and apply
+    length sanity checks before returning missing quote pairs.
     """
-    if not ko_paras:
+    if not ko_paras or zh_idx < 0:
         return None
-    if len(ko_paras) == zh_total and not zh_has_heading_offset:
-        return detect_wrapped_quote(ko_paras[zh_idx], quote_style=quote_style)
-
-    # Approximate proportional center + look in [-2..+2] window favoring quoted matches
-    if zh_total > 0 and len(ko_paras) != zh_total:
-        center = int(round(zh_idx * (len(ko_paras) / max(zh_total, 1))))
+    if aligned_ko_indices is not None:
+        if zh_idx >= len(aligned_ko_indices):
+            return None
+        ko_i = aligned_ko_indices[zh_idx]
+        if ko_i is None or not (0 <= ko_i < len(ko_paras)):
+            return None
     else:
-        center = zh_idx
-    center = max(0, min(len(ko_paras) - 1, center))
+        if zh_idx >= len(ko_paras):
+            return None
+        ko_i = zh_idx
 
-    q_exact = detect_wrapped_quote(ko_paras[center], quote_style=quote_style)
-    if q_exact:
-        return q_exact
-
-    # Only probe +/-2 when paragraph counts differ slightly
-    if abs(len(ko_paras) - zh_total) <= max(3, int(len(ko_paras) * 0.08)):
-        zh_len = max(len(_normalize_ws(zh_text)), 1)
-        best_q = None
-        best_dist = 99
-        for delta in (-1, 1, -2, 2):
-            cand_i = center + delta
-            if 0 <= cand_i < len(ko_paras):
-                q = detect_wrapped_quote(ko_paras[cand_i], quote_style=quote_style)
-                if not q:
-                    continue
-                ko_len = max(len(_normalize_ws(ko_paras[cand_i])), 1)
-                ratio = zh_len / ko_len
-                if 0.25 <= ratio <= 2.2 and abs(delta) < best_dist:
-                    best_dist = abs(delta)
-                    best_q = q
-        return best_q
-    return None
+    ko_candidate = ko_paras[ko_i]
+    q = detect_wrapped_quote(ko_candidate, quote_style=quote_style)
+    if not q:
+        return None
+    if not _is_plausible_ko_zh_pair(ko_candidate, zh_text):
+        return None
+    return q
 
 
 def restore_quotes_between_files(
@@ -328,7 +496,8 @@ def restore_quotes_between_files(
         raw_text, encoding, has_bom = _read_text_preserving_encoding(str(zh_p))
         raw_lines = raw_text.splitlines()
         non_empty_idx = [i for i, line in enumerate(raw_lines) if line.strip()]
-        zh_total = len(non_empty_idx)
+        zh_lines_list = [raw_lines[li] for li in non_empty_idx]
+        aligned_ko = _align_ko_to_zh_indices(ko_flat, zh_lines_list)
         fixed = 0
 
         for p_idx, line_idx in enumerate(non_empty_idx):
@@ -338,18 +507,15 @@ def restore_quotes_between_files(
             q = _pick_aligned_ko_quote(
                 ko_flat,
                 p_idx,
-                zh_total,
                 orig_line,
                 quote_style=quote_style,
+                aligned_ko_indices=aligned_ko,
             )
             if not q:
                 continue
-            s = orig_line
-            l_pad = s[: len(s) - len(s.lstrip())]
-            r_stripped = s.lstrip().rstrip()
-            r_pad = s[len(l_pad) + len(r_stripped):]
-            new_line = f"{l_pad}{q[0]}{r_stripped}{q[1]}{r_pad}"
+            new_line = _normalize_and_complete_edge_string(orig_line, q[0], q[1])
             if new_line != orig_line:
+                r_stripped = orig_line.strip()
                 raw_lines[line_idx] = new_line
                 fixed += 1
                 if len(occurrences) < max_occurrences:
@@ -363,7 +529,7 @@ def restore_quotes_between_files(
                             before_context="",
                             match_text=r_stripped[:60],
                             after_context="",
-                            replacement_text=f"{q[0]}{r_stripped[:60]}{q[1]}",
+                            replacement_text=new_line.strip()[:64],
                             file_name=fname,
                             location=f"第 {p_idx + 1} 段",
                         )
@@ -415,21 +581,29 @@ def restore_quotes_between_files(
             zh_chapter_paras.append(texts)
             parsed_chapters[member] = (prefix_header, soup, tags)
 
+        ko_nonempty = [ch for ch in ko_chapters if ch]
+        zh_nonempty_indices = [i for i, ch in enumerate(zh_chapter_paras) if ch]
         use_chapter_alignment = (
             ko_is_epub
-            and len(ko_chapters) == len(spine_files)
-            and len(spine_files) > 0
+            and len(ko_nonempty) == len(zh_nonempty_indices)
+            and len(zh_nonempty_indices) > 0
+        )
+        zh_to_ko_chapter = (
+            {zh_i: ko_nonempty[k_i] for k_i, zh_i in enumerate(zh_nonempty_indices)}
+            if use_chapter_alignment
+            else {}
         )
 
-        global_zh_total = sum(len(x) for x in zh_chapter_paras)
+        zh_flat_texts = [t for ch in zh_chapter_paras for t in ch]
+        flat_aligned = None if use_chapter_alignment else _align_ko_to_zh_indices(ko_flat, zh_flat_texts)
         global_idx = 0
 
         for ch_idx, member in enumerate(spine_files):
             prefix_header, soup, tags = parsed_chapters[member]
             texts = zh_chapter_paras[ch_idx]
             ch_modified = False
-            ko_pool = ko_chapters[ch_idx] if use_chapter_alignment else ko_flat
-            pool_total = len(texts) if use_chapter_alignment else global_zh_total
+            ko_pool = zh_to_ko_chapter.get(ch_idx, []) if use_chapter_alignment else ko_flat
+            ch_aligned = _align_ko_to_zh_indices(ko_pool, texts) if use_chapter_alignment else flat_aligned
 
             for local_i, (tag, zh_text) in enumerate(zip(tags, texts)):
                 lookup_i = local_i if use_chapter_alignment else global_idx
@@ -439,9 +613,9 @@ def restore_quotes_between_files(
                 q = _pick_aligned_ko_quote(
                     ko_pool,
                     lookup_i,
-                    pool_total,
                     zh_text,
                     quote_style=quote_style,
+                    aligned_ko_indices=ch_aligned,
                 )
                 if not q:
                     continue
@@ -450,6 +624,7 @@ def restore_quotes_between_files(
                     ch_modified = True
                     if len(occurrences) < max_occurrences:
                         snippet = zh_text[:60]
+                        preview_fixed = _normalize_and_complete_edge_string(snippet, q[0], q[1])
                         occurrences.append(
                             ReplacementOccurrence(
                                 rule_index=0,
@@ -460,7 +635,7 @@ def restore_quotes_between_files(
                                 before_context="",
                                 match_text=snippet,
                                 after_context="",
-                                replacement_text=f"{q[0]}{snippet}{q[1]}",
+                                replacement_text=preview_fixed,
                                 file_name=fname,
                                 location=member,
                             )
