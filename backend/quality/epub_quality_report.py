@@ -45,14 +45,75 @@ _KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
 # Lookarounds on ASCII letters avoid failing at CJK-ASCII boundaries (since CJK chars match \w in Python 3)
 _ENGLISH_WORD_RE = re.compile(r"(?<![A-Za-z])[A-Za-z]{2,}(?![A-Za-z])")
 _URL_OR_TAG_RE = re.compile(r"https?://\S+|www\.\S+|\S+@\S+\.\S+|<[^>]+>", re.I)
+_ISBN_OR_ISSN_RE = re.compile(r"\b(?:ISBN(?:-1[03])?|ISSN|DOI)\s*[:：]?\s*[0-9Xx\-./]{6,}", re.I)
+_PHONE_CODE_RE = re.compile(r"(?<!\d)(?:\+?\d{1,4}[\s-]?)?(?:\(?\d{2,4}\)?[\s-])\d{3,4}[\s-]\d{3,4}(?!\d)")
+_WHITELIST_WHOLE_ISBN_RE = re.compile(r"^(?:ISBN(?:-1[03])?|ISSN|DOI)\s*[:：]?\s*[0-9Xx\-\s./]{5,}$", re.I)
+_WHITELIST_WHOLE_URL_EMAIL_RE = re.compile(r"^(?:https?://\S+|www\.\S+|\S+@\S+\.\S+|@[A-Za-z0-9_.-]{2,})$", re.I)
+_WHITELIST_WHOLE_PHONE_OR_CODE_RE = re.compile(r"^[\d\s\-+().:/#*]{4,}$")
+_WHITELIST_ALLCAPS_ABBR_RE = re.compile(r"^(?=.*[A-Z])[A-Z0-9&/+._-]{1,8}$")
+_HANGUL_JAMO_LAUGH_RE = re.compile(r"^[ㅋㅎㅠㅜㅗㅛ\s!?.~…^]+$")
+_HANGUL_SHORT_ONOMATOPOEIA_SET = frozenset({
+    "아", "어", "음", "흠", "헉", "앗", "악", "으악", "와", "오", "야", "헤", "히",
+    "훗", "풋", "쓱", "톡", "툭", "쿵", "쾅", "쨍", "짝짝", "두근두근", "후", "휴",
+    "에이", "어머", "아이고", "이크", "켁", "콜록", "훌쩍",
+})
 _ALLOWED_EN_ACRONYMS = frozenset({
-    "AI", "OK", "VIP", "MVP", "NPC", "BGM", "CCTV", "SNS", "CEO", "CFO", "CTO", "COO",
-    "DNA", "GPS", "PC", "TV", "ID", "IQ", "EQ", "HP", "MP", "SP", "XP", "LP", "CD",
-    "DVD", "USB", "PDF", "APP", "MC", "PD", "DJ", "MV", "CF", "CG", "OST", "PK", "VS",
-    "KO", "RPG", "MMO", "FPS", "DIY", "ATM", "ICU", "ER", "FBI", "CIA", "UN", "EU",
-    "US", "UK", "IT", "HR", "PR", "UI", "UX", "AR", "VR", "LED", "FAQ",
+    "AI", "OK", "VIP", "MVP", "NPC", "BGM", "CCTV", "SNS", "SMS", "CEO", "CFO", "CTO", "COO",
+    "DNA", "GPS", "PC", "TV", "ID", "IP", "IQ", "EQ", "HP", "MP", "SP", "XP", "LP", "CD",
+    "DVD", "USB", "PDF", "EPUB", "TXT", "ISBN", "ISSN", "TEL", "FAX", "URL", "QR", "HTML",
+    "CSS", "XML", "JSON", "HTTP", "HTTPS", "APP", "MC", "PD", "DJ", "MV", "CF", "CM", "CG",
+    "OST", "PK", "VS", "KO", "NO", "NG", "OP", "ED", "SS", "SR", "SSR", "UR", "EX", "BL",
+    "GL", "BG", "SM", "SF", "RPG", "MMO", "FPS", "DIY", "ATM", "ICU", "ER", "FBI", "CIA",
+    "UN", "EU", "US", "UK", "IT", "HR", "PR", "UI", "UX", "AR", "VR", "LED", "FAQ", "ASAP",
+    "FYI", "PV",
 })
 _ALLOWED_EN_UNITS = frozenset({"cm", "mm", "km", "kg", "mg", "ml", "dl", "gb", "mb", "kb", "tb", "hz"})
+
+
+def _is_whitelisted_nontranslatable(src: str, tgt: str) -> bool:
+    """Return True when source/target is purely a non-translatable identifier, URL, phone, or uppercase abbreviation."""
+    s = (src or "").strip()
+    t = (tgt or "").strip()
+    if not s and not t:
+        return True
+    check = t or s
+    if (
+        _WHITELIST_WHOLE_ISBN_RE.match(check)
+        or _WHITELIST_WHOLE_URL_EMAIL_RE.match(check)
+        or _WHITELIST_WHOLE_PHONE_OR_CODE_RE.match(check)
+    ):
+        return True
+    if _WHITELIST_ALLCAPS_ABBR_RE.match(s) and (t == s or _WHITELIST_ALLCAPS_ABBR_RE.match(t)):
+        return True
+    if s.upper() in _ALLOWED_EN_ACRONYMS and t.upper() == s.upper():
+        return True
+    return False
+
+
+def _detect_suspected_false_positive(src: str, tgt: str, source_lang: str = "ko") -> str:
+    """Classify isolated jamo laughs, short onomatopoeia, or short non-English-book ASCII labels as suspected false positives."""
+    s = (src or "").strip()
+    t = (tgt or "").strip()
+    if not s or s != t:
+        return ""
+    if _HANGUL_JAMO_LAUGH_RE.match(s):
+        return "疑似誤判（韓文擬聲／顏文字）"
+    core = re.sub(r"[!?.~…\s]+", "", s)
+    if core in _HANGUL_SHORT_ONOMATOPOEIA_SET:
+        return "疑似誤判（短擬聲／感嘆詞）"
+    # Repeating identical Hangul syllable onomatopoeia (e.g. 아아아, 하하하, 후후)
+    if 2 <= len(core) <= 6 and _HANGUL_CHAR_RE.search(core) and len(set(core)) <= 2:
+        return "疑似誤判（擬聲詞或語氣重複）"
+    # Short non-sentence ASCII label/heading (e.g. "Chapter 1", "Prologue", "Side Story") in non-English source books
+    if (
+        (source_lang or "").lower()[:2] != "en"
+        and not _HANGUL_KANA_RE.search(s)
+        and not s.endswith((".", "!", "?"))
+        and len(s.split()) <= 3
+        and re.fullmatch(r"[A-Za-z0-9\s:_&/+#-]{2,28}", s)
+    ):
+        return "疑似誤判（英文專名或章節標記）"
+    return ""
 
 
 def _extract_glossary_en_tokens(glossary) -> set:
@@ -132,11 +193,11 @@ def detect_unexpected_english(src: str, tgt: str, glossary=None, source_lang: st
     if not src_str or not tgt_str or src_str == tgt_str:
         return []
 
-    src_clean = _URL_OR_TAG_RE.sub(" ", _PLACEHOLDER_RE.sub(" ", src_str))
+    src_clean = _PHONE_CODE_RE.sub(" ", _ISBN_OR_ISSN_RE.sub(" ", _URL_OR_TAG_RE.sub(" ", _PLACEHOLDER_RE.sub(" ", src_str))))
     if _ENGLISH_WORD_RE.search(src_clean):
         return []
 
-    tgt_clean = _URL_OR_TAG_RE.sub(" ", _PLACEHOLDER_RE.sub(" ", tgt_str))
+    tgt_clean = _PHONE_CODE_RE.sub(" ", _ISBN_OR_ISSN_RE.sub(" ", _URL_OR_TAG_RE.sub(" ", _PLACEHOLDER_RE.sub(" ", tgt_str))))
     candidates = _ENGLISH_WORD_RE.findall(tgt_clean)
     if not candidates:
         return []
@@ -144,7 +205,7 @@ def detect_unexpected_english(src: str, tgt: str, glossary=None, source_lang: st
     glossary_tokens = _extract_glossary_en_tokens(glossary)
     bad = []
     for tok in candidates:
-        if tok in _ALLOWED_EN_ACRONYMS:
+        if tok in _ALLOWED_EN_ACRONYMS or re.fullmatch(r"[A-Z]{2,5}", tok):
             continue
         if tok.lower() in _ALLOWED_EN_UNITS or tok.lower() in glossary_tokens:
             continue
@@ -252,32 +313,50 @@ def evaluate_translation_quality(
         if msg not in issues:
             issues.append(msg)
 
+    # 0. Strict whitelist (ISBN/URL/Email/Phone/Code/Short ALL-CAPS abbreviations)
+    if _is_whitelisted_nontranslatable(src, tgt):
+        return {
+            "confidence": 1.0,
+            "confidence_score": 100,
+            "issue_types": [],
+            "issues": [],
+            "is_valid": True,
+            "glossary_person": False,
+        }
+
     # 1. Empty check
     is_empty = len_src >= 2 and len_tgt == 0
     if is_empty:
         _add("empty", "譯文空白")
         score = 0
 
-    # 2. Untranslated / source residue check
+    # 2. Untranslated / source residue check (with suspected-false-positive separation)
     is_untranslated = False
+    is_suspected_fp = False
     if not is_empty and len_tgt > 0 and _SOURCE_SCRIPT_RE.search(clean_src):
-        has_cjk_src_script = bool(_HANGUL_KANA_RE.search(clean_src))
-        if clean_tgt == clean_src and (has_cjk_src_script or src_lang in ("ko", "ja") or len_src >= 4):
-            _add("untranslated", "原文未翻譯（與原文相同）")
-            score = 0
-            is_untranslated = True
+        suspect_reason = _detect_suspected_false_positive(src, tgt, source_lang=src_lang)
+        if suspect_reason:
+            _add("false_positive_suspect", suspect_reason)
+            score = min(score, 85)
+            is_suspected_fp = True
         else:
-            rem_chars = len(_HANGUL_KANA_RE.findall(clean_tgt))
-            rem_ratio = rem_chars / len_tgt
-            if rem_ratio >= 0.20:
-                pct = int(round(rem_ratio * 100))
-                _add("untranslated", f"原文未翻譯（殘留比例 {pct}%）")
-                score = min(score, 0 if rem_ratio >= 0.80 else 10)
+            has_cjk_src_script = bool(_HANGUL_KANA_RE.search(clean_src))
+            if clean_tgt == clean_src and (has_cjk_src_script or src_lang in ("ko", "ja") or len_src >= 4):
+                _add("untranslated", "原文未翻譯（與原文相同）")
+                score = 0
                 is_untranslated = True
+            else:
+                rem_chars = len(_HANGUL_KANA_RE.findall(clean_tgt))
+                rem_ratio = rem_chars / len_tgt
+                if rem_ratio >= 0.20:
+                    pct = int(round(rem_ratio * 100))
+                    _add("untranslated", f"原文未翻譯（殘留比例 {pct}%）")
+                    score = min(score, 0 if rem_ratio >= 0.80 else 10)
+                    is_untranslated = True
 
     # 2b. Single stray Hangul character leak in Chinese target output
     target_is_zh = (target_lang or "zh").lower().startswith("zh")
-    if target_is_zh and not is_empty and not is_untranslated and len_tgt > 0:
+    if target_is_zh and not is_empty and not is_untranslated and not is_suspected_fp and len_tgt > 0:
         stray_hangul = _HANGUL_CHAR_RE.findall(tgt)
         if stray_hangul:
             unique_chars = "".join(dict.fromkeys(stray_hangul))
@@ -285,7 +364,7 @@ def evaluate_translation_quality(
             score = min(score - 30, 65)
 
     # 3. Length-ratio, truncation, line-break drift, and punctuation checks
-    if not is_empty and not is_untranslated and len_src >= 20 and src_lang in ("ko", "ja"):
+    if not is_empty and not is_untranslated and not is_suspected_fp and len_src >= 20 and src_lang in ("ko", "ja"):
         ratio = len_tgt / len_src
         if ratio < 0.32:
             _add("truncated", f"疑似嚴重漏翻或截斷（長度比 {ratio:.2f}）")
@@ -294,7 +373,7 @@ def evaluate_translation_quality(
             _add("over_expanded", f"譯文異常膨脹（長度比 {ratio:.2f}）")
             score -= 25
 
-    if not is_empty and not is_untranslated:
+    if not is_empty and not is_untranslated and not is_suspected_fp:
         trunc_reason = _detect_truncation_reason(src, tgt)
         if trunc_reason and "truncated" not in issue_types:
             _add("truncated", trunc_reason)
@@ -323,11 +402,11 @@ def evaluate_translation_quality(
     )
     if unexpected_en:
         anomaly_reasons.append(f"未預期英文外洩：{', '.join(unexpected_en[:4])}")
-    elif target_is_zh and src_lang != "en" and not is_empty and not is_untranslated:
+    elif target_is_zh and src_lang != "en" and not is_empty and not is_untranslated and not is_suspected_fp:
         func_leak = _detect_english_function_leak(src, tgt, glossary=glossary)
         if func_leak:
             anomaly_reasons.append(f"未預期英文功能詞外洩：{', '.join(func_leak[:4])}")
-    if target_is_zh and not is_empty and not is_untranslated and len_tgt >= 20:
+    if target_is_zh and not is_empty and not is_untranslated and not is_suspected_fp and len_tgt >= 20:
         latin_chars = len(re.findall(r"[A-Za-z]", clean_tgt))
         cjk_chars = len(_CJK_IDEOGRAPH_RE.findall(clean_tgt))
         if (latin_chars / max(len_tgt, 1)) >= 0.40 and (cjk_chars / max(len_tgt, 1)) < 0.10:
@@ -387,12 +466,13 @@ def evaluate_translation_quality(
 
     score_int = max(0, min(100, int(round(score))))
     confidence = round(score_int / 100.0, 2)
+    genuine_types = [t for t in issue_types if t != "false_positive_suspect"]
     return {
         "confidence": confidence,
         "confidence_score": score_int,
         "issue_types": issue_types,
         "issues": issues,
-        "is_valid": len(issue_types) == 0 and score_int >= 80,
+        "is_valid": len(genuine_types) == 0 and score_int >= 80,
         "glossary_person": has_person_glossary,
     }
 
@@ -411,13 +491,14 @@ def normalize_hangul_leak_tags(item: Dict) -> None:
 
 
 def compute_report_summary_and_chapters(items: List[Dict]) -> Tuple[Dict, List[Dict], List[str]]:
-    """Compute summary counts (excluding dismissed items), sorted problem list, and sorted unique chapters."""
+    """Compute summary counts (excluding dismissed and suspected false positives), sorted problem list, and sorted unique chapters."""
     problems: List[Dict] = []
     missed_count = 0
     hangul_leak_count = 0
     anomaly_count = 0
     glossary_count = 0
     glossary_person_count = 0
+    suspected_fp_count = 0
     dismissed_count = 0
     chapter_set = set()
 
@@ -443,6 +524,14 @@ def compute_report_summary_and_chapters(items: List[Dict]) -> Tuple[Dict, List[D
         issues = list(item.get("issues") or [])
         src_text = item.get("source_text") if item.get("source_text") is not None else item.get("original", "")
         dst_text = item.get("translated_text") if item.get("translated_text") is not None else item.get("text", "")
+
+        only_suspected_fp = (
+            "false_positive_suspect" in issue_types
+            and all(t == "false_positive_suspect" for t in issue_types)
+        )
+        if only_suspected_fp:
+            suspected_fp_count += 1
+            continue
 
         if issues or conf < 0.80:
             problems.append({
@@ -479,6 +568,7 @@ def compute_report_summary_and_chapters(items: List[Dict]) -> Tuple[Dict, List[D
         "anomaly_count": anomaly_count,
         "glossary_count": glossary_count,
         "glossary_person_count": glossary_person_count,
+        "suspected_false_positive_count": suspected_fp_count,
         "dismissed_count": dismissed_count,
         "low_quality_count": problem_count,
         "high_quality_count": total - problem_count,

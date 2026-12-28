@@ -71,7 +71,8 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
                              target_lang="zh-HK",
                              output_language=None,
                              context_lines=2,
-                             max_batch_chars=1800):
+                             max_batch_chars=1800,
+                             post_replace_config=None):
     """
     Translate an EPUB file in a streaming fashion using high-concurrency async pooled HTTP I/O,
     with fixed system / dynamic user messages for Context Caching, adaptive char batching,
@@ -98,6 +99,9 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
             raise Exception("EPUB 中沒有找到可翻譯的文本")
 
         norm_lang = normalize_output_language(output_language or target_lang or "zh-HK")
+        if post_replace_config is None and user_uid:
+            from language.traditional_converter import resolve_post_replace_config
+            post_replace_config = resolve_post_replace_config(user_uid=user_uid)
         glossary_dict = {}
         glossary_notes = {}
         sibling_notes = {}
@@ -314,6 +318,7 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
                         context_texts=ctx_texts,
                         glossary_notes=glossary_notes,
                         sibling_notes=sibling_notes,
+                        post_replace_config=post_replace_config,
                     )
                     if should_stop and should_stop() and batch_err == '已手動停止':
                         return
@@ -680,6 +685,7 @@ async def _translate_batch_async_with_status(
     context_texts=None,
     glossary_notes=None,
     sibling_notes=None,
+    post_replace_config=None,
 ):
     if not texts:
         return [], None, 0
@@ -712,8 +718,16 @@ async def _translate_batch_async_with_status(
             if not content or not str(content).strip():
                 raise ValueError('模型回傳空白內容')
             parsed = _parse_batch_response(content, texts)
-            if normalize_output_language(output_language or "zh-HK") != "simplified":
-                parsed = [apply_default_traditional_rules(t, target_lang=output_language) for t in parsed]
+            if post_replace_config is not None or normalize_output_language(output_language or "zh-HK") != "simplified" or any(texts):
+                parsed = [
+                    apply_default_traditional_rules(
+                        tgt_t,
+                        target_lang=output_language,
+                        post_replace_config=post_replace_config,
+                        source_text=src_t,
+                    )
+                    for src_t, tgt_t in zip(texts, parsed)
+                ]
             return parsed, None, retried_count
         except Exception as e:
             last_exc = e
@@ -736,6 +750,7 @@ async def _translate_batch_async_with_status(
             custom_prompt=custom_prompt, should_stop=should_stop,
             output_language=output_language, context_texts=context_texts,
             glossary_notes=glossary_notes, sibling_notes=sibling_notes,
+            post_replace_config=post_replace_config,
         )
         right_ctx = texts[max(0, mid - 2):mid] if context_texts else None
         right_res, right_err, right_ret = await _translate_batch_async_with_status(
@@ -743,6 +758,7 @@ async def _translate_batch_async_with_status(
             custom_prompt=custom_prompt, should_stop=should_stop,
             output_language=output_language, context_texts=right_ctx,
             glossary_notes=glossary_notes, sibling_notes=sibling_notes,
+            post_replace_config=post_replace_config,
         )
         comb_err = '; '.join(x for x in (left_err, right_err) if x) or None
         return left_res + right_res, comb_err, retried_count + 1 + left_ret + right_ret
@@ -754,6 +770,7 @@ async def _translate_batch_async_with_status(
             custom_prompt=custom_prompt, should_stop=should_stop,
             output_language=output_language, context_texts=None,
             glossary_notes=glossary_notes, sibling_notes=sibling_notes,
+            post_replace_config=post_replace_config,
         )
         return solo_res, solo_err, retried_count + 1 + solo_ret
 
@@ -779,6 +796,7 @@ def _translate_batch_with_status(
     context_texts=None,
     glossary_notes=None,
     sibling_notes=None,
+    post_replace_config=None,
 ):
     """
     Translate a batch of text with exponential backoff + jitter and recursive halving on alignment mismatch.
@@ -814,8 +832,16 @@ def _translate_batch_with_status(
             if not content or not str(content).strip():
                 raise ValueError('模型回傳空白內容')
             parsed = _parse_batch_response(content, texts)
-            if normalize_output_language(output_language or "zh-HK") != "simplified":
-                parsed = [apply_default_traditional_rules(t, target_lang=output_language) for t in parsed]
+            if post_replace_config is not None or normalize_output_language(output_language or "zh-HK") != "simplified" or any(texts):
+                parsed = [
+                    apply_default_traditional_rules(
+                        tgt_t,
+                        target_lang=output_language,
+                        post_replace_config=post_replace_config,
+                        source_text=src_t,
+                    )
+                    for src_t, tgt_t in zip(texts, parsed)
+                ]
             return parsed, None, retried_count
         except Exception as e:
             last_exc = e
@@ -836,6 +862,7 @@ def _translate_batch_with_status(
             custom_prompt=custom_prompt, should_stop=should_stop,
             output_language=output_language, context_texts=context_texts,
             glossary_notes=glossary_notes, sibling_notes=sibling_notes,
+            post_replace_config=post_replace_config,
         )
         right_ctx = texts[max(0, mid - 2):mid] if context_texts else None
         right_res, right_err, right_ret = _translate_batch_with_status(
@@ -843,6 +870,7 @@ def _translate_batch_with_status(
             custom_prompt=custom_prompt, should_stop=should_stop,
             output_language=output_language, context_texts=right_ctx,
             glossary_notes=glossary_notes, sibling_notes=sibling_notes,
+            post_replace_config=post_replace_config,
         )
         comb_err = '; '.join(x for x in (left_err, right_err) if x) or None
         return left_res + right_res, comb_err, retried_count + 1 + left_ret + right_ret
@@ -853,6 +881,7 @@ def _translate_batch_with_status(
             custom_prompt=custom_prompt, should_stop=should_stop,
             output_language=output_language, context_texts=None,
             glossary_notes=glossary_notes, sibling_notes=sibling_notes,
+            post_replace_config=post_replace_config,
         )
         return solo_res, solo_err, retried_count + 1 + solo_ret
 

@@ -44,6 +44,7 @@ def _start_translation_job(
     output_language=None,
     resume=False,
     restart=False,
+    post_replace_config=None,
 ):
     """Create/update SQLite project and launch background translation thread."""
     max_workers = clamp_concurrency(max_workers, default=10)
@@ -118,8 +119,12 @@ def _start_translation_job(
             prev_done = prog.get('completed_chunks', 0)
             prev_total = prog.get('total_chunks', 0) or prev_total
 
+    now_iso = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     tasks[task_id] = {
         'stage': 'translate',
+        'step': 'translate',
+        'step_label': '正文翻譯中',
+        'last_activity_at': now_iso,
         'user_uid': user_uid,
         'status': 'running' if resume else 'processing',
         'cancel_event': cancel_event,
@@ -160,6 +165,17 @@ def _start_translation_job(
         try:
             def progress_callback(prog):
                 tasks[task_id]['progress'] = prog
+                tasks[task_id]['last_activity_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+                msg_low = str((prog or {}).get('message') or '')
+                if '質量' in msg_low or '校對' in msg_low or '檢查' in msg_low:
+                    tasks[task_id]['step'] = 'quality_check'
+                    tasks[task_id]['step_label'] = '漏翻與質量檢查'
+                elif '術語' in msg_low:
+                    tasks[task_id]['step'] = 'extract'
+                    tasks[task_id]['step_label'] = '術語提取'
+                else:
+                    tasks[task_id]['step'] = 'translate'
+                    tasks[task_id]['step_label'] = '正文翻譯中'
                 if 'stats' in prog:
                     tasks[task_id]['stats'] = prog['stats']
 
@@ -195,6 +211,8 @@ def _start_translation_job(
                     kwargs['output_language'] = effective_lang
                 if 'ignore_cache' in sig_params:
                     kwargs['ignore_cache'] = bool(restart and not resume)
+                if 'post_replace_config' in sig_params and post_replace_config is not None:
+                    kwargs['post_replace_config'] = post_replace_config
 
                 output_path, stats = translate_txt_smart(
                     file_path,
@@ -231,6 +249,8 @@ def _start_translation_job(
                     kwargs['target_lang'] = effective_lang
                 if 'output_language' in epub_sig:
                     kwargs['output_language'] = effective_lang
+                if 'post_replace_config' in epub_sig and post_replace_config is not None:
+                    kwargs['post_replace_config'] = post_replace_config
                 output_path = translate_epub_streaming(file_path, glossary, api_key, **kwargs)
                 _maybe_generate_epub_report(
                     file_path, output_path, glossary=glossary, stats=tasks[task_id].get('stats'),
@@ -276,6 +296,9 @@ def _start_translation_job(
                 tasks[task_id]['result_file'] = output_path
                 tasks[task_id]['progress'] = prog
                 tasks[task_id]['status'] = 'stopped'
+                tasks[task_id]['step'] = 'stopped'
+                tasks[task_id]['step_label'] = '已手動停止'
+                tasks[task_id]['last_activity_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
                 return
 
             if user_uid:
@@ -362,6 +385,11 @@ def translate():
     )
     target_lang = output_language
     restart = bool(data.get('restart') or data.get('reset'))
+    raw_post_replace = data.get('post_replace_config')
+    post_replace_cfg = None
+    if isinstance(raw_post_replace, dict):
+        from language.traditional_converter import sanitize_post_replace_config
+        post_replace_cfg = sanitize_post_replace_config(raw_post_replace)
 
     if user_uid and db.check_project_ownership(project_id, user_uid) == 'forbidden':
         return jsonify({'status': 'error', 'error': '無權訪問該專案'}), 403
@@ -392,6 +420,7 @@ def translate():
         target_lang=target_lang,
         output_language=output_language,
         restart=restart,
+        post_replace_config=post_replace_cfg,
     )
 
     return jsonify({
@@ -422,6 +451,9 @@ def get_progress(task_id):
             'result': task.get('result'),
             'stats': task.get('stats'),
             'error': task.get('error'),
+            'step': task.get('step') or ('completed' if task.get('status') == 'completed' else 'translate'),
+            'step_label': task.get('step_label') or ('已完成' if task.get('status') == 'completed' else '正文翻譯中'),
+            'last_activity_at': task.get('last_activity_at'),
         })
 
     if not user_uid:
@@ -450,6 +482,9 @@ def get_progress(task_id):
             'result_file': meta.get('result_file'),
             'stats': meta.get('stats'),
             'error': meta.get('error'),
+            'step': 'completed' if project['status'] == 'completed' else project['status'],
+            'step_label': '已完成' if project['status'] == 'completed' else project['status'],
+            'last_activity_at': project.get('updated_at'),
         })
 
     return jsonify({'status': 'error', 'error': '任務不存在'}), 404

@@ -520,31 +520,222 @@ _DEFAULT_TRAD_REGEX_REPLACEMENTS = (
 )
 
 
-def apply_default_traditional_rules(text, target_lang='zh-HK'):
-    """Apply default Traditional Chinese symbol/variant normalization rules to translated text."""
+def _describe_trad_rule(src: str, dst: str, is_regex: bool) -> tuple[str, str]:
+    """Return (group_label, concise_description) for a built-in Traditional rule."""
+    if not is_regex:
+        if any(q in src for q in ('「', '」', '『', '』', '“', '”', '‘', '’', '﹁', '﹂', '﹃', '﹄', '〝', '〞')):
+            return ('繁體引號', f'修正混雜引號「{src}」→「{dst}」')
+        if any(b in src for b in ('《', '》', '〈', '〉', '【', '】', '（', '）')):
+            return ('括號書名號', f'清除或正規化符號「{src}」→「{dst or "刪除"}」')
+        return ('異體字與用詞', f'修正錯混或康熙異體字「{src}」→「{dst}」')
+    if '「' in dst or '『' in dst or '“' in src or '”' in src or '‘' in src or '’' in src or '「' in src or '『' in src:
+        return ('繁體引號', f'引號正規化：{src} → {dst}')
+    if '…' in dst or '—' in dst:
+        return ('省略與破折號', f'省略號／破折號正規化 → {dst}')
+    if '\\1' in dst and len(dst) <= 4:
+        return ('半形標點修正', f'中文字後誤用半形標點 → {dst[-1]}')
+    return ('重複標點清理', f'清理重複標點 → {dst}')
+
+
+def get_default_traditional_rule_specs():
+    """Return editable list of built-in Traditional Chinese post-translation replacement rules."""
+    specs = [
+        {
+            'id': 'builtin_nested_curly',
+            'src': r'“((?:[^“”「」\n]|「[^「」\n]*」)+)”',
+            'dst': r'「\1」',
+            'regex': True,
+            'case_sensitive': True,
+            'enabled': True,
+            'builtin': True,
+            'group': '繁體引號',
+            'description': '保留外層雙引號包裹既有「…」之巢狀對話引號',
+        }
+    ]
+    for idx, (src, dst) in enumerate(_DEFAULT_TRAD_LITERAL_REPLACEMENTS):
+        grp, desc = _describe_trad_rule(src, dst, False)
+        specs.append({
+            'id': f'builtin_lit_{idx}',
+            'src': src,
+            'dst': dst,
+            'regex': False,
+            'case_sensitive': True,
+            'enabled': True,
+            'builtin': True,
+            'group': grp,
+            'description': desc,
+        })
+    for idx, (pat, repl) in enumerate(_DEFAULT_TRAD_REGEX_REPLACEMENTS):
+        src_pat = pat.pattern
+        grp, desc = _describe_trad_rule(src_pat, repl, True)
+        specs.append({
+            'id': f'builtin_re_{idx}',
+            'src': src_pat,
+            'dst': repl,
+            'regex': True,
+            'case_sensitive': True,
+            'enabled': True,
+            'builtin': True,
+            'group': grp,
+            'description': desc,
+        })
+    return specs
+
+
+def sanitize_post_replace_config(raw):
+    """Validate and normalize user-editable post-translation replacement configuration."""
+    if not isinstance(raw, dict):
+        return {
+            'auto_apply_on_translate': True,
+            'auto_punctuation_fix': False,
+            'auto_restore_quotes': True,
+            'punctuation_rule_ids': None,
+            'rules': None,
+        }
+
+    auto_apply = bool(raw.get('auto_apply_on_translate', True))
+    auto_punc = bool(raw.get('auto_punctuation_fix', False))
+    auto_restore_quotes = bool(raw.get('auto_restore_quotes', True))
+
+    punc_ids = raw.get('punctuation_rule_ids')
+    clean_punc_ids = None
+    if isinstance(punc_ids, list):
+        clean_punc_ids = [str(x).strip() for x in punc_ids if str(x or '').strip()]
+
+    raw_rules = raw.get('rules')
+    clean_rules = None
+    if isinstance(raw_rules, list):
+        clean_rules = []
+        for idx, item in enumerate(raw_rules):
+            if not isinstance(item, dict):
+                continue
+            src = str(item.get('src') or '')
+            if not src:
+                continue
+            dst = str(item.get('dst') or '')
+            clean_rules.append({
+                'id': str(item.get('id') or f'rule_{idx}'),
+                'src': src,
+                'dst': dst,
+                'regex': bool(item.get('regex', False)),
+                'case_sensitive': bool(item.get('case_sensitive', True)),
+                'enabled': bool(item.get('enabled', True)),
+                'builtin': bool(item.get('builtin', False)),
+                'group': str(item.get('group') or ('預設繁體符號' if item.get('builtin') else '自訂規則')),
+                'description': str(item.get('description') or ''),
+            })
+
+    return {
+        'auto_apply_on_translate': auto_apply,
+        'auto_punctuation_fix': auto_punc,
+        'auto_restore_quotes': auto_restore_quotes,
+        'punctuation_rule_ids': clean_punc_ids,
+        'rules': clean_rules,
+    }
+
+
+def resolve_post_replace_config(user_uid=None, override=None):
+    """Resolve effective post-replace configuration from explicit override or user DB settings."""
+    if isinstance(override, dict):
+        return sanitize_post_replace_config(override)
+    if user_uid:
+        try:
+            import db
+            settings = db.get_all_settings(user_uid) or {}
+            saved = settings.get('post_replace_config')
+            if isinstance(saved, dict):
+                return sanitize_post_replace_config(saved)
+        except Exception:
+            pass
+    return sanitize_post_replace_config(None)
+
+
+def apply_default_traditional_rules(text, target_lang='zh-HK', post_replace_config=None, source_text=None):
+    """Apply default (or user-customized) Traditional Chinese symbol, quote-restore & post-replace rules."""
     if not text or not isinstance(text, str):
         return text
-    if normalize_output_language(target_lang) == 'simplified':
-        return text
 
-    protected = []
+    is_simplified = normalize_output_language(target_lang) == 'simplified'
+    quote_style = 'simplified' if is_simplified else 'traditional'
+    if post_replace_config is None:
+        out = text
+        if not is_simplified:
+            protected = []
 
-    def _mask(match):
-        token = f'\ue000{len(protected)}\ue001'
-        protected.append(match.group(0))
-        return token
+            def _mask(match):
+                token = f'\ue000{len(protected)}\ue001'
+                protected.append(match.group(0))
+                return token
 
-    out = _DEFAULT_TRAD_PROTECTED_RE.sub(_mask, text)
-    # Resolve outer curly quotes wrapping existing 「...」 before literal 」” cleanup runs
-    out = _re.sub(r'“((?:[^“”「」\n]|「[^「」\n]*」)+)”', r'「\1」', out)
-    for src, dst in _DEFAULT_TRAD_LITERAL_REPLACEMENTS:
-        if src in out:
-            out = out.replace(src, dst)
-    for pat, repl in _DEFAULT_TRAD_REGEX_REPLACEMENTS:
-        out = pat.sub(repl, out)
-    if protected:
-        for idx, orig in enumerate(protected):
-            out = out.replace(f'\ue000{idx}\ue001', orig)
+            out = _DEFAULT_TRAD_PROTECTED_RE.sub(_mask, out)
+            # Resolve outer curly quotes wrapping existing 「...」 before literal 」” cleanup runs
+            out = _re.sub(r'“((?:[^“”「」\n]|「[^「」\n]*」)+)”', r'「\1」', out)
+            for src, dst in _DEFAULT_TRAD_LITERAL_REPLACEMENTS:
+                if src in out:
+                    out = out.replace(src, dst)
+            for pat, repl in _DEFAULT_TRAD_REGEX_REPLACEMENTS:
+                out = pat.sub(repl, out)
+            if protected:
+                for idx, orig in enumerate(protected):
+                    out = out.replace(f'\ue000{idx}\ue001', orig)
+        if source_text:
+            try:
+                from quality.quote_restorer import restore_pair_dialogue_quote
+                out, _ = restore_pair_dialogue_quote(source_text, out, quote_style=quote_style)
+            except Exception:
+                pass
+        return out
+
+    cfg = sanitize_post_replace_config(post_replace_config)
+    auto_apply = cfg.get('auto_apply_on_translate', True)
+    auto_punc = cfg.get('auto_punctuation_fix', False)
+    auto_restore_quotes = cfg.get('auto_restore_quotes', True)
+    custom_rules = cfg.get('rules')
+
+    out = text
+    if auto_apply:
+        if custom_rules is None:
+            if not is_simplified:
+                out = apply_default_traditional_rules(out, target_lang=target_lang, post_replace_config=None)
+        else:
+            active = [
+                r for r in custom_rules
+                if r.get('enabled', True) and r.get('src') and not (is_simplified and r.get('builtin'))
+            ]
+            if active:
+                from quality.batch_replacement import apply_rules, coerce_rules
+
+                protected = []
+
+                def _mask_custom(match):
+                    token = f'\ue000{len(protected)}\ue001'
+                    protected.append(match.group(0))
+                    return token
+
+                masked = _DEFAULT_TRAD_PROTECTED_RE.sub(_mask_custom, out)
+                res = apply_rules(masked, coerce_rules(active), capture_occurrences=False)
+                out = res.text
+                if protected:
+                    for idx, orig in enumerate(protected):
+                        out = out.replace(f'\ue000{idx}\ue001', orig)
+
+    if auto_restore_quotes and source_text:
+        try:
+            from quality.quote_restorer import restore_pair_dialogue_quote
+            out, _ = restore_pair_dialogue_quote(source_text, out, quote_style=quote_style)
+        except Exception:
+            pass
+
+    if auto_punc:
+        try:
+            from quality.punctuation_fixer import fix_chinese_spacing_and_punctuation
+
+            out, _ = fix_chinese_spacing_and_punctuation(
+                out, enabled_rule_ids=cfg.get('punctuation_rule_ids')
+            )
+        except Exception:
+            pass
+
     return out
 
 

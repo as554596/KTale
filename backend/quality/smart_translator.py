@@ -193,7 +193,8 @@ class SmartTranslator:
                  glossary_notes=None,
                  sibling_notes=None,
                  glossary_entries=None,
-                 output_language=None):
+                 output_language=None,
+                 post_replace_config=None):
         """
         Initialize the translator
 
@@ -250,6 +251,7 @@ class SmartTranslator:
         except (TypeError, ValueError):
             self.max_workers = 10
         self.max_batch_chars = max(200, int(max_batch_chars or 1800))
+        self.post_replace_config = post_replace_config
         self._stats_lock = threading.Lock()
 
         # Quality checker
@@ -1099,11 +1101,14 @@ class SmartTranslator:
 
         # Preserve chunk order for matched items ONLY; never positionally shift unmatched lines
         out_items = [parsed_by_idx[p["index"]] for p in chunk if p["index"] in parsed_by_idx]
-        if normalize_output_language(self.output_language or self.target_lang) != "simplified":
+        src_by_idx = {p["index"]: p.get("text", "") for p in chunk}
+        if out_items:
             for item in out_items:
                 item["text"] = apply_default_traditional_rules(
                     item.get("text", ""),
                     target_lang=self.output_language or self.target_lang,
+                    post_replace_config=self.post_replace_config,
+                    source_text=src_by_idx.get(item.get("index")),
                 )
         return out_items
 

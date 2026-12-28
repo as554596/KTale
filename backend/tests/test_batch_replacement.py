@@ -446,3 +446,309 @@ def test_normalize_file_default_traditional_rules_epub_preserves_inline_tags_and
     with zipfile.ZipFile(ko_epub, "r") as zf:
         assert "“안녕하세요”" in zf.read("OEBPS/Text/ch1.xhtml").decode("utf-8")
 
+
+def test_punctuation_fixer_rules_and_epub_preservation(tmp_path):
+    from quality.punctuation_fixer import (
+        fix_chinese_spacing_and_punctuation,
+        fix_file_punctuation,
+        generate_punctuation_html_report,
+        is_main_content,
+        summarize_punctuation_results,
+    )
+
+    assert is_main_content("第 1 章") is False
+    assert is_main_content("版權所有 © 2026 KTale") is False
+    assert is_main_content("今天天氣真好 ，我們出門吧。") is True
+
+    sample = "你好 ！花了 100 元買 三 張票，走 過來坐下 但他沒說話，太陽 和 月亮 天色已晚 回家吧 [[T0]]foo bar[[/T0]] https://ex.com/a b"
+    fixed, changes = fix_chinese_spacing_and_punctuation(sample)
+    assert len(changes) >= 6
+    assert "你好！" in fixed
+    assert "100元" in fixed
+    assert "三張" in fixed
+    assert "走過來" in fixed
+    assert "，但他沒說話" in fixed
+    assert "太陽和月亮" in fixed
+    assert "天色已晚，回家吧" in fixed
+    assert "[[T0]]foo bar[[/T0]]" in fixed
+
+    epub_path = tmp_path / "spaced.epub"
+    _create_synthetic_epub(
+        epub_path,
+        body_xhtml='<h2 class="chapter">第 1 章 標題</h2><p>你好 ！買了 3 個蘋果<em>走 過來</em>。</p>',
+    )
+    prev = fix_file_punctuation(str(epub_path), dry_run=True)
+    assert prev.changed is True
+    assert prev.replacement_count >= 3
+    with zipfile.ZipFile(epub_path, "r") as zf:
+        assert "走 過來" in zf.read("OEBPS/Text/ch1.xhtml").decode("utf-8")
+
+    applied = fix_file_punctuation(str(epub_path), dry_run=False)
+    assert applied.changed is True
+    with zipfile.ZipFile(epub_path, "r") as zf:
+        ch = zf.read("OEBPS/Text/ch1.xhtml").decode("utf-8")
+    assert '<h2 class="chapter">第 1 章 標題</h2>' in ch
+    assert "你好！買了 3個蘋果<em>走過來</em>。" in ch or "你好！買了3個蘋果<em>走過來</em>。" in ch
+
+    summary = summarize_punctuation_results([applied])
+    html_report = generate_punctuation_html_report(summary)
+    assert "<mark class=\"del\">" in html_report
+    assert "<mark class=\"ins\">" in html_report
+
+
+def test_post_replace_config_and_punctuation_routes_end_to_end(client, tmp_path, monkeypatch):
+    monkeypatch.setenv("OUTPUT_FOLDER", str(tmp_path / "outputs"))
+    os.makedirs(tmp_path / "outputs", exist_ok=True)
+    import routes.projects_bp as projects_bp
+    monkeypatch.setattr(projects_bp, "_is_safe_download_path", lambda _p: True)
+
+    db.upsert_user("uid-repl-a", "repla@example.com", "Replace User A", "password")
+    headers = {"Authorization": "Bearer token-repl-a"}
+
+    # 1. GET default editable rules & punctuation fixer rules
+    cfg_resp = client.get("/api/post-replace/config", headers=headers)
+    assert cfg_resp.status_code == 200
+    cfg_json = cfg_resp.get_json()
+    assert len(cfg_json["default_rules"]) >= 25
+    assert len(cfg_json["punctuation_rules"]) == 8
+
+    # 2. Disable deleting （ / ） and add a custom rule + enable auto_punctuation_fix
+    edited_rules = []
+    for r in cfg_json["default_rules"]:
+        item = dict(r)
+        if item["src"] in ("（", "）"):
+            item["enabled"] = False
+        edited_rules.append(item)
+    edited_rules.append({
+        "id": "custom_hero",
+        "src": "舊英雄名",
+        "dst": "新英雄名",
+        "regex": False,
+        "case_sensitive": True,
+        "enabled": True,
+        "builtin": False,
+    })
+
+    put_resp = client.put(
+        "/api/post-replace/config",
+        headers=headers,
+        json={
+            "config": {
+                "auto_apply_on_translate": True,
+                "auto_punctuation_fix": True,
+                "rules": edited_rules,
+            }
+        },
+    )
+    assert put_resp.status_code == 200
+
+    # Verify download-result honors edited post-replace rules & auto_punctuation_fix
+    ep_out = tmp_path / "outputs" / "edited_post_replace.epub"
+    _create_synthetic_epub(ep_out, body_xhtml='<p>“舊英雄名（笑）。”花了 5 個金幣！</p>')
+    proj = db.create_project("uid-repl-a", "hero.epub", "epub", target_lang="zh-TW", status="completed", meta={"result_file": str(ep_out)})
+    with client.get(f"/api/download-result/{proj['id']}", headers=headers) as dl:
+        assert dl.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(dl.data), "r") as zf:
+            ch = zf.read("OEBPS/Text/ch1.xhtml").decode("utf-8")
+            assert "「新英雄名（笑）。」" in ch
+            assert "5個金幣" in ch
+
+    # 3. Standalone uploaded-file punctuation fixer + HTML report route
+    raw_txt = "他走了 ！花了 10 元買 2 張票。\n\n天色已晚 我們走吧。"
+    up_prev = client.post(
+        "/api/post-replace/punctuation-fix",
+        headers=headers,
+        data={"dry_run": "true", "files": (io.BytesIO(raw_txt.encode("utf-8")), "demo.txt")},
+        content_type="multipart/form-data",
+    )
+    assert up_prev.status_code == 200
+    prev_data = up_prev.get_json()
+    assert prev_data["total_replacements"] >= 4
+
+    rep_resp = client.post("/api/post-replace/punctuation-report", headers=headers, json={"summary": prev_data})
+    assert rep_resp.status_code == 200
+    assert "text/html" in rep_resp.content_type
+    assert b"demo.txt" in rep_resp.data
+
+    up_apply = client.post(
+        "/api/post-replace/punctuation-fix",
+        headers=headers,
+        data={"dry_run": "false", "files": (io.BytesIO(raw_txt.encode("utf-8")), "demo.txt")},
+        content_type="multipart/form-data",
+    )
+    assert up_apply.status_code == 200
+    apply_data = up_apply.get_json()
+    assert apply_data.get("download_url")
+    dl_fixed = client.get(apply_data["download_url"], headers=headers)
+    assert dl_fixed.status_code == 200
+    fixed_txt = dl_fixed.data.decode("utf-8")
+    assert "他走了！" in fixed_txt and "10元" in fixed_txt and "2張" in fixed_txt and "天色已晚，我們走吧。" in fixed_txt
+
+
+def test_quote_restorer_epub_css_and_cross_format(tmp_path):
+    from quality.quote_restorer import (
+        restore_pair_dialogue_quote,
+        restore_quotes_between_files,
+        summarize_quote_results,
+    )
+
+    # 1. Pairwise helper
+    assert restore_pair_dialogue_quote('“괜찮아요.”', '沒關係。')[0] == '「沒關係。」'
+    assert restore_pair_dialogue_quote('‘이상하네.’', '真奇怪。')[0] == '『真奇怪。』'
+    assert restore_pair_dialogue_quote('"Wait!"', '等一下！', quote_style='simplified')[0] == '“等一下！”'
+    # Never double-wrap already quoted Chinese text
+    assert restore_pair_dialogue_quote('“괜찮아요.”', '「沒關係。」') == ('「沒關係。」', None)
+
+    # 2. Complex CSS / ruby EPUB preservation (EPUB <-> EPUB)
+    ko_epub = tmp_path / "ko.epub"
+    zh_epub = tmp_path / "zh.epub"
+    _create_synthetic_epub(
+        ko_epub,
+        body_xhtml=(
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<html><head><link rel="stylesheet" href="../Styles/main.css"/></head><body>'
+            '<p class="nar">그날 밤이었다.</p>'
+            '<p class="dlg">"안녕, <span>리나</span>."</p>'
+            "<p class='thought'>'정말 그럴까?'</p>"
+            '<p class="dlg">“이미 괄호가 있어요.”</p>'
+            '</body></html>'
+        ),
+    )
+    _create_synthetic_epub(
+        zh_epub,
+        body_xhtml=(
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<html><head><link rel="stylesheet" href="../Styles/main.css"/></head><body>'
+            '<p class="nar">那是那天夜裡。</p>'
+            '<p class="dlg" style="color:#444;text-indent:2em">你好，<span class="em"><ruby>莉娜<rt>리나</rt></ruby></span>。</p>'
+            '<p class="thought"><i>真的嗎？</i></p>'
+            '<p class="dlg">「已經有引號了。」</p>'
+            '</body></html>'
+        ),
+    )
+    res_epub = restore_quotes_between_files(str(ko_epub), str(zh_epub), dry_run=False)
+    assert res_epub.changed is True
+    assert res_epub.replacement_count == 2
+    with zipfile.ZipFile(zh_epub, "r") as zf:
+        infos = zf.infolist()
+        assert infos[0].filename == "mimetype"
+        assert infos[0].compress_type == zipfile.ZIP_STORED
+        assert zf.read("OEBPS/Styles/main.css") == b"body { color: #1F1D1A; }"
+        ch = zf.read("OEBPS/Text/ch1.xhtml").decode("utf-8")
+    assert 'style="color:#444;text-indent:2em"' in ch
+    assert '<span class="em"><ruby>莉娜<rt>리나</rt></ruby></span>' in ch
+    assert '「你好，' in ch
+    assert '。」</p>' in ch
+    assert '<p class="thought"><i>『真的嗎？』</i></p>' in ch
+    assert '「「已經有引號了。」」' not in ch
+    assert '<p class="nar">那是那天夜裡。</p>' in ch
+
+    # 3. Cross-format: Korean TXT -> Chinese EPUB + Korean EPUB -> Chinese TXT
+    ko_txt = tmp_path / "ko_orig.txt"
+    zh_epub_cross = tmp_path / "zh_cross.epub"
+    ko_txt.write_text('“오늘 뭐 해?”\n\n평범한 서술문이다.\n', encoding="utf-8")
+    _create_synthetic_epub(zh_epub_cross, body_xhtml='<html><body><p>今天做什麼？</p><p>這是普通敘述句。</p></body></html>')
+    res_cross = restore_quotes_between_files(str(ko_txt), str(zh_epub_cross), dry_run=False)
+    assert res_cross.replacement_count == 1
+    with zipfile.ZipFile(zh_epub_cross, "r") as zf:
+        ch_cross = zf.read("OEBPS/Text/ch1.xhtml").decode("utf-8")
+    assert '<p>「今天做什麼？」</p>' in ch_cross
+    assert '<p>這是普通敘述句。</p>' in ch_cross
+
+    zh_txt = tmp_path / "zh_out.txt"
+    zh_txt.write_text('那是那天夜裡。\n你好，莉娜。\n真的嗎？\n「已經有引號了。」\n', encoding="utf-8")
+    res_txt = restore_quotes_between_files(str(ko_epub), str(zh_txt), dry_run=False)
+    assert res_txt.replacement_count == 2
+    assert '「你好，莉娜。」' in zh_txt.read_text(encoding="utf-8")
+    summary = summarize_quote_results([res_epub, res_txt])
+    assert summary["total_replacements"] == 4
+    assert len(summary["rule_summaries"]) == 2
+
+
+def test_live_auto_restore_quotes_and_routes(client, tmp_path, monkeypatch):
+    from language.traditional_converter import apply_default_traditional_rules
+
+    # Live translation rule behavior
+    restored = apply_default_traditional_rules(
+        "沒關係。",
+        target_lang="zh-HK",
+        post_replace_config={"auto_apply_on_translate": True, "auto_restore_quotes": True},
+        source_text='"괜찮아요."',
+    )
+    assert restored == "「沒關係。」"
+
+    untouched = apply_default_traditional_rules(
+        "沒關係。",
+        target_lang="zh-HK",
+        post_replace_config={"auto_apply_on_translate": True, "auto_restore_quotes": False},
+        source_text='"괜찮아요."',
+    )
+    assert untouched == "沒關係。"
+
+    monkeypatch.setenv("OUTPUT_FOLDER", str(tmp_path / "outputs"))
+    os.makedirs(tmp_path / "outputs", exist_ok=True)
+    db.upsert_user("uid-repl-a", "repla@example.com", "Replace User A", "password")
+    headers = {"Authorization": "Bearer token-repl-a"}
+
+    # Route mode 1: uploaded Korean + Chinese file pair
+    ko_bytes = '“배고파.”\n\n배가 고프다.\n'.encode("utf-8")
+    zh_bytes = '好餓。\n\n肚子餓了。\n'.encode("utf-8")
+    prev_resp = client.post(
+        "/api/post-replace/restore-quotes",
+        headers=headers,
+        data={
+            "dry_run": "true",
+            "quote_style": "traditional",
+            "ko_files": (io.BytesIO(ko_bytes), "vol1_ko.txt"),
+            "zh_files": (io.BytesIO(zh_bytes), "vol1_zh.txt"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert prev_resp.status_code == 200
+    assert prev_resp.get_json()["total_replacements"] == 1
+
+    apply_resp = client.post(
+        "/api/post-replace/restore-quotes",
+        headers=headers,
+        data={
+            "dry_run": "false",
+            "quote_style": "traditional",
+            "ko_files": (io.BytesIO(ko_bytes), "vol1_ko.txt"),
+            "zh_files": (io.BytesIO(zh_bytes), "vol1_zh.txt"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert apply_resp.status_code == 200
+    apply_json = apply_resp.get_json()
+    assert apply_json["total_replacements"] == 1
+    assert apply_json.get("download_url")
+    dl = client.get(apply_json["download_url"], headers=headers)
+    assert dl.status_code == 200
+    assert "「好餓。」" in dl.data.decode("utf-8")
+
+    # Route mode 2: saved project JSON mode
+    ko_ep = tmp_path / "src_ko.epub"
+    zh_ep = tmp_path / "outputs" / "out_zh.epub"
+    _create_synthetic_epub(ko_ep, body_xhtml='<html><body><p>“빨리 가자.”</p><p>그는 뛰었다.</p></body></html>')
+    _create_synthetic_epub(zh_ep, body_xhtml='<html><body><p style="color:#222">快走吧。</p><p>他跑了起來。</p></body></html>')
+    proj = db.create_project(
+        "uid-repl-a",
+        "story.epub",
+        "epub",
+        target_lang="zh-HK",
+        status="completed",
+        meta={"file_path": str(ko_ep), "result_file": str(zh_ep)},
+    )
+    proj_resp = client.post(
+        "/api/post-replace/restore-quotes",
+        headers=headers,
+        json={"task_ids": [proj["id"]], "dry_run": False},
+    )
+    assert proj_resp.status_code == 200
+    proj_json = proj_resp.get_json()
+    assert proj_json["total_replacements"] == 1
+    with zipfile.ZipFile(zh_ep, "r") as zf:
+        ch = zf.read("OEBPS/Text/ch1.xhtml").decode("utf-8")
+    assert '<p style="color:#222">「快走吧。」</p>' in ch
+
+

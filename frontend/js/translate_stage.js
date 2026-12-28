@@ -55,7 +55,8 @@ function renderTranslateQueue() {
     }
 
     if (!card || !listEl) return;
-    if (items.length <= 1) {
+    const isRunningOrMulti = items.length > 1 || (items.length === 1 && state.translateBatchActive);
+    if (items.length === 0 || !isRunningOrMulti) {
         card.classList.add('hidden');
         return;
     }
@@ -74,17 +75,40 @@ function renderTranslateQueue() {
         error: { label: '失敗', cls: 'badge badge-error' }
     };
 
+    const _fmtClock = (iso) => {
+        if (!iso) return '—';
+        try {
+            const d = new Date(iso);
+            if (isNaN(d.getTime())) return String(iso);
+            return d.toLocaleTimeString('zh-TW', { hour12: false });
+        } catch (e) {
+            return '—';
+        }
+    };
+
     listEl.innerHTML = items.map((it, idx) => {
         const st = statusMap[it.status] || statusMap.pending;
-        const detailHtml = it.detail ? `<span style="font-size:11px;color:var(--text-muted);margin-left:6px;">${escapeHtml(it.detail)}</span>` : '';
+        const pct = Math.max(0, Math.min(100, Math.round(Number(it.percent || (it.status === 'completed' ? 100 : 0)))));
+        const stepText = it.stepLabel || (it.status === 'completed' ? '已完成' : (it.status === 'running' ? '正文翻譯中' : st.label));
+        const segText = (it.total && it.total > 0) ? `${it.processed || 0} / ${it.total} 段 (${pct}%)` : (it.detail || `${pct}%`);
+        const tsText = it.lastActivityAt ? `最後活動 ${_fmtClock(it.lastActivityAt)}` : '';
         return `
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;background:var(--bg-surface);border:1px solid var(--border-hairline);border-radius:4px;">
-                <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;">
-                    <span class="mono" style="color:var(--text-muted);margin-right:6px;">第 ${idx + 1} 卷</span>
-                    <span>${escapeHtml(it.name || '')}</span>
-                    ${detailHtml}
+            <div class="tq-vol-row">
+                <div class="tq-vol-head">
+                    <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                        <span class="mono" style="color:var(--text-muted);margin-right:6px;">第 ${idx + 1} 卷</span>
+                        <strong>${escapeHtml(it.name || '')}</strong>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                        <span class="badge" style="font-size:11px;">${escapeHtml(stepText)}</span>
+                        <span class="${st.cls}">${st.label}</span>
+                    </div>
                 </div>
-                <span class="${st.cls}">${st.label}</span>
+                <div class="tq-vol-bar-track"><div class="tq-vol-bar-fill" style="width:${pct}%"></div></div>
+                <div class="tq-vol-meta">
+                    <span>段落：${escapeHtml(segText)}</span>
+                    <span>${escapeHtml(tsText)}</span>
+                </div>
             </div>
         `;
     }).join('');
@@ -240,6 +264,9 @@ async function _runTranslateFileQueue(fileIndices, isRestartFirst = false) {
                     file: activeFile.path,
                     file_type: activeFile.type,
                     ...commonCfg,
+                    post_replace_config: (!state.authStatus.authenticated && typeof getGuestPostReplaceConfigPayload === 'function')
+                        ? getGuestPostReplaceConfigPayload()
+                        : undefined,
                     restart: Boolean(isRestartFirst && pos === 0)
                 })
             });
@@ -253,10 +280,17 @@ async function _runTranslateFileQueue(fileIndices, isRestartFirst = false) {
             state.currentProjectId = data.project_id || data.task_id;
             state.activeTasks.translate = { taskId: data.task_id, controller: null };
 
-            const outcome = await pollTranslationProgressAsync(state.taskId, volPrefix);
+            const outcome = await pollTranslationProgressAsync(state.taskId, volPrefix, qItem);
             if (outcome.status === 'completed') {
                 if (qItem) {
                     qItem.status = 'completed';
+                    qItem.stepLabel = '已完成';
+                    qItem.percent = 100;
+                    if (outcome.total) {
+                        qItem.processed = outcome.total;
+                        qItem.total = outcome.total;
+                    }
+                    qItem.lastActivityAt = new Date().toISOString();
                     qItem.detail = '完成';
                 }
                 state.translatedFilePath = outcome.result_file;
@@ -410,7 +444,7 @@ async function _runTranslateFileQueue(fileIndices, isRestartFirst = false) {
     }
 }
 
-function pollTranslationProgressAsync(targetTaskId = state.taskId, volPrefix = '') {
+function pollTranslationProgressAsync(targetTaskId = state.taskId, volPrefix = '', qItem = null) {
     return new Promise((resolve) => {
         const startTime = Date.now();
         let lastProcessed = 0;
@@ -431,6 +465,16 @@ function pollTranslationProgressAsync(targetTaskId = state.taskId, volPrefix = '
                     const errLogs = st.error_logs || progressData.error_logs || [];
                     const rawMsg = data.status === 'stopping' ? '正在停止...' : (progressData.message || '翻譯中...');
                     const message = `${volPrefix}${rawMsg}`;
+
+                    if (qItem) {
+                        qItem.status = 'running';
+                        qItem.stepLabel = data.step_label || '正文翻譯中';
+                        qItem.processed = processed;
+                        qItem.total = total;
+                        qItem.percent = percent;
+                        qItem.lastActivityAt = data.last_activity_at || new Date().toISOString();
+                        renderTranslateQueue();
+                    }
 
                     const now = Date.now();
                     const timeDiff = (now - lastTime) / 1000;
@@ -484,6 +528,7 @@ function pollTranslationProgressAsync(targetTaskId = state.taskId, volPrefix = '
                     resolve({
                         status: 'completed',
                         result_file: data.result_file,
+                        total: progTotal,
                         stats: st
                     });
                 } else if (data.status === 'error') {

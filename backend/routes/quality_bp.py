@@ -129,10 +129,18 @@ def _format_quality_report_response(report: dict):
             val = 1.0
         return val / 100.0 if val > 1.0 else val
 
+    def _is_suspected_only(p):
+        itypes = p.get('issue_types') or []
+        return 'false_positive_suspect' in itypes and all(t == 'false_positive_suspect' for t in itypes)
+
     if mode == 'problems' or problems_only:
         problem_items = [
             p for p in all_items
-            if not p.get('dismissed', False) and ((p.get('issues') or []) or _norm_conf(p) < 0.80)
+            if not p.get('dismissed', False) and not _is_suspected_only(p) and ((p.get('issues') or []) or _norm_conf(p) < 0.80)
+        ]
+        suspected_items = [
+            p for p in all_items
+            if not p.get('dismissed', False) and _is_suspected_only(p)
         ]
         problem_items.sort(key=_norm_conf)
         sliced_report = {
@@ -143,6 +151,7 @@ def _format_quality_report_response(report: dict):
             'chapters': chapters,
             'summary': summary,
             'low_quality_paragraphs': problem_items,
+            'suspected_false_positives': suspected_items,
             'all_paragraphs': problem_items,
             'ai_suggestions': report.get('ai_suggestions', {}),
             'total_items': total_items,
@@ -878,6 +887,8 @@ def retry_paragraph():
             if term.get('src') and (term.get('info') or term.get('category'))
         }
 
+        from language.traditional_converter import resolve_post_replace_config
+
         translator = SmartTranslator(
             client=client,
             model=model,
@@ -889,6 +900,7 @@ def retry_paragraph():
             custom_prompt=custom_prompt,
             target_lang=output_language,
             output_language=output_language,
+            post_replace_config=resolve_post_replace_config(user_uid=user_uid),
         )
 
         context_paras = [{'text': c, 'index': -i - 1} for i, c in enumerate(context)]
@@ -1082,6 +1094,8 @@ def _execute_quality_batch_retry(
             if term.get('src') and (term.get('info') or term.get('category'))
         }
 
+        from language.traditional_converter import resolve_post_replace_config
+
         translator = SmartTranslator(
             client=client,
             model=model,
@@ -1094,6 +1108,7 @@ def _execute_quality_batch_retry(
             max_workers=workers,
             target_lang=norm_lang,
             output_language=norm_lang,
+            post_replace_config=resolve_post_replace_config(user_uid=user_uid),
         )
 
         paras = [{'text': p['original'], 'index': p['index']} for p in paragraphs]
@@ -2149,3 +2164,426 @@ def download_replacement_job(job_id):
         return response
 
     return send_file(download_path, as_attachment=True, download_name=download_name)
+
+
+# ==================== 譯後替換設定與中文補標點修復 ====================
+
+
+@quality_bp.route('/api/post-replace/config', methods=['GET', 'PUT'])
+def post_replace_config_route():
+    """Get or persist user-editable post-translation replacement rules & defaults."""
+    from language.traditional_converter import (
+        get_default_traditional_rule_specs,
+        resolve_post_replace_config,
+        sanitize_post_replace_config,
+    )
+    from quality.punctuation_fixer import get_punctuation_rule_specs
+
+    user_uid = g.current_user['uid'] if g.current_user else None
+
+    if request.method == 'GET':
+        default_rules = get_default_traditional_rule_specs()
+        cfg = resolve_post_replace_config(user_uid=user_uid)
+        if cfg.get('rules') is None:
+            cfg = {**cfg, 'rules': default_rules}
+        return jsonify({
+            'status': 'success',
+            'authenticated': bool(user_uid),
+            'default_rules': default_rules,
+            'punctuation_rules': get_punctuation_rule_specs(),
+            'config': cfg,
+        })
+
+    if not user_uid:
+        return jsonify({'status': 'error', 'error': '請先登入以保存永久譯後替換設定'}), 401
+
+    data = request.get_json(silent=True) or {}
+    cfg = sanitize_post_replace_config(data.get('config', data))
+    db.set_settings(user_uid, {'post_replace_config': cfg})
+    return jsonify({'status': 'success', 'config': cfg})
+
+
+@quality_bp.route('/api/post-replace/punctuation-fix', methods=['POST'])
+def post_replace_punctuation_fix_route():
+    """Preview or apply Chinese spacing & missing-punctuation fixer on projects or uploaded files."""
+    from quality.punctuation_fixer import fix_file_punctuation, summarize_punctuation_results
+
+    user_uid = g.current_user['uid'] if g.current_user else None
+
+    if request.is_json:
+        data = request.get_json(silent=True) or {}
+        raw_ids = data.get('task_ids')
+        if not isinstance(raw_ids, list) or not raw_ids:
+            single_id = data.get('task_id')
+            raw_ids = [single_id] if single_id else []
+        task_ids = [str(tid).strip() for tid in raw_ids if str(tid or '').strip()]
+        if not task_ids:
+            return jsonify({'status': 'error', 'error': '缺少目標專案 ID'}), 400
+        dry_run = bool(data.get('dry_run', True))
+        enabled_ids = data.get('enabled_rule_ids')
+        if isinstance(enabled_ids, list):
+            enabled_ids = [str(x).strip() for x in enabled_ids if str(x or '').strip()]
+        else:
+            enabled_ids = None
+
+        resolved_targets = []
+        for tid in task_ids:
+            ctx, err_resp = _authorize_and_locate_report(tid, user_uid=user_uid, flask_response=True)
+            if err_resp is not None:
+                return err_resp
+            target_path = ctx.get('result_file')
+            if not target_path or not os.path.exists(target_path):
+                return jsonify({'status': 'error', 'error': f'找不到專案 {tid} 的已翻譯輸出檔案'}), 404
+            proj = ctx.get('project') or {}
+            meta = proj.get('meta') or {}
+            task = ctx.get('task') or {}
+            raw_display = (
+                proj.get('original_filename')
+                or proj.get('title')
+                or meta.get('original_filename')
+                or task.get('original_filename')
+                or Path(target_path).name
+            )
+            display_name = _clean_replacement_filename(raw_display, Path(target_path).name)
+            resolved_targets.append((tid, ctx, target_path, display_name))
+
+        results = []
+        rescanned_ids = []
+        for tid, ctx, target_path, display_name in resolved_targets:
+            res = fix_file_punctuation(
+                target_path,
+                dry_run=dry_run,
+                capture_occurrences=True,
+                display_name=display_name,
+                enabled_rule_ids=enabled_ids,
+            )
+            results.append(res)
+            if not dry_run and res.changed:
+                rpath = ctx.get('report_path')
+                can_reparse_epub = (
+                    (ctx.get('file_type') or '').lower() == 'epub'
+                    and ctx.get('file_path')
+                    and os.path.exists(ctx['file_path'])
+                    and zipfile.is_zipfile(ctx['file_path'])
+                    and zipfile.is_zipfile(target_path)
+                )
+                if rpath and os.path.exists(rpath) and not can_reparse_epub:
+                    from quality.punctuation_fixer import fix_chinese_spacing_and_punctuation
+                    with _get_report_persist_lock(tid):
+                        with open(rpath, 'r', encoding='utf-8') as rf:
+                            prev_rep = json.load(rf)
+                        for p in (prev_rep.get('all_paragraphs') or prev_rep.get('items') or []):
+                            old_t = str(p.get('text') if p.get('text') is not None else (p.get('translated_text') or ''))
+                            if old_t:
+                                new_t, atomic = fix_chinese_spacing_and_punctuation(old_t, enabled_rule_ids=enabled_ids)
+                                if atomic and new_t != old_t:
+                                    p['text'] = new_t
+                                    if 'translated_text' in p:
+                                        p['translated_text'] = new_t
+                                    p['edited'] = True
+                        _atomic_write_json(rpath, prev_rep)
+                _, rescan_err = _rescan_task_report(ctx, tid)
+                if not rescan_err:
+                    rescanned_ids.append(tid)
+
+        summary = summarize_punctuation_results(results)
+        return jsonify({
+            'status': 'success',
+            'dry_run': dry_run,
+            'rescanned_task_ids': rescanned_ids,
+            **summary,
+        })
+
+    _purge_expired_replacement_jobs()
+    uploaded = request.files.getlist('files') or request.files.getlist('files[]')
+    if not uploaded:
+        single = request.files.get('file')
+        if single and single.filename:
+            uploaded = [single]
+    uploaded = [f for f in uploaded if f and f.filename]
+    if not uploaded:
+        return jsonify({'status': 'error', 'error': '請先選擇至少一個 EPUB 或 TXT 檔案'}), 400
+
+    enabled_ids_raw = request.form.get('enabled_rule_ids')
+    enabled_ids = None
+    if enabled_ids_raw:
+        try:
+            parsed = json.loads(enabled_ids_raw)
+            if isinstance(parsed, list):
+                enabled_ids = [str(x).strip() for x in parsed if str(x or '').strip()]
+        except Exception:
+            enabled_ids = None
+    dry_run = str(request.form.get('dry_run', 'true')).strip().lower() in ('1', 'true', 'yes')
+
+    tmp_dir = tempfile.mkdtemp(prefix='ktale_punc_')
+    keep_tmp = False
+    try:
+        saved_items = []
+        used_names = set()
+        for idx, up in enumerate(uploaded):
+            clean_name = _clean_replacement_filename(up.filename, f'book_{idx + 1}.epub')
+            ext = Path(clean_name).suffix.lower()
+            if ext not in ('.epub', '.txt'):
+                return jsonify({'status': 'error', 'error': f'僅支援 .epub 與 .txt 檔案：{clean_name}'}), 400
+            unique_name = clean_name
+            if unique_name in used_names:
+                stem = Path(clean_name).stem
+                unique_name = f'{stem}_{idx + 1}{ext}'
+            used_names.add(unique_name)
+            dest = os.path.join(tmp_dir, unique_name)
+            up.save(dest)
+            saved_items.append((dest, unique_name))
+
+        results = [
+            fix_file_punctuation(
+                dest,
+                dry_run=dry_run,
+                capture_occurrences=True,
+                display_name=uname,
+                enabled_rule_ids=enabled_ids,
+            )
+            for dest, uname in saved_items
+        ]
+        summary = summarize_punctuation_results(results)
+        payload = {'status': 'success', 'dry_run': dry_run, **summary}
+
+        if not dry_run:
+            if len(saved_items) == 1:
+                download_path, download_name = saved_items[0]
+            else:
+                download_name = 'punctuation_fixed_books.zip'
+                download_path = os.path.join(tmp_dir, download_name)
+                with zipfile.ZipFile(download_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+                    for dest, uname in saved_items:
+                        zf.write(dest, arcname=uname)
+            job_id = uuid.uuid4().hex
+            with _REPLACEMENT_JOBS_LOCK:
+                _REPLACEMENT_JOBS[job_id] = {
+                    'dir_path': tmp_dir,
+                    'download_path': download_path,
+                    'download_name': download_name,
+                    'user_uid': user_uid,
+                    'created_at': time.time(),
+                }
+            keep_tmp = True
+            payload['job_id'] = job_id
+            payload['download_name'] = download_name
+            payload['download_url'] = f'/api/replacement/download/{job_id}'
+
+        return jsonify(payload)
+    finally:
+        if not keep_tmp:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@quality_bp.route('/api/post-replace/punctuation-report', methods=['POST'])
+def post_replace_punctuation_report_route():
+    """Render and download a self-contained HTML before/after diff report from punctuation fix results."""
+    from flask import Response
+    from quality.punctuation_fixer import generate_punctuation_html_report
+
+    data = request.get_json(silent=True) or {}
+    summary = data.get('summary') if isinstance(data.get('summary'), dict) else data
+    title = str(data.get('title') or 'KTale 中文空格與標點修復對比報告').strip()
+    html_text = generate_punctuation_html_report(summary, title=title)
+    return Response(
+        html_text,
+        mimetype='text/html; charset=utf-8',
+        headers={'Content-Disposition': 'attachment; filename="punctuation_fix_report.html"'},
+    )
+
+
+@quality_bp.route('/api/post-replace/restore-quotes', methods=['POST'])
+def post_replace_restore_quotes_route():
+    """Compare Korean original EPUB/TXT against Chinese translation to restore dropped dialogue quotes."""
+    from language.traditional_converter import normalize_output_language
+    from quality.quote_restorer import (
+        restore_pair_dialogue_quote,
+        restore_quotes_between_files,
+        summarize_quote_results,
+    )
+
+    user_uid = g.current_user['uid'] if g.current_user else None
+
+    if request.is_json:
+        data = request.get_json(silent=True) or {}
+        raw_ids = data.get('task_ids')
+        if not isinstance(raw_ids, list) or not raw_ids:
+            single_id = data.get('task_id')
+            raw_ids = [single_id] if single_id else []
+        task_ids = [str(tid).strip() for tid in raw_ids if str(tid or '').strip()]
+        if not task_ids:
+            return jsonify({'status': 'error', 'error': '缺少目標專案 ID'}), 400
+        dry_run = bool(data.get('dry_run', True))
+        req_style = str(data.get('quote_style') or 'auto').strip().lower()
+
+        resolved_targets = []
+        for tid in task_ids:
+            ctx, err_resp = _authorize_and_locate_report(tid, user_uid=user_uid, flask_response=True)
+            if err_resp is not None:
+                return err_resp
+            ko_path = ctx.get('file_path')
+            zh_path = ctx.get('result_file')
+            if not zh_path or not os.path.exists(zh_path):
+                return jsonify({'status': 'error', 'error': f'找不到專案 {tid} 的已翻譯輸出檔案'}), 404
+            proj = ctx.get('project') or {}
+            meta = proj.get('meta') or {}
+            task = ctx.get('task') or {}
+            raw_display = (
+                proj.get('original_filename')
+                or proj.get('title')
+                or meta.get('original_filename')
+                or task.get('original_filename')
+                or Path(zh_path).name
+            )
+            display_name = _clean_replacement_filename(raw_display, Path(zh_path).name)
+            if not ko_path or not os.path.exists(ko_path):
+                return jsonify({
+                    'status': 'error',
+                    'error': f'找不到「{display_name}」的原始韓文來源檔，請改用本機上傳「韓文原檔 + 中文譯檔」配對處理',
+                }), 400
+            if req_style in ('traditional', 'simplified'):
+                resolved_style = req_style
+            else:
+                out_lang = proj.get('output_language') or task.get('output_language') or meta.get('output_language') or 'zh-HK'
+                resolved_style = 'simplified' if normalize_output_language(out_lang) == 'simplified' else 'traditional'
+            resolved_targets.append((tid, ctx, ko_path, zh_path, display_name, resolved_style))
+
+        results = []
+        rescanned_ids = []
+        for tid, ctx, ko_path, zh_path, display_name, resolved_style in resolved_targets:
+            res = restore_quotes_between_files(
+                ko_path,
+                zh_path,
+                dry_run=dry_run,
+                quote_style=resolved_style,
+                display_name=display_name,
+            )
+            results.append(res)
+            if not dry_run and res.changed:
+                rpath = ctx.get('report_path')
+                can_reparse_epub = (
+                    (ctx.get('file_type') or '').lower() == 'epub'
+                    and zipfile.is_zipfile(ko_path)
+                    and zipfile.is_zipfile(zh_path)
+                )
+                if rpath and os.path.exists(rpath) and not can_reparse_epub:
+                    with _get_report_persist_lock(tid):
+                        with open(rpath, 'r', encoding='utf-8') as rf:
+                            prev_rep = json.load(rf)
+                        for p in (prev_rep.get('all_paragraphs') or prev_rep.get('items') or []):
+                            old_t = str(p.get('text') if p.get('text') is not None else (p.get('translated_text') or ''))
+                            src_t = str(p.get('original') or p.get('source') or p.get('src') or p.get('ko_text') or '')
+                            if old_t and src_t:
+                                new_t, matched_q = restore_pair_dialogue_quote(src_t, old_t, quote_style=resolved_style)
+                                if matched_q and new_t != old_t:
+                                    p['text'] = new_t
+                                    if 'translated_text' in p:
+                                        p['translated_text'] = new_t
+                                    p['edited'] = True
+                        _atomic_write_json(rpath, prev_rep)
+                _, rescan_err = _rescan_task_report(ctx, tid)
+                if not rescan_err:
+                    rescanned_ids.append(tid)
+
+        summary = summarize_quote_results(results)
+        return jsonify({
+            'status': 'success',
+            'dry_run': dry_run,
+            'rescanned_task_ids': rescanned_ids,
+            **summary,
+        })
+
+    _purge_expired_replacement_jobs()
+    ko_uploaded = request.files.getlist('ko_files') or request.files.getlist('ko_files[]')
+    if not ko_uploaded:
+        single_ko = request.files.get('ko_file')
+        if single_ko and single_ko.filename:
+            ko_uploaded = [single_ko]
+    zh_uploaded = request.files.getlist('zh_files') or request.files.getlist('zh_files[]')
+    if not zh_uploaded:
+        single_zh = request.files.get('zh_file')
+        if single_zh and single_zh.filename:
+            zh_uploaded = [single_zh]
+    ko_uploaded = [f for f in ko_uploaded if f and f.filename]
+    zh_uploaded = [f for f in zh_uploaded if f and f.filename]
+
+    if not ko_uploaded or not zh_uploaded:
+        return jsonify({'status': 'error', 'error': '請同時上傳韓文原檔（EPUB/TXT）與對應的中文譯檔（EPUB/TXT）'}), 400
+    if len(ko_uploaded) != len(zh_uploaded):
+        return jsonify({
+            'status': 'error',
+            'error': f'韓文原檔（{len(ko_uploaded)} 個）與中文譯檔（{len(zh_uploaded)} 個）數量必須一致並按順序配對',
+        }), 400
+
+    dry_run = str(request.form.get('dry_run', 'true')).strip().lower() in ('1', 'true', 'yes')
+    req_style = str(request.form.get('quote_style') or 'traditional').strip().lower()
+    quote_style = 'simplified' if req_style == 'simplified' else 'traditional'
+
+    tmp_dir = tempfile.mkdtemp(prefix='ktale_qrest_')
+    ko_dir = os.path.join(tmp_dir, 'ko')
+    zh_dir = os.path.join(tmp_dir, 'zh')
+    os.makedirs(ko_dir, exist_ok=True)
+    os.makedirs(zh_dir, exist_ok=True)
+    keep_tmp = False
+    try:
+        pairs = []
+        used_zh_names = set()
+        for idx, (ko_up, zh_up) in enumerate(zip(ko_uploaded, zh_uploaded)):
+            ko_name = _clean_replacement_filename(ko_up.filename, f'ko_{idx + 1}.epub')
+            zh_name = _clean_replacement_filename(zh_up.filename, f'zh_{idx + 1}.epub')
+            ko_ext = Path(ko_name).suffix.lower()
+            zh_ext = Path(zh_name).suffix.lower()
+            if ko_ext not in ('.epub', '.txt') or zh_ext not in ('.epub', '.txt'):
+                return jsonify({'status': 'error', 'error': f'僅支援 .epub 與 .txt 檔案：{ko_name} / {zh_name}'}), 400
+            unique_zh = zh_name
+            if unique_zh in used_zh_names:
+                unique_zh = f'{Path(zh_name).stem}_{idx + 1}{zh_ext}'
+            used_zh_names.add(unique_zh)
+            ko_dest = os.path.join(ko_dir, f'{idx + 1}_{ko_name}')
+            zh_dest = os.path.join(zh_dir, unique_zh)
+            ko_up.save(ko_dest)
+            zh_up.save(zh_dest)
+            pairs.append((ko_dest, zh_dest, unique_zh))
+
+        results = [
+            restore_quotes_between_files(
+                ko_dest,
+                zh_dest,
+                dry_run=dry_run,
+                quote_style=quote_style,
+                display_name=zh_uname,
+            )
+            for ko_dest, zh_dest, zh_uname in pairs
+        ]
+        summary = summarize_quote_results(results)
+        payload = {'status': 'success', 'dry_run': dry_run, **summary}
+
+        if not dry_run:
+            if len(pairs) == 1:
+                download_path = pairs[0][1]
+                download_name = pairs[0][2]
+            else:
+                download_name = 'quotes_restored_books.zip'
+                download_path = os.path.join(tmp_dir, download_name)
+                with zipfile.ZipFile(download_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+                    for _, zh_dest, zh_uname in pairs:
+                        zf.write(zh_dest, arcname=zh_uname)
+            job_id = uuid.uuid4().hex
+            with _REPLACEMENT_JOBS_LOCK:
+                _REPLACEMENT_JOBS[job_id] = {
+                    'dir_path': tmp_dir,
+                    'download_path': download_path,
+                    'download_name': download_name,
+                    'user_uid': user_uid,
+                    'created_at': time.time(),
+                }
+            keep_tmp = True
+            payload['job_id'] = job_id
+            payload['download_name'] = download_name
+            payload['download_url'] = f'/api/replacement/download/{job_id}'
+
+        return jsonify(payload)
+    finally:
+        if not keep_tmp:
+            shutil.rmtree(tmp_dir, ignore_errors=True)

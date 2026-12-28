@@ -125,6 +125,9 @@ async function loadSettingsFromServer() {
         if (data.status === 'success' && data.settings) {
             state.settings = { ...loadSettings(), ...data.settings };
             applySettingsToForm(state.settings);
+            if (typeof loadPostReplaceConfig === 'function') {
+                loadPostReplaceConfig();
+            }
         }
     } catch (e) {
         console.error('Failed to load settings from SQLite:', e);

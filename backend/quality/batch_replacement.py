@@ -1005,21 +1005,24 @@ def normalize_file_default_traditional_rules(
     target_lang: str = "zh-HK",
     *,
     dry_run: bool = False,
+    post_replace_config: Optional[Dict[str, object]] = None,
 ) -> bool:
     """
-    Apply default Traditional Chinese symbol normalization in-place on an EPUB/TXT file.
-    Skips non-Chinese chapters/files cleanly and returns True if any changes were written.
+    Apply default (or user-customized) Traditional Chinese & post-replace normalization
+    in-place on an EPUB/TXT file. Skips non-Chinese chapters/files cleanly.
     """
     from language.traditional_converter import apply_default_traditional_rules, normalize_output_language
 
-    if normalize_output_language(target_lang) == "simplified":
+    if post_replace_config is None and normalize_output_language(target_lang) == "simplified":
         return False
     ext = os.path.splitext(file_path)[1].lower()
     if ext not in (".epub", ".txt") or not os.path.exists(file_path):
         return False
 
     def _transform(val: str) -> str:
-        return apply_default_traditional_rules(val, target_lang=target_lang)
+        return apply_default_traditional_rules(
+            val, target_lang=target_lang, post_replace_config=post_replace_config
+        )
 
     if ext == ".epub":
         res = replace_epub_file(

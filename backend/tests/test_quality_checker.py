@@ -2240,5 +2240,51 @@ def test_person_glossary_filter_and_skip_single_char_person_names():
     assert "_isSingleCharPersonGlossaryEntry" in qc_js
 
 
+def test_untranslated_false_positive_whitelist_and_suspected_separation():
+    from quality.epub_quality_report import build_quality_report_v2, evaluate_translation_quality
+
+    # Strictly whitelisted items never trigger untranslated / anomaly / missed counts
+    for sample in (
+        "ISBN 978-89-12345-67-8",
+        "https://example.com/novel/123",
+        "contact@ktale.example.com",
+        "010-1234-5678",
+        "BL",
+    ):
+        ev = evaluate_translation_quality(sample, sample, source_lang="ko", target_lang="zh")
+        assert ev["is_valid"] is True
+        assert ev["issue_types"] == []
+        assert ev["confidence_score"] == 100
+
+    # Isolated jamo laugh / short onomatopoeia / short ASCII label -> false_positive_suspect (does NOT inflate missed_count)
+    ev_jamo = evaluate_translation_quality("ㅋㅋㅋ", "ㅋㅋㅋ", source_lang="ko", target_lang="zh")
+    assert ev_jamo["issue_types"] == ["false_positive_suspect"]
+
+    ev_sfx = evaluate_translation_quality("아아아", "아아아", source_lang="ko", target_lang="zh")
+    assert ev_sfx["issue_types"] == ["false_positive_suspect"]
+
+    ev_label = evaluate_translation_quality("Chapter 1", "Chapter 1", source_lang="ko", target_lang="zh")
+    assert ev_label["issue_types"] == ["false_positive_suspect"]
+
+    # Real untranslated Korean prose still flags untranslated
+    ev_real = evaluate_translation_quality("그녀는 조용히 문을 닫았다.", "그녀는 조용히 문을 닫았다.", source_lang="ko", target_lang="zh")
+    assert "untranslated" in ev_real["issue_types"]
+
+    # Report containing only whitelisted + suspected false positives has genuine missed_count == 0
+    rep = build_quality_report_v2(
+        [
+            {"index": 0, "source_text": "ISBN 978-89-12345-67-8", "translated_text": "ISBN 978-89-12345-67-8"},
+            {"index": 1, "source_text": "BL", "translated_text": "BL"},
+            {"index": 2, "source_text": "ㅋㅋㅋ", "translated_text": "ㅋㅋㅋ"},
+            {"index": 3, "source_text": "그는 웃었다.", "translated_text": "他笑了。"},
+        ],
+        rescore=True,
+    )
+    assert rep["summary"]["missed_count"] == 0
+    assert rep["summary"]["untranslated_count"] == 0
+    assert rep["summary"]["problem_count"] == 0
+    assert rep["summary"]["suspected_false_positive_count"] == 1
+
+
 
 

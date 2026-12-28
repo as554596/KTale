@@ -632,3 +632,164 @@ def test_merge_and_downloads_auto_normalize_legacy_traditional_punctuation(clien
             assert "「第一卷的對話。」" in ch1
             assert "「第二卷的對話。」" in ch2
             assert "“" not in ch1 and "”" not in ch2
+
+
+def test_txt_multi_volume_merge_toc_editor_cover_and_upload_inheritance(client, tmp_path, monkeypatch):
+    from epub.epub_builder import split_txt_into_chapters
+
+    # 1. TXT heading auto-splitter handles Day X, Chapter X, 第X章
+    raw_txt = "Day 1: Arrival\n第一天內容。\n\nChapter 2 Departure\n第二天內容。\n\n第3章 重逢\n第三天內容。"
+    chapters = split_txt_into_chapters(raw_txt)
+    assert [c["title"] for c in chapters] == ["Day 1: Arrival", "Chapter 2 Departure", "第3章 重逢"]
+
+    # 2. Upload Vol 1, add glossary, then upload Vol 2 into same series -> auto-inherits glossary!
+    monkeypatch.setenv("UPLOAD_FOLDER", str(tmp_path / "uploads"))
+    os.makedirs(tmp_path / "uploads", exist_ok=True)
+    import routes.projects_bp as projects_bp
+    monkeypatch.setattr(projects_bp, "UPLOAD_FOLDER", str(tmp_path / "uploads"))
+    monkeypatch.setattr(projects_bp, "_is_safe_download_path", lambda _p: True)
+
+    db.upsert_user("uid-epub-a", "epuba@example.com", "EPUB User A", "password")
+    headers = {"Authorization": "Bearer token-epub-a"}
+
+    up1 = client.post(
+        "/api/upload",
+        headers=headers,
+        data={
+            "series_id": "series_inherit_demo",
+            "series_title": "Test Novel",
+            "volume_index": "1",
+            "file": (io.BytesIO("Day 1\n내용".encode("utf-8")), "novel_1.txt"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert up1.status_code == 200
+    pid1 = up1.get_json()["project_id"]
+    db.save_glossary("uid-epub-a", pid1, [{"src": "아렌", "dst": "亞倫", "category": "人名", "approved": True}], replace=True)
+
+    up2 = client.post(
+        "/api/upload",
+        headers=headers,
+        data={
+            "series_id": "series_inherit_demo",
+            "series_title": "Test Novel",
+            "volume_index": "2",
+            "file": (io.BytesIO("Chapter 2\n내용2".encode("utf-8")), "novel_2.txt"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert up2.status_code == 200
+    up2_json = up2.get_json()
+    assert up2_json["inherited_glossary_count"] == 1
+    pid2 = up2_json["project_id"]
+    assert len(db.get_glossary("uid-epub-a", pid2)) == 1
+
+    # 3. Multi-volume TXT merge generates valid EPUB with nav.xhtml, toc.ncx, and fallback SVG cover
+    txt_res1 = tmp_path / "vol1_out.txt"
+    txt_res2 = tmp_path / "vol2_out.txt"
+    txt_res1.write_text("Day 1\n第一卷第一章內容。\n\nDay 2\n第一卷第二章內容。", encoding="utf-8")
+    txt_res2.write_text("Chapter 1\n第二卷內容。", encoding="utf-8")
+    db.update_project(pid1, user_uid="uid-epub-a", status="completed", meta={"result_file": str(txt_res1)})
+    db.update_project(pid2, user_uid="uid-epub-a", status="completed", meta={"result_file": str(txt_res2)})
+
+    with client.post(
+        "/api/epub/merge",
+        headers=headers,
+        json={"project_ids": [pid1, pid2], "title": "TXT 合集測試", "author": "測試作者"},
+    ) as merge_resp:
+        assert merge_resp.status_code == 200
+        merged_bytes = merge_resp.get_data()
+
+    with zipfile.ZipFile(io.BytesIO(merged_bytes), "r") as zf:
+        names = zf.namelist()
+        assert "OEBPS/nav.xhtml" in names
+        assert "OEBPS/toc.ncx" in names
+        assert any("cover.svg" in n for n in names)
+        nav_txt = zf.read("OEBPS/nav.xhtml").decode("utf-8")
+        assert "Day 1" in nav_txt and "Day 2" in nav_txt
+
+    # 4. Inspect chapters -> rename & reorder -> rebuild EPUB with fresh nav.xhtml + toc.ncx
+    insp = client.post(
+        "/api/epub/inspect-chapters",
+        headers=headers,
+        json={"project_ids": [pid1, pid2]},
+    )
+    assert insp.status_code == 200
+    insp_ch = insp.get_json()["chapters"]
+    assert len(insp_ch) == 3
+
+    edited_ch = [
+        {**insp_ch[2], "title": "置頂章節"},
+        {**insp_ch[0], "title": "重命名第一天"},
+    ]
+    with client.post(
+        "/api/epub/rebuild-chapters",
+        headers=headers,
+        json={"title": "重編目錄版", "author": "作者甲", "cover_palette": "crimson", "chapters": edited_ch},
+    ) as reb_resp:
+        assert reb_resp.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(reb_resp.get_data()), "r") as zf:
+            nav = zf.read("OEBPS/nav.xhtml").decode("utf-8")
+            ncx = zf.read("OEBPS/toc.ncx").decode("utf-8")
+            assert "置頂章節" in nav and "重命名第一天" in nav
+            assert "置頂章節" in ncx and "重命名第一天" in ncx
+            assert nav.index("置頂章節") < nav.index("重命名第一天")
+            assert "#632222" in zf.read("OEBPS/Images/cover.svg").decode("utf-8")
+
+    # 5. Cover candidates endpoint always includes editorial SVG previews & supports web image search + custom query
+    import json
+    import urllib.request
+    import html as _html
+
+    class _FakeResp:
+        def __init__(self, body: bytes):
+            self._body = body
+        def read(self):
+            return self._body
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    sample_bing = (
+        '<a class="iusc" m="'
+        + _html.escape(json.dumps({
+            "t": "천사는 천칭이 기울길 기다리지 않는다 - 조아라",
+            "murl": "https://cdn.example.com/angel_cover.jpg",
+            "turl": "https://ts1.mm.bing.net/th?id=OIP.test",
+        }))
+        + '"></a>'
+    ).encode("utf-8")
+
+    def fake_urlopen(req, timeout=5):
+        u = req.full_url if hasattr(req, "full_url") else str(req)
+        if "bing.com/images/search" in u:
+            return _FakeResp(sample_bing)
+        return _FakeResp(b"{}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    cov_resp = client.post("/api/epub/cover-candidates", headers=headers, json={"title": "星塵物語", "query": "천사는 천칭 표지"})
+    assert cov_resp.status_code == 200
+    cov_json = cov_resp.get_json()
+    assert cov_json["query"] == "천사는 천칭 표지"
+    assert any(c.get("kind") == "url" and c.get("url") == "https://cdn.example.com/angel_cover.jpg" and c.get("source") == "網頁圖片" for c in cov_json["candidates"])
+    assert any(c.get("kind") == "svg" for c in cov_json["candidates"])
+
+    # 6. Progress endpoint returns live activity timestamp and step label
+    import routes.translate_bp as translate_bp
+    translate_bp.tasks["t_live_prog"] = {
+        "user_uid": "uid-epub-a",
+        "status": "processing",
+        "step": "translate",
+        "step_label": "正文翻譯中",
+        "last_activity_at": "2026-12-28T01:30:00Z",
+        "progress": {"processed": 12, "total": 40, "percent": 30},
+    }
+    try:
+        prog = client.get("/api/progress/t_live_prog", headers=headers)
+        assert prog.status_code == 200
+        pj = prog.get_json()
+        assert pj["last_activity_at"] == "2026-12-28T01:30:00Z"
+        assert pj["step_label"] == "正文翻譯中"
+    finally:
+        translate_bp.tasks.pop("t_live_prog", None)

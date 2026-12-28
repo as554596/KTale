@@ -7,6 +7,7 @@ const LEGACY_BYOK_STORAGE_KEY = 'ktale_byok_keys';
 let qualityReport = null;
 let reportFileType = 'txt';
 let problemParagraphs = [];
+let suspectedParagraphs = [];
 let allParagraphs = [];
 let filteredParagraphs = [];
 let selectedIndices = new Set();
@@ -424,8 +425,10 @@ function _findParaByUid(uidKey) {
     const keyStr = String(uidKey);
     return allParagraphs.find(p => p._uid === keyStr)
         || problemParagraphs.find(p => p._uid === keyStr)
+        || suspectedParagraphs.find(p => p._uid === keyStr)
         || allParagraphs.find(p => String(p.index) === keyStr)
         || problemParagraphs.find(p => String(p.index) === keyStr)
+        || suspectedParagraphs.find(p => String(p.index) === keyStr)
         || null;
 }
 
@@ -506,6 +509,8 @@ async function loadQualityReport(preserveDirty = false) {
                 _syncAiSuggestionsFromReport(qualityReport.ai_suggestions, taskId);
                 problemParagraphs = (qualityReport.all_paragraphs || qualityReport.low_quality_paragraphs || [])
                     .map(p => _normalizeReportParagraph(p, taskId, 1, bookTitle));
+                suspectedParagraphs = (qualityReport.suspected_false_positives || [])
+                    .map(p => _normalizeReportParagraph(p, taskId, 1, bookTitle));
                 fetchProjectGlossary(taskId).then(gl => {
                     _renderGlossaryConflictBanner(gl);
                     _recomputeLiveReportSummary();
@@ -541,8 +546,10 @@ async function loadQualityReport(preserveDirty = false) {
         let aggMissed = 0;
         let aggAnomaly = 0;
         let aggGlossary = 0;
+        let aggSuspected = 0;
         let aggRetried = 0;
         const combinedProblems = [];
+        const combinedSuspected = [];
         const chapterSet = new Set();
         bookMetaByTaskId.clear();
 
@@ -560,12 +567,16 @@ async function loadQualityReport(preserveDirty = false) {
             aggMissed += (sum.missed_count ?? 0);
             aggAnomaly += (sum.anomaly_count ?? 0);
             aggGlossary += (sum.glossary_count ?? 0);
+            aggSuspected += (sum.suspected_false_positive_count ?? 0);
             aggRetried += ((rep.stats && rep.stats.retried) || 0);
             (data.chapters || rep.chapters || []).forEach(c => chapterSet.add(c));
 
             const probs = rep.all_paragraphs || rep.low_quality_paragraphs || [];
             probs.forEach(p => {
                 combinedProblems.push(_normalizeReportParagraph(p, tid, volNum, title));
+            });
+            (rep.suspected_false_positives || []).forEach(p => {
+                combinedSuspected.push(_normalizeReportParagraph(p, tid, volNum, title));
             });
         });
 
@@ -583,10 +594,12 @@ async function loadQualityReport(preserveDirty = false) {
                 missed_count: aggMissed,
                 anomaly_count: aggAnomaly,
                 glossary_count: aggGlossary,
+                suspected_false_positive_count: aggSuspected,
                 low_quality_percent: lowPct
             }
         };
         problemParagraphs = combinedProblems;
+        suspectedParagraphs = combinedSuspected;
         allSectionExpanded = false;
         allParagraphs = [...problemParagraphs];
         lastCheckedIndex = null;
@@ -735,6 +748,9 @@ function _updateFilterCounts() {
         ? activeProblems.filter(p => _hasVisibleGlossaryIssue(p, true)).length
         : (summary.glossary_person_count ?? 0);
     const lineBreakCount = activeProblems.filter(p => (p.issue_types || []).some(t => t === 'line_break' || t === 'punctuation' || t === 'inline_boundary')).length;
+    const suspectedCount = Array.isArray(suspectedParagraphs)
+        ? suspectedParagraphs.filter(p => !p.dismissed).length
+        : (summary.suspected_false_positive_count ?? 0);
     const aiSuggCount = Array.from(aiSuggestionsMap.values()).filter(s => s && s.status === 'pending').length;
 
     const cLow = document.getElementById('countLow');
@@ -743,6 +759,7 @@ function _updateFilterCounts() {
     const cGlossary = document.getElementById('countGlossary');
     const cGlossaryPerson = document.getElementById('countGlossaryPerson');
     const cLineBreak = document.getElementById('countLineBreak');
+    const cSuspected = document.getElementById('countSuspected');
     const cAiSugg = document.getElementById('countAiSuggestion');
     if (cLow) cLow.textContent = lowCount;
     if (cMissed) cMissed.textContent = missedCount;
@@ -750,6 +767,7 @@ function _updateFilterCounts() {
     if (cGlossary) cGlossary.textContent = glossaryCount;
     if (cGlossaryPerson) cGlossaryPerson.textContent = glossaryPersonCount;
     if (cLineBreak) cLineBreak.textContent = lineBreakCount;
+    if (cSuspected) cSuspected.textContent = suspectedCount;
     if (cAiSugg) cAiSugg.textContent = aiSuggCount;
     _updateAiReviewBar();
 }
@@ -901,6 +919,11 @@ function applyFilter(filter) {
         filteredParagraphs = allParagraphs
             .filter(p => !p.dismissed && (p.issue_types || []).some(t => t === 'line_break' || t === 'punctuation' || t === 'inline_boundary'))
             .sort((a, b) => _normConf(a) - _normConf(b));
+    } else if (filter === 'suspected') {
+        const pool = (Array.isArray(suspectedParagraphs) && suspectedParagraphs.length > 0)
+            ? suspectedParagraphs
+            : allParagraphs.filter(p => (p.issue_types || []).includes('false_positive_suspect'));
+        filteredParagraphs = pool.filter(p => !p.dismissed);
     } else if (filter === 'ai_suggestion') {
         filteredParagraphs = allParagraphs
             .filter(p => {
@@ -935,7 +958,8 @@ const _ISSUE_BADGE_MAP = {
     glossary: { label: '術語不一致', cls: 'qc-issue-amber' },
     line_break: { label: '換行漂移', cls: 'qc-issue-amber' },
     punctuation: { label: '標點差異大', cls: 'qc-issue-amber' },
-    inline_boundary: { label: '行內格式不符', cls: 'qc-issue-amber' }
+    inline_boundary: { label: '行內格式不符', cls: 'qc-issue-amber' },
+    false_positive_suspect: { label: '疑似誤判', cls: 'qc-issue-sage' }
 };
 
 function _renderIssueBadges(para) {

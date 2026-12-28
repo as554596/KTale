@@ -54,7 +54,8 @@ def translate_txt_smart(txt_path, glossary, api_key, callback=None,
                        max_workers=10,
                        max_batch_chars=1800,
                        target_lang="zh-HK",
-                       output_language=None):
+                       output_language=None,
+                       post_replace_config=None):
     """
     Translate TXT using the smart translator (with quality detection and automatic retry)
 
@@ -113,6 +114,10 @@ def translate_txt_smart(txt_path, glossary, api_key, callback=None,
         if len(paragraphs) == 0:
             raise Exception("TXT 文件中沒有找到有效段落")
 
+        if post_replace_config is None and user_uid:
+            from language.traditional_converter import resolve_post_replace_config
+            post_replace_config = resolve_post_replace_config(user_uid=user_uid)
+
         # Use the smart translator
         smart_translator = SmartTranslator(
             client=client,
@@ -127,6 +132,7 @@ def translate_txt_smart(txt_path, glossary, api_key, callback=None,
             custom_prompt=custom_prompt,
             max_workers=workers,
             max_batch_chars=max_batch_chars,
+            post_replace_config=post_replace_config,
         )
 
         # Translate (with optional SQLite + in-memory checkpoint & resume)

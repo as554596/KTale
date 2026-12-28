@@ -42,9 +42,44 @@ def health():
     })
 
 
+def _collect_series_glossary(user_uid: str, series_id: str) -> list:
+    """Gather merged approved glossary entries across all volumes currently belonging to `series_id`."""
+    if not user_uid or not series_id:
+        return []
+    projs = [
+        p for p in db.list_projects(user_uid)
+        if ((p.get('meta') or {}).get('series_id') or '') == series_id
+    ]
+    projs.sort(key=lambda p: (
+        int((p.get('meta') or {}).get('volume_index') or 999999),
+        str(p.get('filename') or ''),
+    ))
+    merged = {}
+    for p in projs:
+        for item in db.to_translator_glossary(db.get_glossary(user_uid, p['id'])):
+            src = (item.get('src') or '').strip()
+            if not src or (item.get('review_action') or '') == 'drop':
+                continue
+            entry = dict(item)
+            entry['approved'] = True
+            if src not in merged:
+                merged[src] = entry
+            else:
+                ex = merged[src]
+                if not (ex.get('dst') or '').strip() and (entry.get('dst') or '').strip():
+                    ex['dst'] = entry['dst']
+                if not (ex.get('category') or '').strip() and (entry.get('category') or '').strip():
+                    ex['category'] = entry['category']
+                    ex['info'] = entry['category']
+                if not (ex.get('sibling_note') or '').strip() and (entry.get('sibling_note') or '').strip():
+                    ex['sibling_note'] = entry['sibling_note']
+                ex['frequency'] = max(int(ex.get('frequency') or 0), int(entry.get('frequency') or 0))
+    return list(merged.values())
+
+
 @projects_bp.route('/api/upload', methods=['POST'])
 def upload_file():
-    """Upload a file (EPUB or TXT)"""
+    """Upload a file (EPUB or TXT), with optional series grouping, cover attachment, and glossary inheritance."""
     from upload_handler import handle_upload
 
     if 'file' not in request.files:
@@ -64,18 +99,33 @@ def upload_file():
         return jsonify(result), 500
 
     if g.current_user:
+        user_uid = g.current_user['uid']
         meta = {'file_path': result.get('filepath', '')}
         series_id = (request.form.get('series_id') or '').strip()
         series_title = (request.form.get('series_title') or '').strip()
         raw_vol_idx = request.form.get('volume_index')
+        inherited_terms = []
         if series_id:
             meta['series_id'] = series_id
             if series_title:
                 meta['series_title'] = series_title
             if raw_vol_idx is not None and str(raw_vol_idx).strip().isdigit():
                 meta['volume_index'] = int(str(raw_vol_idx).strip())
+            inherited_terms = _collect_series_glossary(user_uid, series_id)
+
+        cover_file = request.files.get('cover')
+        cover_url = (request.form.get('cover_url') or '').strip()
+        if cover_file and getattr(cover_file, 'filename', ''):
+            cext = Path(cover_file.filename).suffix.lower()
+            if cext in ('.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg'):
+                cov_dest = Path(UPLOAD_FOLDER) / f"cover_{uuid.uuid4().hex[:12]}{cext}"
+                cover_file.save(str(cov_dest))
+                meta['cover_path'] = str(cov_dest)
+        elif cover_url:
+            meta['cover_url'] = cover_url
+
         project = db.create_project(
-            user_uid=g.current_user['uid'],
+            user_uid=user_uid,
             filename=result.get('filename') or secure_filename(file.filename),
             file_type=result.get('file_type', 'txt'),
             source_lang=request.form.get('source_lang', 'ko'),
@@ -83,10 +133,15 @@ def upload_file():
             status='uploaded',
             meta=meta,
         )
+        if inherited_terms:
+            db.save_glossary(user_uid, project['id'], inherited_terms, replace=True)
         result['project_id'] = project['id']
         result['series_id'] = series_id or None
+        result['series_title'] = series_title or None
+        result['inherited_glossary_count'] = len(inherited_terms)
     else:
         result['project_id'] = None
+        result['inherited_glossary_count'] = 0
     return jsonify(result)
 
 
@@ -160,15 +215,20 @@ def _resolve_task_target_lang(task_id: str, user_uid=None, fallback: str = 'zh-H
     return fallback
 
 
-def _prepare_normalized_download_copy(filepath: Path, target_lang: str, work_dir: Path = None):
+def _prepare_normalized_download_copy(
+    filepath: Path,
+    target_lang: str,
+    work_dir: Path = None,
+    post_replace_config=None,
+):
     """
-    Create a temporary normalized copy for Traditional Chinese EPUB/TXT downloads
-    without mutating original saved files. Returns (path_to_send, owned_tmp_dir_or_None).
+    Create a temporary normalized copy for EPUB/TXT downloads using user's
+    post-replace config (or default Traditional Chinese rules) without mutating originals.
     """
     from language.traditional_converter import normalize_output_language
     from quality.batch_replacement import normalize_file_default_traditional_rules
 
-    if normalize_output_language(target_lang) == 'simplified':
+    if post_replace_config is None and normalize_output_language(target_lang) == 'simplified':
         return filepath, None
     ext = filepath.suffix.lower()
     if ext not in ('.epub', '.txt'):
@@ -183,7 +243,11 @@ def _prepare_normalized_download_copy(filepath: Path, target_lang: str, work_dir
     tmp_copy = target_dir / f"norm_{len(list(target_dir.iterdir())):03d}{ext}"
     shutil.copy2(str(filepath), str(tmp_copy))
     try:
-        changed = normalize_file_default_traditional_rules(str(tmp_copy), target_lang=target_lang)
+        changed = normalize_file_default_traditional_rules(
+            str(tmp_copy),
+            target_lang=target_lang,
+            post_replace_config=post_replace_config,
+        )
     except Exception:
         changed = False
     if changed:
@@ -242,8 +306,10 @@ def download_result(task_id):
     if not _is_safe_download_path(filepath) or not filepath.exists():
         return jsonify({'status': 'error', 'error': '文件不存在'}), 404
 
+    from language.traditional_converter import resolve_post_replace_config
     target_lang = _resolve_task_target_lang(task_id, user_uid=user_uid)
-    send_path, owned_norm_dir = _prepare_normalized_download_copy(filepath, target_lang)
+    pr_cfg = resolve_post_replace_config(user_uid=user_uid)
+    send_path, owned_norm_dir = _prepare_normalized_download_copy(filepath, target_lang, post_replace_config=pr_cfg)
     resp = send_file(
         str(send_path),
         as_attachment=True,
@@ -357,6 +423,8 @@ def download_batch_zip():
     if not resolved_items:
         return jsonify({'status': 'error', 'error': '找不到可下載的翻譯文件'}), 404
 
+    from language.traditional_converter import resolve_post_replace_config
+    zip_pr_cfg = resolve_post_replace_config(user_uid=user_uid)
     tmp_norm_dir = Path(tempfile.mkdtemp(prefix='ktale_zip_norm_'))
     fd, tmp_zip_path = tempfile.mkstemp(suffix='.zip')
     os.close(fd)
@@ -364,7 +432,9 @@ def download_batch_zip():
         with zipfile.ZipFile(tmp_zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
             for tid, filepath, arc_name in resolved_items:
                 tlang = _resolve_task_target_lang(tid, user_uid=user_uid)
-                norm_path, _ = _prepare_normalized_download_copy(filepath, tlang, work_dir=tmp_norm_dir)
+                norm_path, _ = _prepare_normalized_download_copy(
+                    filepath, tlang, work_dir=tmp_norm_dir, post_replace_config=zip_pr_cfg
+                )
                 zf.write(str(norm_path), arcname=arc_name)
     except Exception as exc:
         shutil.rmtree(tmp_norm_dir, ignore_errors=True)
@@ -1019,7 +1089,12 @@ def _translate_book_title_with_default_api(
 
 @projects_bp.route('/api/epub/merge', methods=['POST'])
 def api_merge_epub():
-    """Losslessly merge 2+ uploaded and/or saved project EPUBs in user-chosen order."""
+    """Losslessly merge 2+ EPUBs (or TXT volumes auto-converted with TOC & cover) in user-chosen order."""
+    from epub.epub_builder import (
+        build_epub_from_txt_volumes,
+        fetch_cover_from_url,
+        generate_svg_cover,
+    )
     from epub.epub_merger import (
         build_merged_download_filename,
         extract_first_epub_title,
@@ -1048,6 +1123,8 @@ def api_merge_epub():
             llm_base_url = str(body.get('base_url') or '').strip()
             llm_model = str(body.get('model') or '').strip()
             output_language = str(body.get('output_language') or 'zh-TW').strip()
+            cover_url = str(body.get('cover_url') or '').strip()
+            cover_palette = str(body.get('cover_palette') or '').strip()
             uploaded_files = []
             cover_file = None
         else:
@@ -1061,6 +1138,8 @@ def api_merge_epub():
             llm_base_url = str(request.form.get('base_url') or '').strip()
             llm_model = str(request.form.get('model') or '').strip()
             output_language = str(request.form.get('output_language') or 'zh-TW').strip()
+            cover_url = str(request.form.get('cover_url') or '').strip()
+            cover_palette = str(request.form.get('cover_palette') or '').strip()
             uploaded_files = [
                 f for f in (request.files.getlist('files') or request.files.getlist('file'))
                 if f and getattr(f, 'filename', '')
@@ -1097,13 +1176,16 @@ def api_merge_epub():
 
         if not isinstance(items_spec, list) or len(items_spec) < 2:
             _cleanup()
-            return jsonify({'status': 'error', 'error': '請至少選擇 2 本 EPUB 檔案進行合併'}), 400
+            return jsonify({'status': 'error', 'error': '請至少選擇 2 本檔案進行合併'}), 400
 
         resolved_sources = []
         first_label = ''
         saved_uploads = {}
+        had_txt_source = False
+        first_project_cover_path = ''
+        first_project_cover_url = ''
 
-        for spec in items_spec:
+        for idx_spec, spec in enumerate(items_spec):
             if not isinstance(spec, dict):
                 continue
             kind = str(spec.get('type') or '').strip().lower()
@@ -1115,11 +1197,30 @@ def api_merge_epub():
                 if err is not None:
                     _cleanup()
                     return err
-                if fpath.suffix.lower() != '.epub':
+                ext = fpath.suffix.lower()
+                if ext not in ('.epub', '.txt'):
                     _cleanup()
-                    return jsonify({'status': 'error', 'error': f'僅支援合併 EPUB 檔案（{dl_name} 為 {fpath.suffix}）'}), 400
-                label = re.sub(r'(\.zh)?\.epub$', '', dl_name, flags=re.IGNORECASE).strip() or fpath.stem
-                resolved_sources.append((fpath, label))
+                    return jsonify({'status': 'error', 'error': f'僅支援合併 EPUB 或 TXT 檔案（{dl_name} 為 {fpath.suffix}）'}), 400
+                if user_uid and not first_project_cover_path and not first_project_cover_url:
+                    proj_obj = db.get_project(pid, user_uid=user_uid) or {}
+                    pmeta = proj_obj.get('meta') or {}
+                    first_project_cover_path = str(pmeta.get('cover_path') or '')
+                    first_project_cover_url = str(pmeta.get('cover_url') or '')
+
+                label = re.sub(r'(\.zh)?\.(epub|txt)$', '', dl_name, flags=re.IGNORECASE).strip() or fpath.stem
+                if ext == '.txt':
+                    had_txt_source = True
+                    conv_epub = tmp_dir / f'proj_txt_{idx_spec:03d}.epub'
+                    build_epub_from_txt_volumes(
+                        [(fpath, label)],
+                        conv_epub,
+                        title=label,
+                        author=author or '',
+                        language=language or 'zh-TW',
+                    )
+                    resolved_sources.append((conv_epub, label))
+                else:
+                    resolved_sources.append((fpath, label))
                 if not first_label:
                     first_label = label
             elif kind == 'file':
@@ -1130,20 +1231,34 @@ def api_merge_epub():
                     return jsonify({'status': 'error', 'error': '上傳檔案索引無效'}), 400
                 if fidx < 0 or fidx >= len(uploaded_files):
                     _cleanup()
-                    return jsonify({'status': 'error', 'error': '找不到對應的上傳 EPUB 檔案'}), 400
+                    return jsonify({'status': 'error', 'error': '找不到對應的上傳檔案'}), 400
                 if fidx not in saved_uploads:
                     up = uploaded_files[fidx]
                     orig_name = Path(up.filename or f'book_{fidx}.epub').name
-                    if not orig_name.lower().endswith('.epub'):
+                    low_name = orig_name.lower()
+                    if not (low_name.endswith('.epub') or low_name.endswith('.txt')):
                         _cleanup()
-                        return jsonify({'status': 'error', 'error': f'不支援的檔案格式：{orig_name}，僅支援 .epub'}), 400
-                    dest_path = tmp_dir / f'src_{fidx:03d}.epub'
-                    up.save(str(dest_path))
-                    epub_err = validate_epub_archive(dest_path)
-                    if epub_err:
-                        _cleanup()
-                        return jsonify({'status': 'error', 'error': f'{orig_name}: {epub_err}'}), 400
+                        return jsonify({'status': 'error', 'error': f'不支援的檔案格式：{orig_name}，僅支援 .epub 或 .txt'}), 400
                     clean_stem = re.sub(r'^(?:\d{10,16}[_-]+)+', '', Path(orig_name).stem).strip() or f'Book {fidx + 1}'
+                    if low_name.endswith('.txt'):
+                        had_txt_source = True
+                        raw_txt_path = tmp_dir / f'src_{fidx:03d}.txt'
+                        up.save(str(raw_txt_path))
+                        dest_path = tmp_dir / f'src_{fidx:03d}.epub'
+                        build_epub_from_txt_volumes(
+                            [(raw_txt_path, clean_stem)],
+                            dest_path,
+                            title=clean_stem,
+                            author=author or '',
+                            language=language or 'zh-TW',
+                        )
+                    else:
+                        dest_path = tmp_dir / f'src_{fidx:03d}.epub'
+                        up.save(str(dest_path))
+                        epub_err = validate_epub_archive(dest_path)
+                        if epub_err:
+                            _cleanup()
+                            return jsonify({'status': 'error', 'error': f'{orig_name}: {epub_err}'}), 400
                     saved_uploads[fidx] = (dest_path, clean_stem)
                 resolved_sources.append(saved_uploads[fidx])
                 if not first_label:
@@ -1151,7 +1266,7 @@ def api_merge_epub():
 
         if len(resolved_sources) < 2:
             _cleanup()
-            return jsonify({'status': 'error', 'error': '請至少提供 2 本有效的 EPUB 檔案進行合併'}), 400
+            return jsonify({'status': 'error', 'error': '請至少提供 2 本有效的 EPUB / TXT 檔案進行合併'}), 400
 
         cover_bytes = None
         cover_filename = None
@@ -1166,6 +1281,16 @@ def api_merge_epub():
                 _cleanup()
                 return jsonify({'status': 'error', 'error': '封面圖片不可超過 10MB'}), 400
             cover_filename = cname
+        elif cover_url or first_project_cover_url:
+            try:
+                cover_bytes, cover_filename = fetch_cover_from_url(cover_url or first_project_cover_url)
+            except Exception as cov_exc:
+                if cover_url:
+                    _cleanup()
+                    return jsonify({'status': 'error', 'error': f'抓取封面圖片失敗: {cov_exc}'}), 400
+        elif first_project_cover_path and os.path.exists(first_project_cover_path):
+            cover_bytes = Path(first_project_cover_path).read_bytes()
+            cover_filename = Path(first_project_cover_path).name
 
         effective_title = title
         title_note = 'disabled'
@@ -1191,6 +1316,14 @@ def api_merge_epub():
             if combined_title:
                 effective_title = combined_title
 
+        if not cover_bytes and (had_txt_source or cover_palette):
+            cover_bytes = generate_svg_cover(
+                effective_title or first_label or '合集書籍',
+                author=author,
+                palette=cover_palette or 'pine',
+            )
+            cover_filename = 'cover.svg'
+
         merged_out = tmp_dir / 'merged.epub'
         meta = merge_epubs(
             resolved_sources,
@@ -1202,7 +1335,7 @@ def api_merge_epub():
             cover_filename=cover_filename,
             strip_fonts=strip_fonts,
         )
-        from language.traditional_converter import normalize_output_language
+        from language.traditional_converter import normalize_output_language, resolve_post_replace_config
         from quality.batch_replacement import normalize_file_default_traditional_rules
 
         merge_target_lang = output_language
@@ -1212,8 +1345,13 @@ def api_merge_epub():
         )
         if first_proj_id and not request.values.get('output_language') and not (request.is_json and (request.get_json(silent=True) or {}).get('output_language')):
             merge_target_lang = _resolve_task_target_lang(str(first_proj_id), user_uid=user_uid, fallback=merge_target_lang or 'zh-HK')
-        if normalize_output_language(merge_target_lang or 'zh-HK') != 'simplified':
-            normalize_file_default_traditional_rules(str(merged_out), target_lang=merge_target_lang or 'zh-HK')
+        merge_pr_cfg = resolve_post_replace_config(user_uid=user_uid)
+        if merge_pr_cfg is not None or normalize_output_language(merge_target_lang or 'zh-HK') != 'simplified':
+            normalize_file_default_traditional_rules(
+                str(merged_out),
+                target_lang=merge_target_lang or 'zh-HK',
+                post_replace_config=merge_pr_cfg,
+            )
         default_stem = f"{first_label}_合集" if first_label else "merged_book"
         dl_filename = build_merged_download_filename(
             raw_filename or effective_title or meta.get('title') or first_label,
@@ -1237,3 +1375,217 @@ def api_merge_epub():
     except Exception as exc:
         _cleanup()
         return jsonify({'status': 'error', 'error': f'EPUB 合併失敗: {exc}'}), 500
+
+
+@projects_bp.route('/api/epub/cover-candidates', methods=['POST'])
+def api_epub_cover_candidates():
+    """Search candidate book covers by title/query plus always-available generated typographic SVG covers."""
+    from epub.epub_builder import _build_default_image_query, _clean_cover_search_title, search_cover_candidates
+
+    data = request.get_json(silent=True) or {}
+    title = str(data.get('title') or '').strip()
+    author = str(data.get('author') or '').strip()
+    query = str(data.get('query') or '').strip()
+    resolved_query = query or _build_default_image_query(_clean_cover_search_title(title), author=author)
+    candidates = search_cover_candidates(title, author=author, query_override=query)
+    return jsonify({'status': 'success', 'query': resolved_query, 'candidates': candidates})
+
+
+@projects_bp.route('/api/epub/inspect-chapters', methods=['POST'])
+def api_inspect_epub_chapters():
+    """Inspect editable chapters/TOC from uploaded EPUB/TXT files or saved projects."""
+    from epub.epub_builder import inspect_chapters_from_file
+
+    user_uid = g.current_user['uid'] if g.current_user else None
+    tmp_dir = Path(tempfile.mkdtemp(prefix='ktale_toc_inspect_'))
+    try:
+        if 'file' in request.files and request.files['file'] and request.files['file'].filename:
+            up = request.files['file']
+            orig_name = Path(up.filename).name
+            ext = Path(orig_name).suffix.lower()
+            if ext not in ('.epub', '.txt'):
+                return jsonify({'status': 'error', 'error': '僅支援 .epub 與 .txt 檔案'}), 400
+            tmp_file = tmp_dir / f'inspect{ext}'
+            up.save(str(tmp_file))
+            info = inspect_chapters_from_file(tmp_file, fallback_title=Path(orig_name).stem)
+            return jsonify({'status': 'success', **info})
+
+        data = request.get_json(silent=True) or {}
+        raw_ids = data.get('project_ids') or ([data.get('project_id')] if data.get('project_id') else [])
+        project_ids = [str(x).strip() for x in raw_ids if str(x or '').strip()]
+        if not project_ids:
+            return jsonify({'status': 'error', 'error': '請先選擇專案或上傳 EPUB/TXT 檔案'}), 400
+
+        combined_chapters = []
+        first_info = None
+        for idx, pid in enumerate(project_ids):
+            fpath, dl_name, err = _locate_downloadable_result(pid, user_uid)
+            if err is not None:
+                # Fallback to uploaded source file if untranslated yet
+                if user_uid:
+                    proj = db.get_project(pid, user_uid=user_uid)
+                    if proj:
+                        src_p = (proj.get('meta') or {}).get('file_path')
+                        if src_p and Path(src_p).exists():
+                            fpath = Path(src_p)
+                            dl_name = proj.get('original_filename') or proj.get('filename') or fpath.name
+                            err = None
+            if err is not None:
+                return err
+            clean_stem = re.sub(r'(\.zh)?\.(epub|txt)$', '', dl_name or fpath.name, flags=re.IGNORECASE).strip() or f'第 {idx + 1} 卷'
+            info = inspect_chapters_from_file(fpath, fallback_title=clean_stem)
+            if first_info is None:
+                first_info = info
+            for ch in info['chapters']:
+                ch_copy = dict(ch)
+                ch_copy['id'] = f"ch_{len(combined_chapters)}"
+                if len(project_ids) > 1 and not str(ch_copy['title']).startswith(clean_stem):
+                    ch_copy['title'] = f"{clean_stem} · {ch_copy['title']}"
+                combined_chapters.append(ch_copy)
+
+        return jsonify({
+            'status': 'success',
+            'title': (first_info or {}).get('title') or '書籍合集',
+            'author': (first_info or {}).get('author') or '',
+            'has_cover': bool((first_info or {}).get('has_cover')),
+            'file_type': (first_info or {}).get('file_type') or 'epub',
+            'chapters': combined_chapters,
+        })
+    except ValueError as exc:
+        return jsonify({'status': 'error', 'error': str(exc)}), 400
+    except Exception as exc:
+        return jsonify({'status': 'error', 'error': f'解析章節目錄失敗: {exc}'}), 500
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@projects_bp.route('/api/epub/rebuild-chapters', methods=['POST'])
+def api_rebuild_epub_chapters():
+    """Rebuild an EPUB with edited chapters/TOC (nav.xhtml + toc.ncx) and optional custom/URL/SVG cover."""
+    from epub.epub_builder import fetch_cover_from_url, rebuild_epub_chapters
+    from epub.epub_merger import build_merged_download_filename
+    from language.traditional_converter import normalize_output_language, resolve_post_replace_config
+    from quality.batch_replacement import normalize_file_default_traditional_rules
+
+    user_uid = g.current_user['uid'] if g.current_user else None
+    tmp_dir = Path(tempfile.mkdtemp(prefix='ktale_toc_build_'))
+
+    def _cleanup():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    try:
+        if request.is_json:
+            body = request.get_json(silent=True) or {}
+            chapters = body.get('chapters') or []
+            title = str(body.get('title') or '').strip()
+            author = str(body.get('author') or '').strip()
+            language = str(body.get('language') or 'zh-TW').strip()
+            project_id = str(body.get('project_id') or '').strip()
+            cover_url = str(body.get('cover_url') or '').strip()
+            cover_palette = str(body.get('cover_palette') or 'pine').strip()
+            save_to_project = bool(body.get('save_to_project', False))
+            src_file = None
+            cover_file = None
+        else:
+            raw_ch = request.form.get('chapters') or '[]'
+            try:
+                chapters = json.loads(raw_ch)
+            except ValueError:
+                _cleanup()
+                return jsonify({'status': 'error', 'error': 'chapters 格式無效'}), 400
+            title = str(request.form.get('title') or '').strip()
+            author = str(request.form.get('author') or '').strip()
+            language = str(request.form.get('language') or 'zh-TW').strip()
+            project_id = str(request.form.get('project_id') or '').strip()
+            cover_url = str(request.form.get('cover_url') or '').strip()
+            cover_palette = str(request.form.get('cover_palette') or 'pine').strip()
+            save_to_project = _parse_bool_flag(request.form.get('save_to_project'), default=False)
+            src_file = request.files.get('file')
+            cover_file = request.files.get('cover')
+
+        if not isinstance(chapters, list) or not chapters:
+            _cleanup()
+            return jsonify({'status': 'error', 'error': '請至少保留 1 個章節'}), 400
+
+        source_epub_path = None
+        if src_file and getattr(src_file, 'filename', ''):
+            ext = Path(src_file.filename).suffix.lower()
+            if ext == '.epub':
+                tmp_src = tmp_dir / 'src.epub'
+                src_file.save(str(tmp_src))
+                source_epub_path = tmp_src
+        elif project_id:
+            fpath, _dl, err = _locate_downloadable_result(project_id, user_uid)
+            if err is None and fpath.suffix.lower() == '.epub':
+                source_epub_path = fpath
+
+        cover_bytes = None
+        cover_filename = None
+        if cover_file and getattr(cover_file, 'filename', ''):
+            cname = Path(cover_file.filename).name
+            cext = Path(cname).suffix.lower()
+            if cext not in ('.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg'):
+                _cleanup()
+                return jsonify({'status': 'error', 'error': '封面圖片僅支援 JPG、PNG、WEBP、GIF 或 SVG'}), 400
+            cover_bytes = cover_file.read()
+            cover_filename = cname
+        elif cover_url:
+            cover_bytes, cover_filename = fetch_cover_from_url(cover_url)
+        elif project_id and user_uid:
+            proj_obj = db.get_project(project_id, user_uid=user_uid) or {}
+            pmeta = proj_obj.get('meta') or {}
+            if pmeta.get('cover_path') and os.path.exists(pmeta['cover_path']):
+                cover_bytes = Path(pmeta['cover_path']).read_bytes()
+                cover_filename = Path(pmeta['cover_path']).name
+            elif pmeta.get('cover_url'):
+                try:
+                    cover_bytes, cover_filename = fetch_cover_from_url(pmeta['cover_url'])
+                except Exception:
+                    pass
+
+        out_epub = tmp_dir / 'rebuilt.epub'
+        meta = rebuild_epub_chapters(
+            chapters,
+            out_epub,
+            source_epub_path=source_epub_path,
+            title=title or None,
+            author=author or None,
+            language=language or 'zh-TW',
+            cover_bytes=cover_bytes,
+            cover_filename=cover_filename,
+            cover_palette=cover_palette or 'pine',
+        )
+
+        pr_cfg = resolve_post_replace_config(user_uid=user_uid)
+        t_lang = _resolve_task_target_lang(project_id, user_uid=user_uid) if project_id else 'zh-HK'
+        if pr_cfg is not None or normalize_output_language(t_lang) != 'simplified':
+            normalize_file_default_traditional_rules(str(out_epub), target_lang=t_lang, post_replace_config=pr_cfg)
+
+        if save_to_project and project_id and user_uid and db.check_project_ownership(project_id, user_uid) == 'ok':
+            proj = db.get_project(project_id, user_uid=user_uid) or {}
+            pmeta = proj.get('meta') or {}
+            existing_res = pmeta.get('result_file') or ''
+            if existing_res and str(existing_res).lower().endswith('.epub') and os.path.exists(existing_res):
+                shutil.copy2(str(out_epub), existing_res)
+            else:
+                from app_state import OUTPUT_FOLDER
+                os.makedirs(OUTPUT_FOLDER, exist_ok=True)
+                dest_res = Path(OUTPUT_FOLDER) / f"{project_id}_edited.epub"
+                shutil.copy2(str(out_epub), str(dest_res))
+                db.update_project(project_id, user_uid=user_uid, meta={'result_file': str(dest_res)})
+
+        dl_name = build_merged_download_filename(title or meta.get('title') or 'edited_book', default_stem='edited_book')
+        resp = send_file(
+            str(out_epub),
+            mimetype='application/epub+zip',
+            as_attachment=True,
+            download_name=dl_name,
+        )
+        resp.call_on_close(_cleanup)
+        return resp
+    except ValueError as exc:
+        _cleanup()
+        return jsonify({'status': 'error', 'error': str(exc)}), 400
+    except Exception as exc:
+        _cleanup()
+        return jsonify({'status': 'error', 'error': f'重建 EPUB 失敗: {exc}'}), 500
