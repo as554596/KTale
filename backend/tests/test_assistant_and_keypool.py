@@ -1279,3 +1279,89 @@ def test_full_review_includes_narration_pronoun_drift_check_and_accepts_pronoun_
     assert '向他跪下的下級神官' in sg['suggested_dst']
 
 
+def test_full_review_6plus3_context_compact_json_and_grouped_name_ids(tmp_path, monkeypatch):
+    import quality.full_book_reviewer as fbr
+    import quality.quality_checker as qc
+
+    assert fbr.CONTEXT_BEFORE == 6
+    assert fbr.CONTEXT_AFTER == 3
+
+    # Verify compact JSON serialization in build_review_prompts (no ": " or ", " separators)
+    ctx_items = [
+        qc.ReviewItem(segment_id=f'ctx-b{i}', src=f'앞문장{i}', dst=f'前文{i}')
+        for i in range(6)
+    ] + [
+        qc.ReviewItem(segment_id=f'ctx-a{i}', src=f'뒷문장{i}', dst=f'後文{i}')
+        for i in range(3)
+    ]
+    rev_items = [
+        qc.ReviewItem(segment_id='0', src='이현이 걸어갔다.', dst='李賢走了過去。'),
+        qc.ReviewItem(segment_id='1', src='수진이 대답했다.', dst='秀真回答了。'),
+        qc.ReviewItem(segment_id='2', src='이현은 웃었다.', dst='李賢笑了。'),
+    ]
+    sys_prompt, user_prompt = qc.build_review_prompts(
+        rev_items,
+        context_items=ctx_items,
+        source_lang='Korean',
+        target_lang='zh-TW',
+    )
+    assert '"ids"' in sys_prompt
+    assert '{"src":"앞문장0","dst":"前文0"}' in user_prompt
+    assert '{"id":"0","src":"이현이 걸어갔다.","dst":"李賢走了過去。"}' in user_prompt
+    assert '{"src": ' not in user_prompt
+    assert '{"id": ' not in user_prompt
+
+    # Verify grouped "ids" expansion + end-to-end full_book_reviewer flow
+    test_db = str(tmp_path / 'ktale_grouped_ids.db')
+    db.init_db(test_db)
+    monkeypatch.setenv('DB_PATH', test_db)
+
+    uid = 'user-grp-1'
+    pid = 'grp-vol-1'
+    db.upsert_user(uid, email='grp@example.com')
+    db.create_project(uid, 'grp.txt', 'txt', project_id=pid)
+    db.upsert_chunk(pid, 0, 0, '이현이 문을 열었다.', '李賢打開了門。', status='completed', user_uid=uid)
+    db.upsert_chunk(pid, 0, 1, '아무 일도 없었다.', '什麼事都沒發生。', status='completed', user_uid=uid)
+    db.upsert_chunk(pid, 0, 2, '이현은 고개를 저었다.', '李賢搖了搖頭。', status='completed', user_uid=uid)
+
+    seen_prompts = []
+
+    class _GroupedCompletions:
+        def create(self, **kwargs):
+            seen_prompts.append(kwargs.get('messages') or [])
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=(
+                    '{"ids":["0","2"],"old":"李賢","new":"李憲","issue":"name",'
+                    '"term":"이현","term_to":"李憲","reason":"統一譯名為李憲"}'
+                )))],
+                usage=SimpleNamespace(total_tokens=40),
+            )
+
+    monkeypatch.setattr(
+        fbr,
+        '_build_openai_client',
+        lambda *a, **kw: SimpleNamespace(chat=SimpleNamespace(completions=_GroupedCompletions())),
+    )
+
+    snap = fbr.run_full_book_review_agent(
+        job_id='job-grp-1',
+        user_uid=uid,
+        project_ids=[pid],
+        api_key='sk-test',
+        base_url='https://api.deepseek.com',
+        model='deepseek-chat',
+        batch_size=30,
+        concurrency=1,
+    )
+    assert snap['status'] == 'completed'
+    assert len(seen_prompts) == 1
+    user_msg = seen_prompts[0][1]['content']
+    assert '{"id":"0","src":"이현이 문을 열었다.","dst":"李賢打開了門。"}' in user_msg
+    by_seg = {s['segment_id']: s for s in snap['suggestions']}
+    assert set(by_seg.keys()) == {f'{pid}:0', f'{pid}:2'}
+    assert by_seg[f'{pid}:0']['suggested_dst'] == '李憲打開了門。'
+    assert by_seg[f'{pid}:2']['suggested_dst'] == '李憲搖了搖頭。'
+    assert by_seg[f'{pid}:0']['term_to'] == '李憲'
+
+
+

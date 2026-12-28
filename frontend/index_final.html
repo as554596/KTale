@@ -927,6 +927,10 @@
                                     <div class="txt-regex-sub">點選預設正則可即時查看識別到的章節數；亦可手寫正則或讓 AI 抽取標題樣本推斷（極省 Token）。</div>
                                 </div>
                                 <div class="txt-regex-header-actions">
+                                    <label class="txt-regex-max-tokens" title="AI 推斷章節正則時的 max_tokens 輸出上限（預設 10000；推理模型若輸出被截斷可再調高）">
+                                        <span>max_tokens</span>
+                                        <input type="number" class="form-input" id="txtRegexAiMaxTokens" min="256" max="32768" step="512" value="10000" onchange="saveTxtRegexAiPrefs()">
+                                    </label>
                                     <button type="button" class="btn btn-secondary btn-sm" id="btnScanTxtRegex" onclick="scanTxtRegexPresets(true)">掃描各正則</button>
                                     <button type="button" class="btn btn-primary btn-sm" id="btnAiGenTxtRegex" onclick="generateTxtChapterRegexWithAi()">AI 自動寫正則</button>
                                 </div>

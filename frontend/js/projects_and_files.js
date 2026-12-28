@@ -3118,7 +3118,36 @@ function _setTxtRegexStatus(msg, variant = '') {
     el.textContent = msg;
 }
 
+const TXT_REGEX_MAX_TOKENS_PREF_KEY = 'ktale_txt_regex_ai_max_tokens';
+let _txtRegexPrefsLoaded = false;
+
+function _getTxtRegexAiMaxTokens() {
+    const el = document.getElementById('txtRegexAiMaxTokens');
+    if (el && !_txtRegexPrefsLoaded) {
+        _txtRegexPrefsLoaded = true;
+        try {
+            const saved = parseInt(localStorage.getItem(TXT_REGEX_MAX_TOKENS_PREF_KEY) || '', 10);
+            if (Number.isFinite(saved) && saved >= 256 && saved <= 32768) {
+                el.value = String(saved);
+            }
+        } catch (_) { /* ignore */ }
+    }
+    const raw = parseInt(el?.value || '10000', 10);
+    const clamped = Number.isFinite(raw) ? Math.max(256, Math.min(32768, raw)) : 10000;
+    if (el && String(el.value) !== String(clamped)) el.value = String(clamped);
+    return clamped;
+}
+
+function saveTxtRegexAiPrefs() {
+    _txtRegexPrefsLoaded = true;
+    const val = _getTxtRegexAiMaxTokens();
+    try {
+        localStorage.setItem(TXT_REGEX_MAX_TOKENS_PREF_KEY, String(val));
+    } catch (_) { /* ignore */ }
+}
+
 function _renderTxtRegexPresets() {
+    _getTxtRegexAiMaxTokens();
     const grid = document.getElementById('txtRegexPresetGrid');
     if (!grid) return;
     const presets = _txtRegexState.presets || [];
@@ -3306,23 +3335,37 @@ async function generateTxtChapterRegexWithAi() {
             ? (state.apiConfigs.find(c => c.is_default) || state.apiConfigs[0])
             : null;
         const apiConfigId = inlineKey ? '' : (selectCfgId || settingsCfgId || (defaultCfg && defaultCfg.id) || '');
+        const baseUrl = document.getElementById('translateApiUrl')?.value.trim() || settings.translate_api_url || '';
+        const model = document.getElementById('translateApiModel')?.value.trim() || settings.translate_api_model || '';
+        const maxTokens = _getTxtRegexAiMaxTokens();
+        saveTxtRegexAiPrefs();
+        extra.max_tokens = maxTokens;
         if (apiConfigId) {
             extra.api_config_id = apiConfigId;
-        } else {
-            const baseUrl = document.getElementById('translateApiUrl')?.value.trim() || settings.translate_api_url || '';
-            const model = document.getElementById('translateApiModel')?.value.trim() || settings.translate_api_model || '';
-            if (baseUrl) extra.base_url = baseUrl;
-            if (model) extra.model = model;
         }
+        if (baseUrl) extra.base_url = baseUrl;
+        if (model) extra.model = model;
 
-        const req = _buildTxtQueueRequestBody(extra);
-        const resp = await apiFetch('/api/epub/txt-regex-ai', {
+        let req = _buildTxtQueueRequestBody(extra);
+        let resp = await apiFetch('/api/epub/txt-regex-ai', {
             method: 'POST',
             headers: req.headers,
             body: req.body,
             byokRole: 'translate',
         });
-        const data = await resp.json();
+        let data = await resp.json().catch(() => ({}));
+        if (!resp.ok && _txtRegexState.previewToken) {
+            // Token may have expired or belong to another worker; clear cache and retry with full items payload
+            _txtRegexState.previewToken = '';
+            req = _buildTxtQueueRequestBody(extra);
+            resp = await apiFetch('/api/epub/txt-regex-ai', {
+                method: 'POST',
+                headers: req.headers,
+                body: req.body,
+                byokRole: 'translate',
+            });
+            data = await resp.json().catch(() => ({}));
+        }
         if (!resp.ok || data.status !== 'success') {
             throw new Error(data.error || 'AI 生成正則失敗');
         }

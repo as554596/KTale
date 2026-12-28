@@ -1471,6 +1471,114 @@ def test_upload_auto_translates_book_title_when_api_works_and_falls_back_safely(
     assert _clean_cover_search_title(j_v1["filename"]) == "천사는 천칭이 기울길 기다리지 않는다"
 
 
+def test_ai_txt_regex_handles_unescaped_json_reasoning_retry_and_exclamation_headings():
+    from types import SimpleNamespace
+    from epub.epub_builder import extract_txt_heading_samples_for_ai, generate_txt_chapter_regex_with_ai
+
+    txt_sample = (
+        "1화. 사랑을 모르는 당신이 불쌍해요!\n"
+        "\"잠깐만요!\" 그녀가 소리쳤다.\n"
+        "그는 천천히 고개를 저었다.\n\n"
+        "2화. 두 번째 만남?\n"
+        "본문 문장입니다.\n\n"
+        "3화. 세 번째 장!\n"
+        "또 다른 본문입니다.\n"
+    )
+    samples = extract_txt_heading_samples_for_ai([("v1", txt_sample)])
+    # Exclamation/question chapter headings must NOT be miscategorized as negatives
+    assert not any("1화." in neg for neg in samples["negatives"])
+    assert any("1화." in pos for pos in samples["positives"])
+    assert samples["clusters"] and samples["clusters"][0]["count"] >= 3
+
+    calls = []
+
+    class _RetryCompletions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                # Simulate thinking model putting output in reasoning_content AND returning a 0-match regex
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="", reasoning_content='{"regex": "^NO_MATCH_999$", "reason": "wrong"}'))],
+                    usage=SimpleNamespace(prompt_tokens=120, completion_tokens=80, total_tokens=200),
+                )
+            # Simulate common LLM single-backslash JSON escape inside regex string: ^\d+화\.
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=r'{"regex": "^\d+화\..+$", "reason": "匹配 數字화. 標題"}'))],
+                usage=SimpleNamespace(prompt_tokens=160, completion_tokens=30, total_tokens=190),
+            )
+
+    res = generate_txt_chapter_regex_with_ai(
+        [("v1", txt_sample)],
+        client=SimpleNamespace(chat=SimpleNamespace(completions=_RetryCompletions())),
+        model="deepseek-reasoner",
+    )
+    assert len(calls) == 2
+    assert calls[0]["max_tokens"] == 10000
+    assert res["regex"] == r"^\d+화\..+$"
+    assert res["max_tokens"] == 10000
+    assert res["usage"]["total_tokens"] == 390
+
+    # Custom user-specified max_tokens is honored
+    calls.clear()
+    res_custom = generate_txt_chapter_regex_with_ai(
+        [("v1", txt_sample)],
+        client=SimpleNamespace(chat=SimpleNamespace(completions=_RetryCompletions())),
+        model="deepseek-reasoner",
+        max_tokens=16384,
+    )
+    assert calls[0]["max_tokens"] == 16384
+    assert res_custom["max_tokens"] == 16384
+
+    # Both attempts fail -> automatic fallback to best-matching built-in preset
+    class _AlwaysBadCompletions:
+        def create(self, **kwargs):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"regex":"^NEVER_MATCH_ANYTHING$","reason":"bad"}'))],
+                usage=SimpleNamespace(prompt_tokens=50, completion_tokens=20, total_tokens=70),
+            )
+
+    res_fb = generate_txt_chapter_regex_with_ai(
+        [("v1", txt_sample)],
+        client=SimpleNamespace(chat=SimpleNamespace(completions=_AlwaysBadCompletions())),
+        model="deepseek-chat",
+    )
+    assert "內建規則" in res_fb["reason"]
+    assert res_fb["usage"]["total_tokens"] == 140
+
+
+def test_api_txt_regex_ai_forwards_custom_max_tokens(client, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import routes.projects_bp as pbp
+
+    db.upsert_user("uid-epub-a", "epuba@example.com", "EPUB User A", "password")
+    headers = {"Authorization": "Bearer token-epub-a", "X-User-API-Key": "sk-test"}
+    txt_p = tmp_path / "chap.txt"
+    txt_p.write_text("1화. 시작\n본문입니다.\n\n2화. 전개\n내용입니다.\n", encoding="utf-8")
+    proj = db.create_project("uid-epub-a", "chap.txt", "txt", status="uploaded", meta={"file_path": str(txt_p)})
+
+    seen_calls = []
+
+    class _CapCompletions:
+        def create(self, **kwargs):
+            seen_calls.append(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=r'{"regex":"^\\d+화\\..+$","reason":"ok"}'))],
+                usage=SimpleNamespace(prompt_tokens=40, completion_tokens=15, total_tokens=55),
+            )
+
+    monkeypatch.setattr(pbp, "_build_openai_client", lambda *a, **kw: SimpleNamespace(chat=SimpleNamespace(completions=_CapCompletions())))
+    resp = client.post(
+        "/api/epub/txt-regex-ai",
+        headers=headers,
+        json={"items": [{"type": "project", "id": proj["id"]}], "model": "deepseek-chat", "max_tokens": 12288},
+    )
+    assert resp.status_code == 200
+    j = resp.get_json()
+    assert j["status"] == "success"
+    assert j["max_tokens"] == 12288
+    assert seen_calls and seen_calls[0]["max_tokens"] == 12288
+
+
 def test_save_epub_project_meta_updates_title_author_cover_on_series(client, tmp_path):
     import json
     from epub.epub_builder import inspect_chapters_from_file, rebuild_epub_chapters
@@ -1530,6 +1638,47 @@ def test_save_epub_project_meta_updates_title_author_cover_on_series(client, tmp
     with zipfile.ZipFile(ep1, "r") as z1, zipfile.ZipFile(ep2, "r") as z2:
         assert "OEBPS/Images/cover.png" in z1.namelist()
         assert "第2話 新標題" in z2.read("OEBPS/nav.xhtml").decode("utf-8")
+
+
+def test_txt_regex_presets_cover_all_chinese_and_korean_patterns():
+    from epub.epub_builder import TXT_CHAPTER_REGEX_PRESETS, compile_chapter_regex
+
+    # Every built-in preset must compile cleanly via both ID and raw pattern string
+    by_id = {p["id"]: p["pattern"] for p in TXT_CHAPTER_REGEX_PRESETS}
+    assert len(by_id) >= 18
+    for pid, pat_str in by_id.items():
+        compiled_by_id, _ = compile_chapter_regex(pid)
+        compiled_by_pat, _ = compile_chapter_regex(pat_str)
+        assert compiled_by_id.pattern == compiled_by_pat.pattern
+
+    cases = {
+        "zh_chapter": (["第0012章\t長標題測試", "제1장 서막", "序章"], ["他推門走了進來。"]),
+        "classical_light": (["第一回 風雪夜", "제2회 폭풍", "상편"], ["今天天氣不錯。"]),
+        "front_matter_chapter": (["簡介 讀一本書", "줄거리 작품 소개", "第3章"], ["「別說話。」"]),
+        "body_label_chapter": (["正文 讀一本書", "본문 1화 시작"], ["正文後面還有故事。"]),
+        "unit_prefix_num": (["卷五 終焉", "권1 서장", "1부 프롤로그"], ["他點了點頭。"]),
+        "ko_chapter": (["12화. 각성", "(3화) 만남", "작가의 말", "외전 1"], ["그녀는 조용히 웃었다."]),
+        "en_chapter": (["Section 4 Title", "Book II", "Prologue"], ["Section of this room is dark."]),
+        "cjk_num_heading": (["一、開端", "二十四章 決戰", "肆. 標題"], ["她說了一句話。"]),
+        "num_dot": (["001 | 標題", "1-2 分支事件", "일. 서막"], ["她等了1小時。"]),
+        "num_only": (["12", "一百七十", "일"], ["這是一個句子。"]),
+        "num_symbol_title": (["1 ☪ 讀一本書", "12 ★ 첫만남"], ["一共只有 1 個選項。"]),
+        "symbol_regular": (["◇ 第21章 讀一本書", "★ 12화 제목", "【第一章 啟程"], ["◇ 這不是章節，因為太長而且沒有關鍵詞標記。"]),
+        "bracket_seq_heading": (["[1]001.:讀一本書", "[1]第一章:啟程", "[14]公告:通知", "【標籤】 標題", "[공지] 휴재 안내"], ["[1]"]),
+        "brackets": (["『讀一本書』", "(11)讀一本書", "〈외전〉"], ["「這是一句完整的對話，雖然也很短。」"]),
+        "title_num": (["讀一本書124", "讀一本書（一） 番外", "제목(완결)"], ["這本書很好看。"]),
+        "symbol_div": (["☆、讀一本書", "◆ 새로운 시작", "==="], ["普通句子。"]),
+        "markdown_heading": (["===讀一本書===", "標題 ____", "# 第一章"], ["=== 只是對話中的一部分。"]),
+        "short_cjk": (["讀一本書", "첫 번째 만남"], ["「你好。」", "這是一句帶句號的話。"]),
+    }
+
+    for pid, (positives, negatives) in cases.items():
+        pat, _ = compile_chapter_regex(pid)
+        for pos in positives:
+            assert pat.match(pos), f"Preset {pid!r} should match {pos!r}"
+        for neg in negatives:
+            assert not pat.match(neg), f"Preset {pid!r} should NOT match {neg!r}"
+
 
 
 

@@ -24,8 +24,8 @@ DEFAULT_BATCH_SIZE = 30
 DEFAULT_CONCURRENCY = 4
 DEFAULT_MAX_TOKENS = 4096
 MAX_CONCURRENCY = 900
-CONTEXT_BEFORE = 4
-CONTEXT_AFTER = 1
+CONTEXT_BEFORE = 6
+CONTEXT_AFTER = 3
 SURVEY_MIN_PARAGRAPHS = 40
 SURVEY_SAMPLE_SPOTS = 30
 
@@ -280,7 +280,7 @@ def survey_book_cast(
     )
     user_prompt_1 = (
         '## 高頻術語參考\n' + ('\n'.join(gloss_lines) or '（無）')
-        + '\n\n## 全書抽樣段落\n' + json.dumps(samples, ensure_ascii=False)
+        + '\n\n## 全書抽樣段落\n' + json.dumps(samples, ensure_ascii=False, separators=(',', ':'))
     )
 
     total_tokens = 0
@@ -354,7 +354,7 @@ def survey_book_cast(
                 usr_2 = json.dumps({
                     'subjects': [{'name': c['name'], 'src': c['src'], 'aliases': c['aliases']} for c in grp],
                     'passages': passages_payload,
-                }, ensure_ascii=False)
+                }, ensure_ascii=False, separators=(',', ':'))
                 raw2, tok2 = _chat_json_safe(client, model, sys_prompt_2, usr_2, max_tokens=1800)
                 parsed2 = _parse_survey_json(raw2)
                 return list(parsed2.get('verified') or []), tok2

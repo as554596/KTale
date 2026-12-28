@@ -370,6 +370,8 @@ def build_review_prompts(
         'check whether Korean reflexives/dropped objects (자신/자기/제/저/본인) referring to the subject were mistranslated as "我/我們" '
         '(e.g., "向我跪下" should be "向他/自己跪下"), or written 3rd-person "당신" as "你" instead of "他自己/自己".\n'
         '- For a name issue, also include "term" (exact name in source) and "term_to" (corrected name).\n'
+        '- For identical name fixes across multiple items with the same "old", "new", "term", and "term_to", '
+        'you may merge them into one line using "ids": ["0", "2"] instead of "id".\n'
         f'- Write <reason> concisely in {tgt_label}.\n'
         '- Output nothing (or OK) for accurate translations. Do not invent facts or extra sentences.'
     )
@@ -404,13 +406,13 @@ def build_review_prompts(
 
     if context_items:
         ctx_lines = [
-            json.dumps({"src": c.src, "dst": c.dst}, ensure_ascii=False)
+            json.dumps({"src": c.src, "dst": c.dst}, ensure_ascii=False, separators=(",", ":"))
             for c in context_items
         ]
         sections.append("[Context] read-only\n" + "\n".join(ctx_lines))
 
     rev_lines = [
-        json.dumps({"id": it.segment_id, "src": it.src, "dst": it.dst}, ensure_ascii=False)
+        json.dumps({"id": it.segment_id, "src": it.src, "dst": it.dst}, ensure_ascii=False, separators=(",", ":"))
         for it in items
     ]
     sections.append("[Review]\n" + "\n".join(rev_lines))
@@ -451,44 +453,58 @@ def parse_review_reply(raw: str, *, items_by_id: Mapping[str, str]) -> List[Revi
             pass
 
     for parsed in candidate_objects:
-        segment_id = str(parsed.get("id", "")).strip()
-        if segment_id not in items_by_id:
-            continue
+        raw_ids = parsed.get("ids")
         issue = str(parsed.get("issue", "")).strip().lower()
-        reason = str(parsed.get("reason", "")).strip()
-        earlier = proposals.get(segment_id)
-        if earlier is not None and earlier.unplaced:
-            continue
-
-        old, new, dst = parsed.get("old"), parsed.get("new"), parsed.get("dst")
-        quotes = earlier.quotes if earlier is not None else ()
-        if isinstance(old, str) and isinstance(new, str):
-            base = earlier.dst if earlier is not None else items_by_id[segment_id]
-            try:
-                text = apply_fragment(base, old, new)
-                unplaced = ""
-                quotes = (*quotes, old)
-            except ValueError:
-                text = base
-                unplaced = old
-        elif isinstance(dst, str):
-            text = dst
-            unplaced = ""
+        if isinstance(raw_ids, list) and not str(parsed.get("id", "")).strip():
+            if issue != "name":
+                continue
+            target_ids = list(dict.fromkeys(
+                str(x).strip() for x in raw_ids if str(x).strip() in items_by_id
+            ))
         else:
+            single_id = str(parsed.get("id", "")).strip()
+            target_ids = [single_id] if single_id in items_by_id else []
+        if not target_ids:
             continue
 
+        reason = str(parsed.get("reason", "")).strip()
+        old, new, dst = parsed.get("old"), parsed.get("new"), parsed.get("dst")
         term = str(parsed.get("term") or "").strip()
         term_to = str(parsed.get("term_to") or "").strip()
-        proposals[segment_id] = ReviewProposal(
-            segment_id=segment_id,
-            dst=text,
-            issue=earlier.issue if earlier is not None else (issue if issue in AI_REVIEW_ISSUE_TYPES else "other"),
-            reason="；".join(part for part in (earlier.reason if earlier else "", reason) if part),
-            unplaced=unplaced,
-            term=earlier.term if earlier is not None and earlier.term else term,
-            term_to=earlier.term_to if earlier is not None and earlier.term_to else term_to,
-            quotes=quotes,
-        )
+        if issue == "name" and isinstance(raw_ids, list) and not term_to and isinstance(new, str):
+            term_to = new.strip()
+
+        for segment_id in target_ids:
+            earlier = proposals.get(segment_id)
+            if earlier is not None and earlier.unplaced:
+                continue
+
+            quotes = earlier.quotes if earlier is not None else ()
+            if isinstance(old, str) and isinstance(new, str):
+                base = earlier.dst if earlier is not None else items_by_id[segment_id]
+                try:
+                    text = apply_fragment(base, old, new)
+                    unplaced = ""
+                    quotes = (*quotes, old)
+                except ValueError:
+                    text = base
+                    unplaced = old
+            elif isinstance(dst, str):
+                text = dst
+                unplaced = ""
+            else:
+                continue
+
+            proposals[segment_id] = ReviewProposal(
+                segment_id=segment_id,
+                dst=text,
+                issue=earlier.issue if earlier is not None else (issue if issue in AI_REVIEW_ISSUE_TYPES else "other"),
+                reason="；".join(part for part in (earlier.reason if earlier else "", reason) if part),
+                unplaced=unplaced,
+                term=earlier.term if earlier is not None and earlier.term else term,
+                term_to=earlier.term_to if earlier is not None and earlier.term_to else term_to,
+                quotes=quotes,
+            )
     return list(proposals.values())
 
 

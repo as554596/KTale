@@ -39,17 +39,16 @@ from epub.epub_merger import (
 
 _CHAPTER_HEADING_RE = re.compile(
     r"^(?:"
-    r"第\s*[一二三四五六七八九十百千萬零〇\d]+\s*[章回節节篇話话集卷部](?:[\s：:\-—·.].{0,60}|$)"
-    r"|Day\s*\d+(?:[\s：:\-—·.].{0,60}|$)"
-    r"|Chapter\s*\d+(?:[\s：:\-—·.].{0,60}|$)"
-    r"|Episode\s*\d+(?:[\s：:\-—·.].{0,60}|$)"
-    r"|Part\s*\d+(?:[\s：:\-—·.].{0,60}|$)"
-    r"|Prologue(?:[\s：:\-—·.].{0,60}|$)"
-    r"|Epilogue(?:[\s：:\-—·.].{0,60}|$)"
-    r"|(?:序章|楔子|前言|引子|尾聲|尾声|後記|后记|番外|外傳|外传)(?:[\s：:\-—·.].{0,50}|$)"
-    r"|제\s*\d+\s*[장화회권편부](?:.{0,60})"
-    r"|(?:에필로그|프롤로그|외전|번외)(?:[\s：:\-—·.].{0,50}|$)"
-    r"|(?:===+|───+|━━━+)\s*[^\s].{0,50}\s*(?:===+|───+|━━━+)"
+    r"第\s*[一二三四五六七八九十百千萬零〇兩两壹貳參肆伍陸柒捌玖拾佰仟\d]+\s*[章回節节篇話话集卷部幕折](?:[\s\t：:\-—·.].{0,100}|$)"
+    r"|[卷巻章篇]\s*[一二三四五六七八九十百千萬零〇兩两上中下\d]+(?:[\s\t：:\-—·.].{0,80}|$)"
+    r"|Day\s*\d+(?:[\s\t：:\-—·.].{0,80}|$)"
+    r"|(?:Chapter|Ch\.?|Section|Sec\.?|Episode|Ep\.?|Part|Pt\.?|Book|Vol\.?|Volume|Act|Scene|Stage)\s*(?:\d+(?:[\.\-]\d+)?|[IVXLCDM]+)(?:[\s\t：:\-—·.].{0,80}|$)"
+    r"|(?:Prologue|Epilogue|Interlude|Afterword|Preface)(?:[\s\t：:\-—·.\d].{0,60}|$)"
+    r"|(?:序章|楔子|前言|引子|簡介|简介|內容簡介|内容简介|文案|尾聲|尾声|後記|后记|番外|外傳|外传|終章|终章|正文|正篇)(?:[\s\t：:\-—·.\d].{0,60}|$)"
+    r"|제\s*\d+\s*[장화회권편부막](?:[\s\t.:：\-—·].{0,100}|$)"
+    r"|\d{1,4}\s*[화회](?:[\s\t.:：\-—·].{0,80}|$)"
+    r"|(?:프롤로그|에필로그|인터루드|외전|번외|작가의\s*말|후기|막간|줄거리)(?:[\s\t.:：\-—·\(\[\d].{0,60}|$)"
+    r"|(?:===+|───+|━━━+)\s*[^\s].{0,60}\s*(?:===+|───+|━━━+)"
     r"|【[^【】\n]{1,36}】"
     r")$",
     re.IGNORECASE,
@@ -58,78 +57,186 @@ _CHAPTER_HEADING_RE = re.compile(
 TXT_CHAPTER_REGEX_PRESETS: List[Dict[str, str]] = [
     {
         "id": "auto",
-        "label": "預設綜合全能（推薦）",
-        "example": "第1章 / Day 1 / Chapter 1 / 제1화 / 【標題】",
+        "label": "預設綜合全能（推薦·中韓英）",
+        "example": "第1章 / 第一回 / 卷五 / Day 1 / 제1화 / 12화 / 외전",
         "pattern": _CHAPTER_HEADING_RE.pattern,
     },
     {
         "id": "zh_chapter",
-        "label": "中文章節（第X章 / 回 / 節 / 序 / 番外）",
-        "example": "第1章 啟程 / 第十二回 / 序章 / 番外 1",
+        "label": "常規章節（第X章／長標題／Tab／제X장·화）",
+        "example": "第1章 啟程 / 第0012章\\t長標題 / 제1장 / 序章 / 番外",
         "pattern": (
-            r"^(?:第\s*[一二三四五六七八九十百千萬零〇兩两\d]+\s*[章回節节篇話话卷集部]"
-            r"(?:[\s：:\-—·.].{0,60})?"
-            r"|(?:序章|楔子|前言|引子|尾聲|尾声|後記|后记|番外|外傳|外传|終章|终章)"
-            r"(?:[\s：:\-—·.\d].{0,50})?)$"
+            r"^(?:第\s*[一二三四五六七八九十百千萬零〇兩两壹貳參肆伍陸柒捌玖拾佰仟\d]+\s*[章回節节篇話话卷集部幕折]"
+            r"(?:[\s\t：:\-—·.].{0,100})?"
+            r"|제\s*\d+\s*[장화회권편부막](?:[\s\t.:：\-—·].{0,100})?"
+            r"|(?:序章|楔子|前言|引子|尾聲|尾声|後記|后记|番外|外傳|外传|終章|终章|프롤로그|에필로그|외전|번외|후기|막간|작가의\s*말)"
+            r"(?:[\s\t：:\-—·.\d].{0,80})?)$"
+        ),
+    },
+    {
+        "id": "classical_light",
+        "label": "古典・輕小說（第X回／話／卷／幕／제X회／상중하）",
+        "example": "第一回 / 第一話 / 卷三 / 제1회 / 제2막 / 상편",
+        "pattern": (
+            r"^(?:第\s*[一二三四五六七八九十百千萬零〇兩两\d]+\s*[回話话卷幕折集節节部]"
+            r"|제\s*\d+\s*[회화권막편부]"
+            r"|(?:上|中|下|前|後|后|상|중|하)[卷巻篇部편권]?)(?:[\s\t：:\-—·.].{0,80})?$"
+        ),
+    },
+    {
+        "id": "front_matter_chapter",
+        "label": "常規章節＋扉頁簡介（簡介／文案／줄거리／作品介紹）",
+        "example": "簡介 讀一本書 / 文案 / 줄거리 / 第1章 / 제1화",
+        "pattern": (
+            r"^(?:(?:簡介|简介|內容簡介|内容简介|文案|作品相關|作品相关|人物介紹|人物介绍|前言|引子|序章|楔子|尾聲|尾声|後記|后记|番外|外傳|外传"
+            r"|줄거리|작품\s*소개|등장인물|프롤로그|에필로그|외전|작가의\s*말)(?:[\s\t：:\-—·.\d].{0,80})?"
+            r"|第\s*[一二三四五六七八九十百千萬零〇兩两\d]+\s*[章回節节篇話话卷集部](?:[\s\t：:\-—·.].{0,100})?"
+            r"|제\s*\d+\s*[장화회권편부](?:[\s\t.:：\-—·].{0,100})?)$"
+        ),
+    },
+    {
+        "id": "body_label_chapter",
+        "label": "正文／本篇 標題序號（正文 標題 / 본문 1화）",
+        "example": "正文 讀一本書 / 正文 第1章 / 본문 1화 / 본편 시작",
+        "pattern": r"^(?:正文|正篇|本卷|본문|본편)(?:\s+[^\s].{0,80}|[：:\-—·.].{1,80}|$)$",
+    },
+    {
+        "id": "unit_prefix_num",
+        "label": "章/卷字在前 序號標題（卷五 / 章三 / 권1 / 부2）",
+        "example": "卷五 讀一本書 / 章三 重逢 / 권1 시작 / 1부 서막",
+        "pattern": (
+            r"^(?:[卷巻章回節节篇話话集部막편권부]\s*(?:[一二三四五六七八九十百千萬零〇兩两上中下壹貳參肆伍陸柒捌玖拾\d]+|[상중하])"
+            r"|\d{1,3}\s*[부권편막])(?:[\s\t：:\-—·.].{0,80})?$"
+        ),
+    },
+    {
+        "id": "ko_chapter",
+        "label": "韓文章節／화 패턴（1화 / 제1장 / (1화) / 외전 / 막간）",
+        "example": "제1장 / 12화. 각성 / (3화) / 프롤로그 / 외전 1 / 작가의 말",
+        "pattern": (
+            r"^(?:[\(\[〈<]?\s*(?:제\s*)?\d{1,4}\s*[화회편장권부](?:\s*[\(（][^\)）\n]{1,20}[\)）])?[\)\]〉>]?"
+            r"(?:[\s\t.:：\-—·].{0,80})?"
+            r"|(?:프롤로그|에필로그|인터루드|외전|번외|후기|막간|에필|작가의\s*말|공지)(?:[\s\t.:：\-—\(\[\d].{0,80})?)$"
         ),
     },
     {
         "id": "day_ep",
-        "label": "Day / Episode / Part",
-        "example": "Day 1 / Day 02: 雨夜 / Episode 3 / Part 1",
-        "pattern": r"^(?:Day|Episode|Ep\.?|Part|Act|Scene)\s*\d+(?:[\s：:\-—·.].{0,60})?$",
+        "label": "Day / Episode / Part / Stage",
+        "example": "Day 1 / Day 02: 雨夜 / Episode 3 / Part 1 / Stage 4",
+        "pattern": r"^(?:Day|Episode|Ep\.?|Part|Pt\.?|Act|Scene|Stage|Round|Phase)\s*(?:\d+(?:[\.\-]\d+)?|[IVXLCDM]+)(?:[\s\t：:\-—·.].{0,80})?$",
     },
     {
         "id": "en_chapter",
-        "label": "英文章節（Chapter / Prologue / Epilogue）",
-        "example": "Chapter 1 / Ch. 12 / Prologue / Epilogue",
-        "pattern": r"^(?:Chapter|Ch\.?|Prologue|Epilogue|Interlude)(?:\s+\d+(?:[\s：:\-—·.].{0,60})?|[\s：:\-—·.].{0,50}|$)$",
+        "label": "英文 Chapter / Section / Part / Book / Vol",
+        "example": "Chapter 1 / Section 2 / Ch. 12 / Vol. 1 / Prologue / Epilogue",
+        "pattern": (
+            r"^(?:(?:Chapter|Ch\.?|Section|Sec\.?|Part|Pt\.?|Episode|Ep\.?|Book|Vol\.?|Volume)\s*"
+            r"(?:\d+(?:[\.\-]\d+)?|[IVXLCDM]+)(?:[\s\t：:\-—·.].{0,80})?"
+            r"|(?:Prologue|Epilogue|Interlude|Afterword|Preface)(?:[\s\t：:\-—·.\d].{0,60})?)$"
+        ),
     },
     {
-        "id": "ko_chapter",
-        "label": "韓文章節（1화 / 제1장 / 프롤로그 / 외전）",
-        "example": "제1장 / 12화. 각성 / 프롤로그 / 외전 1",
+        "id": "cjk_num_heading",
+        "label": "大小寫／混合數字 標題（一、標題 / 二十四章 / 肆. 標題）",
+        "example": "一、讀一本書 / 二十四章 標題 / 肆. 標題 / 1、標題 / 二百二十章",
         "pattern": (
-            r"^(?:제\s*\d+\s*[장화회권편부](?:.{0,60})"
-            r"|\d{1,4}\s*[화회편장](?:[\s.:：\-—].{0,50})?"
-            r"|(?:프롤로그|에필로그|외전|번외|작가의\s*말)(?:[\s.:：\-—\d].{0,50})?)$"
+            r"^(?:[零〇一二兩两三四五六七八九十百千萬壹貳參肆伍陸柒捌玖拾佰仟]+\s*[章回節节篇話话卷]?[\s、.．：:\-—·|｜/].{1,80}"
+            r"|[零〇一二兩两三四五六七八九十百千萬壹貳參肆伍陸柒捌玖拾佰仟]{1,8}\s*[章回節节篇話话](?:[\s、.．：:\-—·].{0,80})?"
+            r"|\d{1,4}[\s、.．：:\-—·|｜/].{1,80})$"
         ),
     },
     {
         "id": "num_dot",
-        "label": "數字點號標題（1. 標題 / (1) 標題）",
-        "example": "1. 開端 / 02、重逢 / (3) 決裂",
-        "pattern": r"^(?:\d{1,4}[\.．、]\s*[^\d\s].{0,60}|[\(（\[【]\d{1,4}[\)）\]】]\s*[^\s].{0,60})$",
+        "label": "數字＋分隔符／章節編號（1. / 1、 / 001 | / 1-1 / 일.）",
+        "example": "1. 開端 / 02、重逢 / 001 | 標題 / 1-1 分支 / (3) 決裂 / 일. 서막",
+        "pattern": (
+            r"^(?:\d{1,4}(?:[\.\-_]\d{1,3}){0,2}\s*[\.．、：:\-—_|｜/]\s*[^\s].{0,80}"
+            r"|[\(（\[【]\d{1,4}(?:[\.\-]\d{1,3})?[\)）\]】][\s：:\-—·.]*[^\s].{0,80}"
+            r"|[일이삼사오육칠팔구십백]+\s*[\.、：:\-]\s*[^\s].{0,60})$"
+        ),
     },
     {
         "id": "num_only",
-        "label": "純數字單行分章（1 / 001 / - 1 -）",
-        "example": "1 / 012 / (3) / - 4 -",
-        "pattern": r"^(?:\d{1,4}|[\(（\[【]\d{1,4}[\)）\]】]|[=\-─━*~•]+\s*\d{1,4}\s*[=\-─━*~•]+)$",
+        "label": "純數字／中文數字／韓文數字單行（12 / 一百七十 / 일）",
+        "example": "12 / 001 / 一百七十 / 拾貳 / (3) / 일 / - 4 -",
+        "pattern": (
+            r"^(?:\d{1,4}"
+            r"|[零〇一二兩两三四五六七八九十百千萬壹貳參肆伍陸柒捌玖拾佰仟]{1,10}"
+            r"|(?:일|이|삼|사|오|육|칠|팔|구|십|백){1,6}"
+            r"|[\(（\[【]\d{1,4}[\)）\]】]"
+            r"|[=\-─━*~•]+\s*\d{1,4}\s*[=\-─━*~•]+)$"
+        ),
+    },
+    {
+        "id": "num_symbol_title",
+        "label": "數字＋特殊符號＋標題（1 ☪ 標題 / 12 ★ 제목）",
+        "example": "1 ☪ 讀一本書 / 02 ★ 相遇 / 15 ♥ 첫만남",
+        "pattern": r"^\d{1,4}\s*[^\w\s\"'“”‘’「」『』.,，。!?！？:：;；()（）\[\]【】<>《》\-—~～…·/\\]+\s*.{1,70}$",
+    },
+    {
+        "id": "symbol_regular",
+        "label": "特殊符號＋常規章節（◇ 第21章 / 【第一章 / ★ 12화）",
+        "example": "◇ 第21章 標題 / 【第一章 標題 / ★ 12화 제목 / ◆ Chapter 1",
+        "pattern": (
+            r"^[^\w\s\"'“”‘’「」『』.,，。!?！？;；()（）\-—~～…·/\\]{1,4}\s*"
+            r"(?:第\s*[一二三四五六七八九十百千萬零〇兩两\d]+\s*[章回節节篇話话卷集部]"
+            r"|(?:제\s*)?\d+\s*[장화회권편부]"
+            r"|(?:Chapter|Ch\.?|Episode|Ep\.?|Part|Day)\s*\d+"
+            r"|序章|楔子|番外|外傳|外传|프롤로그|에필로그|외전).{0,80}$"
+        ),
+    },
+    {
+        "id": "bracket_seq_heading",
+        "label": "方括號序號／標籤標題（[1]001.: / [1]第一章: / [1]1화: / 【標籤】標題）",
+        "example": "[1]001.:標題 / [1]第一章:標題 / [14]公告:標題 / 【番外】標題 / [공지] 제목",
+        "pattern": (
+            r"^(?:[\[\【]\s*\d{1,4}\s*[\]\】]\s*(?:\d{1,4}[.:：\-—·\s]*|第\s*[一二三四五六七八九十百千萬零〇\d]+\s*[章回節話]|(?:제\s*)?\d+\s*[장화회]|[^\n:：]{0,20}[:：])\s*.{0,80}"
+            r"|(?:【[^【】\n]{1,18}】|\[[^\[\]\n]{1,18}\]|<[^<>\n]{1,18}>)\s*[^\s].{0,70})$"
+        ),
     },
     {
         "id": "brackets",
-        "label": "括號標籤（【標題】 / [標題] / 《標題》）",
-        "example": "【第1幕】 / [轉折點] / 《終焉》",
-        "pattern": r"^(?:【[^【】\n]{1,40}】|\[[^\[\]\n]{1,40}\]|《[^《》\n]{1,40}》|<[^<>\n]{1,40}>)$",
+        "label": "成對符號包裹（『標題』 / 「標題」 / 【標題】 / (11)標題）",
+        "example": "『讀一本書』 / 「標題」 / 【第1幕】 / 《終焉》 / 〈외전〉 / (11)標題",
+        "pattern": (
+            r"^(?:『[^『』。\n，、！？!?…]{1,36}』|「[^「」。\n，、！？!?…]{1,36}」|"
+            r"【[^【】\n]{1,50}】|\[[^\[\]\n]{1,50}\]|"
+            r"《[^《》\n]{1,50}》|〈[^〈〉\n]{1,50}〉|≪[^≪≫\n]{1,50}≫|"
+            r"（[^（）\n。！？!?…]{1,40}）|\([^()\n.!?…]{1,40}\)|"
+            r"<[^<>\n]{1,50}>|[\(（]\d{1,4}[\)）]\s*[^\s].{0,60})$"
+        ),
     },
     {
         "id": "title_num",
-        "label": "書名＋數字編號（書名. 1 / 標題 - 02）",
-        "example": "百老匯藍調. 1 / 惡役騎士 - 12",
-        "pattern": r"^.{1,36}[\s·.\-—_:：]+\d{1,4}(?:\s*[\(（].{0,20}[\)）])?$",
+        "label": "書名＋數字或括號序號（書名124 / 書名(12) / 書名（一） / 책제목. 1）",
+        "example": "讀一本書124 / 讀一本書(12) / 讀一本書（一） / 百老匯藍調. 1 / 제목(완결)",
+        "pattern": (
+            r"^[^\s\"'“”‘’「」『』]{1,34}(?:[\s·.\-—_:：]*\d{1,4}"
+            r"|[\s·.\-—_:：]*[\(（\[【](?:\d{1,4}|[一二三四五六七八九十百千萬零〇]+|[상중하완결번외外番]+)[\)）\]】](?:\s*[^\s].{0,30})?)$"
+        ),
     },
     {
         "id": "symbol_div",
-        "label": "分隔線／符號標題（=== / *** / ◆ 標題）",
-        "example": "=== 第一節 === / *** / ◆ 新篇章",
-        "pattern": r"^(?:={3,}|-{3,}|─{3,}|━{3,}|\*{3,}|※{2,}|[◆●■★☆◈◇▶]\s*.{0,50})$",
+        "label": "單個特殊符號／分隔線（☆、標題 / ★ Ep.01 / ◆ 제목 / ===）",
+        "example": "☆、讀一本書 / ★ Ep.01 - 序幕 / ◆ 새로운 시작 / === / ***",
+        "pattern": r"^(?:[◆◇■□●○★☆◈◇▶▷◀◁※♥♡♠♣♦✦✧✿❀❖•]\s*[、.．：:\-—]?\s*.{0,70}|={3,}|-{3,}|─{3,}|━{3,}|\*{3,}|※{2,})$",
     },
     {
         "id": "markdown_heading",
-        "label": "Markdown / 星號包裹標題（# 標題 / *標題*）",
-        "example": "# 第一章 / ## Epilogue / *幕間*",
-        "pattern": r"^(?:#{1,3}\s+\S.{0,60}|\*{1,3}\s*[^*\n]{1,40}\s*\*{1,3}|〈[^〈〉\n]{1,40}〉)$",
+        "label": "特定字符包裹／等號底線／Markdown（===標題=== / 標題___ / # 標題）",
+        "example": "===讀一本書=== / 標題 ==== / 標題 ____ / # 第一章 / *幕間*",
+        "pattern": (
+            r"^(?:[=\-*~#─━_]{2,}\s*[^=\-*~#─━_\s\n].{0,60}\s*[=\-*~#─━_]{2,}"
+            r"|[^=\-─━_\s\n].{1,50}\s+[=\-_─━~]{3,}"
+            r"|#{1,3}\s+\S.{0,60}"
+            r"|\*{1,3}\s*[^*\n]{1,40}\s*\*{1,3})$"
+        ),
+    },
+    {
+        "id": "short_cjk",
+        "label": "中韓純短標題（2-24字無標點／頂格純漢字或韓文）",
+        "example": "讀一本書 / 初遇之夜 / 첫 번째 만남 / 프롤로그",
+        "pattern": r"^(?!\s*[\"“‘「『（(])[\u4e00-\u9fff가-힣A-Za-z0-9·][\u4e00-\u9fff가-힣A-Za-z0-9·\s]{0,22}[\u4e00-\u9fff가-힣A-Za-z0-9]$",
     },
 ]
 
@@ -142,8 +249,8 @@ def compile_chapter_regex(chapter_regex: Optional[str] = None) -> Tuple[re.Patte
     if not raw or raw.lower() == "auto":
         return _CHAPTER_HEADING_RE, None
     resolved = _TXT_PRESET_BY_ID.get(raw, raw)
-    if len(resolved) > 500:
-        raise ValueError("章節正則表達式過長（上限 500 字元）")
+    if resolved not in _TXT_PRESET_BY_ID.values() and len(resolved) > 1500:
+        raise ValueError("章節正則表達式過長（上限 1500 字元）")
     try:
         return re.compile(resolved, re.IGNORECASE), resolved
     except re.error as exc:
@@ -903,22 +1010,26 @@ def extract_txt_heading_samples_for_ai(
     max_negatives: int = 6,
 ) -> Dict[str, Any]:
     """
-    Build a compact ~200-350 token sample of likely heading lines and short body
+    Build a compact ~200-350 token sample of likely heading clusters and short body
     non-heading counter-examples across volumes for lowest-token AI regex inference.
     """
     total_lines = 0
-    all_cands: List[Tuple[str, bool, int]] = []  # (line, after_blank, shape_freq)
+    all_cands: List[Tuple[str, bool]] = []
     negatives: List[str] = []
     seen_neg = set()
     shape_counts: Dict[str, int] = {}
+    shape_after_blank: Dict[str, int] = {}
+    shape_examples: Dict[str, List[str]] = {}
 
     def _shape_sig(line: str) -> str:
-        # Collapse digit runs to '#' and long word runs to keep structural clusters tight
         s = re.sub(r"\d+", "#", line.strip())
-        s = re.sub(r"[가-힣]{2,}", "KO", s)
-        s = re.sub(r"[\u4e00-\u9fff]{2,}", "ZH", s)
-        s = re.sub(r"[A-Za-z]{3,}", "EN", s)
+        s = re.sub(r"[가-힣]+(?:\s+[가-힣]+)*", "KO", s)
+        s = re.sub(r"[\u4e00-\u9fff]+(?:\s+[\u4e00-\u9fff]+)*", "ZH", s)
+        s = re.sub(r"[A-Za-z]+(?:\s+[A-Za-z]+)*", "EN", s)
+        s = re.sub(r"[!?！？]+$", ".", s)
         return s[:40]
+
+    _body_sentence_end_re = re.compile(r"(?:다|요|죠|네|군|구나|까|니|지)[.!?]$|[。」』”\"…]$")
 
     for _lbl, text in volumes:
         raw_lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -929,52 +1040,137 @@ def extract_txt_heading_samples_for_ai(
                 prev_blank = True
                 continue
             total_lines += 1
-            if len(s) <= 58:
+            if len(s) <= 76:
                 starts_quote = s[0] in "\"“‘「『'—-"
-                ends_sentence = len(s) > 12 and s[-1] in "。！？!?…”』”\""
-                if starts_quote or ends_sentence:
+                looks_like_heading_prefix = bool(
+                    re.match(r"^(?:제?\s*\d+|ch(?:apter)?\.?\s*\d+|ep(?:isode)?\.?\s*\d+|day\s*\d+|第\s*\d+|[★☆◆◇■□●○▶▷【\[])", s, re.IGNORECASE)
+                    or _CHAPTER_HEADING_RE.match(s)
+                )
+                is_body_short = starts_quote or (
+                    len(s) > 10 and not looks_like_heading_prefix and bool(_body_sentence_end_re.search(s))
+                )
+                if is_body_short:
                     if 6 <= len(s) <= 36 and len(negatives) < max_negatives and s not in seen_neg:
                         seen_neg.add(s)
                         negatives.append(s)
                 else:
                     sig = _shape_sig(s)
                     shape_counts[sig] = shape_counts.get(sig, 0) + 1
-                    all_cands.append((s, prev_blank, 0))
+                    if prev_blank:
+                        shape_after_blank[sig] = shape_after_blank.get(sig, 0) + 1
+                    ex_list = shape_examples.setdefault(sig, [])
+                    if s not in ex_list and len(ex_list) < 3:
+                        ex_list.append(s)
+                    all_cands.append((s, prev_blank))
             prev_blank = False
 
-    # Prioritize candidates whose structural signature repeats (>=2) or follow blank lines
-    scored: List[Tuple[int, int, str]] = []
-    for idx, (line, after_blank, _z) in enumerate(all_cands):
-        sig = _shape_sig(line)
-        freq = shape_counts.get(sig, 1)
-        has_num = 1 if re.search(r"\d", line) else 0
-        score = (3 if after_blank else 0) + min(freq, 8) * 2 + has_num * 2 - (len(line) // 25)
-        scored.append((score, idx, line))
+    # Rank structural clusters by repetition, after-blank rate, and presence of numbers
+    cluster_rows: List[Tuple[float, str, int, List[str]]] = []
+    for sig, cnt in shape_counts.items():
+        exs = shape_examples.get(sig, [])
+        if not exs:
+            continue
+        blank_cnt = shape_after_blank.get(sig, 0)
+        has_num = 1 if "#" in sig else 0
+        avg_len = sum(len(x) for x in exs) / max(len(exs), 1)
+        score = min(cnt, 25) * 2.0 + (blank_cnt / max(cnt, 1)) * 6.0 + has_num * 3.0 - (avg_len / 28.0)
+        cluster_rows.append((score, sig, cnt, exs))
+    cluster_rows.sort(key=lambda x: (-x[0], -x[2]))
 
-    # Pick diverse lines: top clusters + evenly spaced high-score samples without repeating exact lines
-    scored.sort(key=lambda x: (-x[0], x[1]))
+    clusters = [
+        {"sig": sig, "count": cnt, "examples": exs}
+        for _sc, sig, cnt, exs in cluster_rows[:8]
+    ]
+
     positives: List[str] = []
     seen_pos = set()
-    sig_seen_count: Dict[str, int] = {}
+    for cl in clusters:
+        for ex in cl["examples"]:
+            if ex not in seen_pos:
+                seen_pos.add(ex)
+                positives.append(ex)
+                if len(positives) >= max_positives:
+                    break
+        if len(positives) >= max_positives:
+            break
 
-    # Pass 1: up to 3 samples per repeated structural shape so AI sees number variation & prologue/side-story variants
-    for _sc, _idx, line in scored:
-        sig = _shape_sig(line)
-        if sig_seen_count.get(sig, 0) >= 3:
-            continue
-        if line not in seen_pos:
-            seen_pos.add(line)
-            sig_seen_count[sig] = sig_seen_count.get(sig, 0) + 1
-            positives.append(line)
-            if len(positives) >= max_positives:
-                break
+    if len(positives) < max_positives:
+        for line, after_blank in all_cands:
+            if after_blank and line not in seen_pos:
+                seen_pos.add(line)
+                positives.append(line)
+                if len(positives) >= max_positives:
+                    break
 
     return {
         "total_lines": total_lines,
         "volume_count": len(volumes),
         "positives": positives,
         "negatives": negatives,
+        "clusters": clusters,
     }
+
+
+def _parse_ai_regex_reply(raw_out: str) -> Tuple[str, str]:
+    """Parse regex and reason cleanly from LLM output, tolerating unescaped backslashes and JS delimiters."""
+    cleaned = re.sub(r"<think>.*?</think>", "", str(raw_out or ""), flags=re.IGNORECASE | re.DOTALL).strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+
+    regex_str = ""
+    reason = ""
+    json_match = re.search(r"\{[\s\S]*\}", cleaned)
+    if json_match:
+        raw_json = json_match.group(0)
+        for cand_json in (raw_json, re.sub(r'\\(?![\\"/bfnrtu])', r"\\\\", raw_json)):
+            try:
+                parsed = json.loads(cand_json)
+                if isinstance(parsed, dict):
+                    regex_str = str(parsed.get("regex") or "").strip()
+                    reason = str(parsed.get("reason") or "").strip()
+                    if regex_str:
+                        break
+            except ValueError:
+                pass
+        if not regex_str:
+            m_rx = re.search(r'"regex"\s*:\s*"(.*?)"\s*(?:,|\})', raw_json, flags=re.DOTALL)
+            if m_rx:
+                regex_str = m_rx.group(1).replace("\\\\", "\\").replace('\\"', '"').strip()
+            m_rs = re.search(r'"reason"\s*:\s*"(.*?)"\s*(?:,|\})', raw_json, flags=re.DOTALL)
+            if m_rs:
+                reason = m_rs.group(1).strip()
+
+    if not regex_str:
+        m_line = re.search(r"^(?:REGEX|regex)\s*[:：]\s*(.+)$", cleaned, flags=re.MULTILINE)
+        if m_line:
+            regex_str = m_line.group(1).strip().strip("`")
+            m_rline = re.search(r"^(?:REASON|reason)\s*[:：]\s*(.+)$", cleaned, flags=re.MULTILINE)
+            if m_rline:
+                reason = m_rline.group(1).strip()
+
+    if not regex_str:
+        single = cleaned.strip("` \n")
+        if single and "\n" not in single and len(single) <= 400 and ("^" in single or "\\" in single or "[" in single):
+            regex_str = single
+            reason = "AI 直接推斷之章節正則"
+
+    # Strip accidental JS/Perl regex slashes like /^Day\s+\d+$/i
+    js_m = re.match(r"^/(.+)/[imsux]*$", regex_str)
+    if js_m:
+        regex_str = js_m.group(1)
+
+    return regex_str.strip(), reason.strip()
+
+
+def _count_regex_matches_in_volumes(volumes: Sequence[Tuple[str, str]], pat: re.Pattern) -> int:
+    hits = 0
+    for _lbl, text in volumes:
+        for ln in (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            s = ln.strip()
+            if 0 < len(s) <= 120 and pat.search(s):
+                hits += 1
+    return hits
 
 
 def generate_txt_chapter_regex_with_ai(
@@ -982,80 +1178,124 @@ def generate_txt_chapter_regex_with_ai(
     *,
     client: Any,
     model: str,
+    max_tokens: int = 10000,
 ) -> Dict[str, Any]:
-    """Infer an accurate Python single-line chapter heading regex with minimal tokens."""
+    """Infer an accurate Python single-line chapter heading regex with minimal tokens and closed-loop verification."""
     if client is None or not model:
         raise ValueError("尚未設定可用的 AI 模型或 API 金鑰")
+
+    try:
+        resolved_max_tokens = max(256, min(32768, int(max_tokens))) if max_tokens is not None else 10000
+    except (TypeError, ValueError):
+        resolved_max_tokens = 10000
 
     samples = extract_txt_heading_samples_for_ai(volumes)
     positives = samples["positives"]
     negatives = samples["negatives"]
+    clusters = samples.get("clusters") or []
     if not positives:
         return {
             "regex": _CHAPTER_HEADING_RE.pattern,
             "reason": "文稿中無短行候選標題，沿用預設全能正則",
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
             "sample_count": 0,
+            "max_tokens": resolved_max_tokens,
         }
 
-    pos_block = "\n".join(positives)
-    neg_block = "\n".join(negatives) if negatives else "（無）"
+    cluster_lines = [
+        f"[{c['count']}次] " + " | ".join(c["examples"][:2])
+        for c in clusters[:7]
+    ]
+    pos_block = "\n".join(cluster_lines) if cluster_lines else "\n".join(positives[:16])
+    neg_block = "\n".join(negatives[:5]) if negatives else "（無）"
     sys_prompt = (
-        "你是 Python re 章節標題正則專家。根據候選短行與非標題反例，"
-        "寫一個精準匹配章節／序章／番外標題行的單行正則（用於對每行 strip() 後 re.search），"
-        "必須用 ^ 與 $ 錨定整行且不可誤傷反例或對話。僅輸出 JSON："
-        '{"regex":"...","reason":"一句繁體中文說明"}'
+        "你是 Python re 章節標題正則專家。根據候選短行（附全書出現次數）與反例，"
+        "寫一個匹配章節／序章／番外標題行的單行正則（對每行 strip() 後 re.search），"
+        "必須用 ^ 與 $ 錨定整行且不可匹配反例。只輸出合法 JSON（反斜線須雙寫如 \\\\d、\\\\s）："
+        '{"regex":"^...$","reason":"一句繁體中文說明"}'
     )
     user_prompt = (
-        f"共{samples['volume_count']}卷/{samples['total_lines']}行，抽取候選行：\n"
+        f"共{samples['volume_count']}卷/{samples['total_lines']}行，候選結構：\n"
         f"{pos_block}\n"
         f"反例（勿匹配）：\n{neg_block}"
     )
 
-    resp = client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        temperature=0.1,
-        max_tokens=260,
-    )
-    usage_obj = getattr(resp, "usage", None)
-    usage = {
-        "prompt_tokens": int(getattr(usage_obj, "prompt_tokens", 0) or 0),
-        "completion_tokens": int(getattr(usage_obj, "completion_tokens", 0) or 0),
-        "total_tokens": int(getattr(usage_obj, "total_tokens", 0) or 0),
-    }
-
-    raw_out = (resp.choices[0].message.content or "").strip()
-    raw_out = re.sub(r"<think>.*?</think>", "", raw_out, flags=re.IGNORECASE | re.DOTALL).strip()
-    # Extract JSON block cleanly
-    json_match = re.search(r"\{[\s\S]*\}", raw_out)
+    messages: List[Dict[str, str]] = [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+    total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    last_error = ""
     regex_str = ""
     reason = ""
-    if json_match:
-        try:
-            parsed = json.loads(json_match.group(0))
-            regex_str = str(parsed.get("regex") or "").strip()
-            reason = str(parsed.get("reason") or "").strip()
-        except ValueError:
-            pass
-    if not regex_str:
-        # Fallback if model returned raw regex line wrapped in backticks
-        cleaned = raw_out.strip("` \n")
-        if cleaned and "\n" not in cleaned and len(cleaned) <= 400:
-            regex_str = cleaned
-            reason = "AI 直接推斷之章節正則"
-    if not regex_str:
-        raise ValueError("AI 未回傳有效的正則表達式")
 
-    compile_chapter_regex(regex_str)
+    for attempt in range(2):
+        resp = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=0.1,
+            max_tokens=resolved_max_tokens,
+        )
+        usage_obj = getattr(resp, "usage", None)
+        total_usage["prompt_tokens"] += int(getattr(usage_obj, "prompt_tokens", 0) or 0)
+        total_usage["completion_tokens"] += int(getattr(usage_obj, "completion_tokens", 0) or 0)
+        total_usage["total_tokens"] += int(getattr(usage_obj, "total_tokens", 0) or 0)
+
+        msg_obj = resp.choices[0].message
+        raw_content = (getattr(msg_obj, "content", None) or "").strip()
+        if not raw_content:
+            raw_content = (getattr(msg_obj, "reasoning_content", None) or "").strip()
+        cand_regex, cand_reason = _parse_ai_regex_reply(raw_content)
+
+        if not cand_regex:
+            last_error = "未輸出正則表達式"
+        else:
+            try:
+                pat, _is_custom = compile_chapter_regex(cand_regex)
+                hits = _count_regex_matches_in_volumes(volumes, pat)
+                max_plausible = max(300, int(samples["total_lines"] * 0.25))
+                if hits == 0:
+                    last_error = f"正則 `{cand_regex}` 在全文僅匹配到 0 行，請修正為確實匹配上方高頻樣本行的正則"
+                elif hits > max_plausible:
+                    last_error = f"正則 `{cand_regex}` 過於寬鬆（誤匹配 {hits} 行），請收緊條件只匹配章節標題"
+                else:
+                    regex_str = cand_regex
+                    reason = cand_reason
+                    break
+            except ValueError as exc:
+                last_error = f"正則語法無效（{exc}）"
+
+        if attempt == 0:
+            messages.append({"role": "assistant", "content": raw_content or "{}"})
+            messages.append({
+                "role": "user",
+                "content": f"驗證失敗：{last_error}。請修正並只輸出 JSON：{{\"regex\":\"^...$\",\"reason\":\"...\"}}",
+            })
+
+    if not regex_str:
+        # Deterministic fallback to best-matching built-in preset when AI fails twice
+        eval_res = evaluate_txt_regex_presets(volumes)
+        best_preset = max(
+            (p for p in eval_res.get("presets", []) if int(p.get("matched_count") or 0) >= 2),
+            key=lambda p: int(p.get("matched_count") or 0),
+            default=None,
+        )
+        if best_preset:
+            return {
+                "regex": best_preset["pattern"],
+                "reason": f"已自動切換為匹配 {best_preset['matched_count']} 章的內建規則（{best_preset['label']}）",
+                "usage": total_usage,
+                "sample_count": len(positives),
+                "max_tokens": resolved_max_tokens,
+            }
+        raise ValueError(last_error or "AI 未能推斷出可用的章節正則，請手動挑選預設規則或輸入正則")
+
     return {
         "regex": regex_str,
         "reason": reason or "依樣本結構推斷的章節標題正則",
-        "usage": usage,
+        "usage": total_usage,
         "sample_count": len(positives),
+        "max_tokens": resolved_max_tokens,
     }
 
 

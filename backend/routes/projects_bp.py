@@ -1793,6 +1793,11 @@ def api_txt_regex_ai():
     api_config_id = str(body.get('api_config_id') or '').strip()
     base_url = str(body.get('base_url') or '').strip()
     model = str(body.get('model') or '').strip()
+    raw_max_tokens = body.get('max_tokens')
+    try:
+        max_tokens = max(256, min(32768, int(raw_max_tokens))) if str(raw_max_tokens or '').strip() else 10000
+    except (TypeError, ValueError):
+        max_tokens = 10000
 
     has_inline_key = bool((request.headers.get('X-User-API-Key') or '').strip())
     if user_uid and not api_config_id and not has_inline_key:
@@ -1803,18 +1808,10 @@ def api_txt_regex_ai():
             pass
 
     resolve_payload = {'api_config_id': api_config_id}
-    if has_inline_key or not user_uid:
+    if base_url:
         resolve_payload['base_url'] = base_url
+    if model:
         resolve_payload['model'] = model
-    else:
-        saved_default = (
-            db.get_api_config(api_config_id, user_uid, include_encrypted=False)
-            if api_config_id
-            else db.get_default_api_config(user_uid, include_encrypted=False)
-        )
-        if not saved_default:
-            resolve_payload['base_url'] = base_url
-            resolve_payload['model'] = model
 
     try:
         api_key, resolved_url, resolved_model = _resolve_llm_config(resolve_payload, user_uid=user_uid, role='translate')
@@ -1825,7 +1822,12 @@ def api_txt_regex_ai():
 
     try:
         client = _build_openai_client(api_key, resolved_url, max_concurrency=1)
-        ai_res = generate_txt_chapter_regex_with_ai(volumes, client=client, model=resolved_model)
+        ai_res = generate_txt_chapter_regex_with_ai(
+            volumes,
+            client=client,
+            model=resolved_model,
+            max_tokens=max_tokens,
+        )
         eval_res = evaluate_txt_regex_presets(volumes, custom_regex=ai_res['regex'])
         return jsonify({
             'status': 'success',
@@ -1835,6 +1837,7 @@ def api_txt_regex_ai():
             'reason': ai_res['reason'],
             'usage': ai_res['usage'],
             'sample_count': ai_res['sample_count'],
+            'max_tokens': ai_res.get('max_tokens', max_tokens),
             **eval_res,
         })
     except ValueError as exc:
