@@ -583,5 +583,41 @@ def test_unify_progress_callback_and_review_mode_ui(client_db, monkeypatch):
     assert 'id="unifyProgress"' in html
 
 
+def test_unify_related_names_resolves_person_slash_variants_including_standalone():
+    import json
+    from types import SimpleNamespace
+    from glossary.name_unifier import find_related_name_clusters, unify_related_names
+
+    glossary = [
+        {'src': '한해주', 'dst': '韓海週/韓海柱', 'category': '男性角色', 'frequency': 243},
+        {'src': '해주', 'dst': '海柱/海週/海宙', 'category': '男性角色', 'frequency': 301},
+        {'src': '신유진', 'dst': '申有真/申宥真/申裕真', 'category': '角色', 'frequency': 16},
+    ]
+    clusters = find_related_name_clusters(glossary)
+    assert any(c['has_mismatch'] and {e['src'] for e in c['entries']} >= {'한해주', '해주'} for c in clusters)
+
+    class _SlashUnifyCompletions:
+        def create(self, **kwargs):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps({
+                    'proposals': [
+                        {'cluster_id': 1, 'source': '한해주', 'suggested_translation': '韓海週', 'reason': '統一單一人名'},
+                        {'cluster_id': 1, 'source': '해주', 'suggested_translation': '海週/海柱', 'reason': '對齊韓海週'},
+                        {'cluster_id': 2, 'source': '신유진', 'suggested_translation': '申宥真', 'reason': '人名僅保留單一譯名'},
+                    ]
+                }, ensure_ascii=False)))]
+            )
+
+    res = unify_related_names(
+        glossary,
+        client=SimpleNamespace(chat=SimpleNamespace(completions=_SlashUnifyCompletions())),
+        model='deepseek-chat',
+    )
+    by_src = {p['source']: p['suggested_translation'] for p in res['proposals']}
+    assert by_src['한해주'] == '韓海週'
+    assert by_src['해주'] == '海週'  # Post-processor strips accidental '/' on person proposal
+    assert by_src['신유진'] == '申宥真'  # Standalone slash person entry was included and unified
+
+
 
 

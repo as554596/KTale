@@ -44,6 +44,19 @@ def _is_openrouter_url(base_url):
     return host == "openrouter.ai" or host.endswith(".openrouter.ai")
 
 
+_PERSON_CATEGORY_RE = re.compile(r'人名|男性|女性|性別|角色|人物|主角|配角|反派|인물|사람')
+_NON_PERSON_CATEGORY_RE = re.compile(r'組織|團體|機構|公司|品牌|場所|地名|地點|地區|物品|技能|道具|事件|稱號|職稱|職業|조직|장소|지명')
+
+
+def _is_person_category(info: str) -> bool:
+    cat = str(info or '').strip()
+    return bool(cat and _PERSON_CATEGORY_RE.search(cat) and not _NON_PERSON_CATEGORY_RE.search(cat))
+
+
+def _split_slash_candidates(raw_dst: str):
+    return [p.strip() for p in re.split(r'[|/／]', str(raw_dst or '')) if p.strip()]
+
+
 class GlossaryExtractor:
     """
     Glossary extractor that uses an LLM to identify terms requiring translation.
@@ -340,7 +353,7 @@ class GlossaryExtractor:
             protocol_section = f"""【強制輸出協議（不可覆蓋）】
 請嚴格返回 JSON 陣列格式的術語列表，每個術語包含：
 - src: 原文術語
-- dst: {effective_target_label}翻譯（人名／固定專有名詞保持一致譯法；若同一多義術語依不同語境存在 >1 個合理譯法，可用半形斜線 / 分隔列出，例如「公司內部/男子」或「魔法師/術士」，讓翻譯階段依前後文自行擇一）
+- dst: {effective_target_label}翻譯（**人名／角色／人物／固定專有名詞必須嚴格保持唯一單一譯名，絕不可使用 `/` 列出多個候選字**，例如不可寫成「海柱/海週/海宙」，只能選定唯一一個；僅限非人名之多義詞依不同語境存在 >1 個合理譯法時，才可用半形斜線 / 分隔列出，例如「公司內部/男子」，讓翻譯階段依前後文自行擇一）
 - info: 分類（**完全依照上方使用者自定義提示詞定義的分類名稱與規則填寫**，切勿擅自改成未指定的固定分類或強迫拆分性別）
 
 格式範例（`info` 值請完全依上方提示詞決定）：
@@ -351,7 +364,7 @@ class GlossaryExtractor:
 
 重要：
 - 嚴格遵守上方自定義提示詞對提取範圍與 `info` 分類名稱的定義
-- 若多義詞有超過一個譯法，可用 `/` 分隔寫在 `dst` 內；單義詞與固定人名保持單一譯名
+- **所有角色／人物／人名只允許單一統一譯名**，禁止在 `dst` 內用 `/` 並存多個譯名；非人名多義詞才可用 `/` 分隔
 - 只返回合法的 JSON 陣列，不要 Markdown 表格或其他說明文字"""
         else:
             style_section = """提取規則：
@@ -369,7 +382,7 @@ class GlossaryExtractor:
             protocol_section = f"""【強制輸出協議（不可覆蓋）】
 請嚴格返回 JSON 陣列格式的術語列表，每個術語包含：
 - src: 原文術語
-- dst: {effective_target_label}翻譯（人名保持音譯；若同一非人名術語依不同語境確實存在 >1 個合理譯法，請以半形斜線 / 分隔列出，例如「公司內部/男子」或「魔法師/術士」，讓翻譯階段依前後文自行擇一）
+- dst: {effective_target_label}翻譯（**人名／角色必須嚴格保持單一音譯／譯名，絕不可用 `/` 並存多個候選名**；僅限非人名多義術語依不同語境確實存在 >1 個合理譯法時，才以半形斜線 / 分隔列出，例如「公司內部/男子」，讓翻譯階段依前後文自行擇一）
 - info: 分類（**對於人名，必須標註性別：男性人名/女性人名/性別不明**；其他為：地名/專有名詞等）
 
 格式範例：
@@ -384,7 +397,7 @@ class GlossaryExtractor:
 重要：
 - 人名必須判斷性別（根據文本中的代詞、描述、互動推斷）
 - 如果完全無法判斷性別，標註為「性別不明」
-- 若多義詞有超過一個譯法，務必用 `/` 分隔寫在 `dst` 內；單義詞與人名保持單一譯名
+- **人名／角色／單義詞禁止出現 `/` 多個候選譯名**；僅非人名多義詞才可用 `/` 分隔
 - 只返回合法的 JSON 陣列，不要 Markdown 表格或其他說明文字"""
 
         return f"""請從使用者提供的{source_lang}文本中提取需要翻譯的術語，並提供{effective_target_label}翻譯。
@@ -537,41 +550,105 @@ class GlossaryExtractor:
 
     def _normalize_candidates(self, candidates):
         """
-        Normalize candidate terms (deduplicate and clean up).
+        Normalize candidate terms (deduplicate, enforce single unified translation for person names,
+        align given-name variants with full names, and keep '/' polysemy only for non-person terms).
         """
         seen = {}
+        person_votes = {}  # src -> Counter of candidate single translations
+        order_counter = 0
 
         for item in candidates:
-            src = item.get('src', '').strip()
+            src = str(item.get('src', '') or '').strip().strip('.,;:!?。，；：！？「」『』""')
             if not src:
                 continue
 
-            # Strip leading/trailing whitespace and punctuation
-            src = src.strip('.,;:!?。，；：！？「」『』""')
+            raw_dst = str(item.get('dst', '') or '').strip()
+            info = str(item.get('info', '') or item.get('category', '') or '').strip()
+            is_person = _is_person_category(info)
 
             if src not in seen:
+                order_counter += 1
                 seen[src] = {
                     'src': src,
-                    'dst': str(item.get('dst', '') or '').strip(),
-                    'info': str(item.get('info', '') or '').strip()
+                    'dst': '',
+                    'info': info,
+                    '_order': order_counter,
+                    '_is_person': is_person,
                 }
             else:
-                info_cur = (seen[src].get('info') or item.get('info', '') or '').strip()
-                new_dst = str(item.get('dst', '') or '').strip()
-                if '人名' not in info_cur and new_dst:
-                    existing_parts = [
-                        p.strip() for p in re.split(r'[|/／]', seen[src].get('dst', ''))
-                        if p.strip()
-                    ]
-                    for part in re.split(r'[|/／]', new_dst):
-                        part = part.strip()
-                        if part and part not in existing_parts and len(existing_parts) < 3:
-                            existing_parts.append(part)
-                    seen[src]['dst'] = '/'.join(existing_parts)
-                if not seen[src].get('info') and info_cur:
-                    seen[src]['info'] = info_cur
+                if not seen[src]['info'] and info:
+                    seen[src]['info'] = info
+                if is_person:
+                    seen[src]['_is_person'] = True
 
-        return list(seen.values())
+            if not raw_dst:
+                continue
+
+            if seen[src]['_is_person'] or _is_person_category(seen[src]['info']):
+                seen[src]['_is_person'] = True
+                votes = person_votes.setdefault(src, Counter())
+                parts = _split_slash_candidates(raw_dst)
+                if len(parts) == 1:
+                    votes[parts[0]] += 2  # Single decisive translation weighs higher than slash lists
+                else:
+                    for p in parts:
+                        votes[p] += 1
+                if not seen[src]['dst'] and parts:
+                    seen[src]['dst'] = parts[0]
+            else:
+                existing_parts = _split_slash_candidates(seen[src].get('dst', ''))
+                for part in _split_slash_candidates(raw_dst):
+                    if part and part not in existing_parts and len(existing_parts) < 3:
+                        existing_parts.append(part)
+                seen[src]['dst'] = '/'.join(existing_parts)
+
+        # Pick single highest-voted translation for every person/character entry
+        for src, entry in seen.items():
+            if not entry['_is_person']:
+                continue
+            votes = person_votes.get(src)
+            if votes:
+                best_dst = max(votes.items(), key=lambda kv: (kv[1], 1 if kv[0] == entry['dst'] else 0))[0]
+                entry['dst'] = best_dst
+            else:
+                parts = _split_slash_candidates(entry['dst'])
+                entry['dst'] = parts[0] if parts else ''
+
+        # Cross-align Hangul full-name <-> given-name candidates (e.g. 한해주 + 해주)
+        person_srcs = [s for s, e in seen.items() if e['_is_person'] and re.fullmatch(r'[가-힣]{2,4}', s)]
+        for full_src in person_srcs:
+            if len(full_src) < 3:
+                continue
+            given_src = full_src[1:]
+            if given_src not in seen or not seen[given_src]['_is_person']:
+                continue
+            full_votes = person_votes.get(full_src) or Counter({seen[full_src]['dst']: 1})
+            given_votes = person_votes.get(given_src) or Counter({seen[given_src]['dst']: 1})
+            best_pair = None
+            best_score = -1
+            for f_cand, fv in full_votes.items():
+                if not f_cand:
+                    continue
+                for g_cand, gv in given_votes.items():
+                    if not g_cand:
+                        continue
+                    aligned = 1 if (g_cand in f_cand or (len(g_cand) >= 2 and f_cand.endswith(g_cand))) else 0
+                    score = aligned * 100 + fv * 3 + gv * 2
+                    if score > best_score:
+                        best_score = score
+                        best_pair = (f_cand, g_cand)
+            if best_pair and best_score >= 100:
+                seen[full_src]['dst'] = best_pair[0]
+                seen[given_src]['dst'] = best_pair[1]
+
+        out = []
+        for entry in sorted(seen.values(), key=lambda x: x['_order']):
+            out.append({
+                'src': entry['src'],
+                'dst': entry['dst'],
+                'info': entry['info'],
+            })
+        return out
 
     def _count_frequencies(self, normalized, text_chunks):
         """

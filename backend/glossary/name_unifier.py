@@ -97,8 +97,8 @@ _KO_PARTICLES = tuple(sorted([
     '에서', '으로', '의', '은', '는', '이', '가', '을', '를', '에', '로',
 ], key=len, reverse=True))
 
-_PERSON_CAT_RE = re.compile(r'人名|男性|女性|性別不明|인물')
-_NON_PERSON_CAT_RE = re.compile(r'組織|團體|機構|公司|品牌|場所|地名|地點|地區|物品|技能|道具|事件|조직|장소|지명')
+_PERSON_CAT_RE = re.compile(r'人名|男性|女性|性別|角色|人物|主角|配角|反派|인물|사람')
+_NON_PERSON_CAT_RE = re.compile(r'組織|團體|機構|公司|品牌|場所|地名|地點|地區|物品|技能|道具|事件|稱號|職稱|職業|조직|장소|지명')
 
 
 def _is_hangul(text: str) -> bool:
@@ -151,7 +151,7 @@ def _base_title(title_tok: str) -> str:
 
 
 def _is_person_category(cat: str) -> bool:
-    return bool(cat and _PERSON_CAT_RE.search(cat))
+    return bool(cat and _PERSON_CAT_RE.search(cat) and not _NON_PERSON_CAT_RE.search(cat))
 
 
 def _is_non_person_category(cat: str) -> bool:
@@ -345,8 +345,11 @@ def _has_common_zh_substring(a: str, b: str, min_len: int = 2) -> bool:
 
 
 def _compute_has_mismatch(entries: List[Dict[str, Any]], reasons: List[str]) -> bool:
-    """Detect collisions, containment mismatch, spacing/language drift, numeral/tier/title/place mismatch."""
-    if '譯名撞名' in reasons or '同音姓氏／譯名分歧' in reasons:
+    """Detect collisions, containment mismatch, slash-separated person names, spacing/language drift, numeral/tier/title/place mismatch."""
+    if '譯名撞名' in reasons or '同音姓氏／譯名分歧' in reasons or '人名含多個候選（/）' in reasons:
+        return True
+
+    if any(_is_person_category(e.get('category', '')) and re.search(r'[|/／]', e.get('dst', '')) for e in entries):
         return True
 
     non_empty_dsts = [e['dst'] for e in entries if e['dst']]
@@ -820,7 +823,7 @@ def _build_unify_system_prompt(output_language: str = 'zh-HK') -> str:
         '5. 其他專有名詞（事件、活動、稱號、道具、技能、貴族家族、階位系列）與外語譯名：統一核心詞根、間隔號（·）與系列後綴格式（例如 크리스마스 소녀＋크리스마스의 작은 요정；발렌타인＋발렌타인 공작가；하급 포션＋상급 포션 → 統一後綴為 藥水）。\n'
         '6. 同系列數字／序號（1팀／2팀）：全系列強制統一一種數字表示法（全數採用 `設計一組／設計二組` 或全數採用 `設計1組／設計2組`，嚴禁混用）。\n'
         '7. 跨角色職稱統一：相同韓文職稱（如 윤 과장 尹課長＋김 과장 金科長＋과장님）須統一為同一個中文職稱（如全數統一為 課長）。\n'
-        '8. 解決譯名撞名：若不同韓文詞條被誤譯成完全相同的中文（譯名撞名），須結合語境為不同角色／詞條提供區隔後的譯名建議。\n'
+        '8. 解決譯名撞名與人名斜線多譯：若不同韓文詞條被誤譯成完全相同的中文（譯名撞名），須為不同角色區隔譯名；若任何角色／人名譯名含斜線 `/` 多選一（如「海柱/海週/海宙」或「韓海週/韓海柱」），必須收斂為**唯一單一譯名**並與關聯全名用字對齊。\n'
         '9. 嚴格保留原則與 JSON 輸出：絕不可刪除或遺漏任何韓文原文詞條；只返回確實需要更改譯名的項目，格式必須為 {"proposals": [...]}。'
     )
 
@@ -841,6 +844,27 @@ def unify_related_names(
     Never mutates or deletes input glossary entries; returns proposals for user approval.
     """
     clusters = find_related_name_clusters(glossary)
+    # Collect standalone person entries whose dst still contains '/' alternatives so unify_related_names also resolves them
+    clustered_srcs = {e['src'] for c in clusters for e in c.get('entries', [])}
+    slash_solo_entries = [
+        _normalize_entry(item)
+        for item in (glossary or [])
+        if isinstance(item, dict)
+        and (_normalize_entry(item)['src'] not in clustered_srcs)
+        and _is_person_category(_normalize_entry(item)['category'])
+        and re.search(r'[|/／]', _normalize_entry(item)['dst'])
+    ]
+    if slash_solo_entries:
+        next_cid = (max((c['cluster_id'] for c in clusters), default=0) + 1)
+        for start in range(0, len(slash_solo_entries), 15):
+            clusters.append({
+                'cluster_id': next_cid,
+                'has_mismatch': True,
+                'reasons': ['人名含多個候選（/）'],
+                'entries': slash_solo_entries[start:start + 15],
+            })
+            next_cid += 1
+
     if not clusters:
         return {
             'cluster_count': 0,
@@ -1001,6 +1025,9 @@ def unify_related_names(
                 continue
             orig_dst = current_by_src[src]['dst']
             suggested = str(prop.get('suggested_translation') or '').strip()
+            if _is_person_category(current_by_src[src].get('category', '')) and re.search(r'[|/／]', suggested):
+                parts = [p.strip() for p in re.split(r'[|/／]+', suggested) if p.strip()]
+                suggested = parts[0] if parts else suggested
             if to_trad and suggested:
                 suggested = advanced_to_traditional(suggested, target_lang=lang)
             if not suggested or suggested == orig_dst:

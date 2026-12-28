@@ -767,10 +767,10 @@ const _KO_ROLE_SUFFIXES = [
 
 function _normalizeGlossaryCategoryGroup(term) {
     const raw = String(term.category || term.info || '').trim();
-    if (/人名|男性|女性|性別不明|인물/.test(raw)) return 'person';
     if (/組織|團體|機構|公司|派系|조직/.test(raw)) return 'org';
-    if (/職稱|稱謂|頭銜|職位|직책/.test(raw)) return 'title';
+    if (/職稱|稱謂|頭銜|職位|職業|직책/.test(raw)) return 'title';
     if (/場所|地名|地點|地區|장소|지명/.test(raw)) return 'place';
+    if (/人名|男性|女性|性別|角色|人物|主角|配角|反派|인물|사람/.test(raw)) return 'person';
     return 'other';
 }
 
@@ -794,6 +794,11 @@ function detectGlossaryConflicts(glossary) {
         const normSrc = src.toLowerCase();
         if (!bySource.has(normSrc)) bySource.set(normSrc, []);
         bySource.get(normSrc).push({ idx, src, dst });
+
+        // 1b. Person/character entries must have ONE unified translation (no '/' alternatives)
+        if (_normalizeGlossaryCategoryGroup(term) === 'person' && /[\/／|]/.test(dst)) {
+            addConflict(idx, '人名含多個候選譯名（/），請統一為單一譯名');
+        }
 
         // 2. Korean role/title pairs (e.g., "윤 과장" -> "尹課長" vs "과장님" -> "科長")
         const tokens = src.match(/[A-Za-z0-9]+|[가-힣]+/g) || [];

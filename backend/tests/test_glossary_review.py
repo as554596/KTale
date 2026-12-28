@@ -1412,6 +1412,60 @@ def test_multi_key_round_robin_and_429_failover(monkeypatch):
     assert used_keys == ['sk-key-1', 'sk-key-2', 'sk-key-3', 'sk-key-3']
 
 
+def test_person_character_names_never_keep_slashes_and_align_with_full_name():
+    from types import SimpleNamespace
+    from glossary.glossary_extractor_llm import GlossaryExtractor
+    from glossary.glossary_review_engine import GlossaryReviewEngine
+
+    # 1. Extraction normalization: '男性角色' / '角色' must NOT join chunk variants with '/'
+    #    and should align given name '해주' with full name '한해주' -> '韓海週' + '海週'.
+    extractor = GlossaryExtractor(api_key='sk-test', model='deepseek-chat')
+    merged = extractor._normalize_candidates([
+        {'src': '해주', 'dst': '海柱', 'info': '男性角色'},
+        {'src': '해주', 'dst': '海週', 'info': '男性角色'},
+        {'src': '해주', 'dst': '海宙', 'info': '男性角色'},
+        {'src': '한해주', 'dst': '韓海週', 'info': '男性角色'},
+        {'src': '신유진', 'dst': '申有真/申宥真/申裕真', 'info': '角色'},
+        {'src': '경호원', 'dst': '保鑣', 'info': '稱號／職業'},
+        {'src': '경호원', 'dst': '警衛', 'info': '稱號／職業'},
+    ])
+    by_src = {m['src']: m['dst'] for m in merged}
+    assert '/' not in by_src['해주']
+    assert by_src['해주'] == '海週'
+    assert by_src['한해주'] == '韓海週'
+    assert '/' not in by_src['신유진']
+    assert by_src['신유진'] == '申有真'
+    assert by_src['경호원'] == '保鑣/警衛'  # Non-person title/role keeps polysemy options
+
+    # 2. Review engine automatically collapses leftover '/' on person/character terms
+    #    and aligns '해주' with '한해주' even when AI returns sparse [] / keep.
+    class _SparseKeepCompletions:
+        def create(self, **_kwargs):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='[]'))]
+            )
+
+    eng = GlossaryReviewEngine(
+        client=SimpleNamespace(base_url='https://api.deepseek.com', chat=SimpleNamespace(completions=_SparseKeepCompletions())),
+        model='deepseek-chat',
+    )
+    reviewed, _ = eng.first_round_review(
+        [
+            {'src': '한해주', 'dst': '韓海週', 'category': '男性角色', 'frequency': 243},
+            {'src': '해주', 'dst': '海柱/海週/海宙', 'category': '男性角色', 'frequency': 301},
+            {'src': '신유진', 'dst': '申有真/申宥真/申裕真', 'category': '角色', 'frequency': 16},
+        ],
+        '',
+        batch_size=10,
+        concurrency=1,
+    )
+    rev_by_src = {r['src']: r for r in reviewed}
+    assert rev_by_src['해주']['dst'] == '海週'
+    assert rev_by_src['해주']['review_action'] == 'modify'
+    assert '/' not in rev_by_src['신유진']['dst']
+    assert rev_by_src['신유진']['dst'] == '申有真'
+
+
 
 
 
