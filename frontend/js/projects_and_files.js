@@ -1326,11 +1326,14 @@ function renderSavedProjects() {
                         : `<div class="project-series-vols">${chips}</div>`;
                 }
 
+                const canMergeEpub = hasAnyResult && vols.filter(_isCompletedMergeableProject).length >= 2;
                 const quickActionBtn = !allDone && stage.targetPage === 'translate'
                     ? `<button type="button" class="btn btn-secondary btn-sm" onclick="resumeSeriesTranslation('${sid}')">連續翻譯剩餘卷</button>`
-                    : (hasAnyResult
-                        ? `<button type="button" class="btn btn-secondary btn-sm" onclick="downloadSeriesZip('${sid}')">下載全部 ZIP</button>`
-                        : '');
+                    : (canMergeEpub
+                        ? `<button type="button" class="btn btn-secondary btn-sm" onclick="loadSeriesIntoEpubMerger('${sid}', true)">下載合併 EPUB</button>`
+                        : (hasAnyResult
+                            ? `<button type="button" class="btn btn-secondary btn-sm" onclick="downloadSeriesZip('${sid}')">下載全部 ZIP</button>`
+                            : ''));
 
                 const seriesMenuItems = [
                     { label: '02 全部提取術語', onclick: `openSeriesForExtraction('${sid}')` },
@@ -1343,9 +1346,12 @@ function renderSavedProjects() {
                 seriesMenuItems.push({ label: 'AI 閱讀與全書助手', onclick: `openSeriesInAssistant('${sid}')` });
                 seriesMenuItems.push({ label: '編輯目錄 / 轉 EPUB', onclick: `openSeriesInTocEditor('${sid}')` });
                 if (vols.length >= 2) seriesMenuItems.push({ label: '調整卷序', onclick: `toggleSeriesOrderEditor('${sid}')` });
-                if (hasAnyResult && vols.filter(_isCompletedMergeableProject).length >= 2) {
+                if (canMergeEpub) {
                     seriesMenuItems.push({ label: '一鍵無損合併 EPUB', onclick: `loadSeriesIntoEpubMerger('${sid}', true)` });
                     seriesMenuItems.push({ label: '調順序後合併 EPUB', onclick: `loadSeriesIntoEpubMerger('${sid}', false)` });
+                }
+                if (hasAnyResult) {
+                    seriesMenuItems.push({ label: '下載全部 ZIP（分卷壓縮）', onclick: `downloadSeriesZip('${sid}')` });
                 }
                 seriesMenuItems.push({ label: '重新命名合集', onclick: `startSeriesRename('${sid}')` });
                 seriesMenuItems.push({ label: '拆分為單卷', onclick: `ungroupSeries('${sid}')` });
@@ -2960,6 +2966,11 @@ function loadSeriesIntoEpubMerger(seriesId, autoRun = true) {
         showToast('合集中至少需要 2 本已完成的 EPUB');
         return;
     }
+    const titleInput = document.getElementById('epubMergeTitleInput');
+    if (titleInput) delete titleInput.dataset.userEdited;
+    const authorInput = document.getElementById('epubMergeAuthorInput');
+    const savedAuthor = epubVols.map(v => (v.meta && v.meta.author) || '').find(Boolean) || '';
+    if (authorInput) authorInput.value = savedAuthor;
     _loadVolumesIntoEpubMerger(epubVols, entry.title || '', autoRun);
 }
 
