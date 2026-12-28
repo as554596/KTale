@@ -1835,6 +1835,7 @@ def api_txt_regex_ai():
             'volume_count': len(volumes),
             'regex': ai_res['regex'],
             'reason': ai_res['reason'],
+            'chapter1_line': ai_res.get('chapter1_line', ''),
             'usage': ai_res['usage'],
             'sample_count': ai_res['sample_count'],
             'max_tokens': ai_res.get('max_tokens', max_tokens),

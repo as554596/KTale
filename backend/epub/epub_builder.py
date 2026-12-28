@@ -211,7 +211,8 @@ TXT_CHAPTER_REGEX_PRESETS: List[Dict[str, str]] = [
         "label": "書名＋數字或括號序號（書名124 / 書名(12) / 書名（一） / 책제목. 1）",
         "example": "讀一本書124 / 讀一本書(12) / 讀一本書（一） / 百老匯藍調. 1 / 제목(완결)",
         "pattern": (
-            r"^[^\s\"'“”‘’「」『』]{1,34}(?:[\s·.\-—_:：]*\d{1,4}"
+            r"^[^\s\"'“”‘’「」『』]{1,34}(?:[\s·.\-—_:：]+\d{1,4}"
+            r"|\d{2,4}"
             r"|[\s·.\-—_:：]*[\(（\[【](?:\d{1,4}|[一二三四五六七八九十百千萬零〇]+|[상중하완결번외外番]+)[\)）\]】](?:\s*[^\s].{0,30})?)$"
         ),
     },
@@ -1113,6 +1114,12 @@ def extract_txt_heading_samples_for_ai(
 
 def _parse_ai_regex_reply(raw_out: str) -> Tuple[str, str]:
     """Parse regex and reason cleanly from LLM output, tolerating unescaped backslashes and JS delimiters."""
+    regex_str, reason, _ch1 = _parse_ai_regex_reply_with_ch1(raw_out)
+    return regex_str, reason
+
+
+def _parse_ai_regex_reply_with_ch1(raw_out: str) -> Tuple[str, str, str]:
+    """Parse regex, reason, and identified chapter1_line cleanly from LLM output."""
     cleaned = re.sub(r"<think>.*?</think>", "", str(raw_out or ""), flags=re.IGNORECASE | re.DOTALL).strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", cleaned)
@@ -1120,6 +1127,7 @@ def _parse_ai_regex_reply(raw_out: str) -> Tuple[str, str]:
 
     regex_str = ""
     reason = ""
+    ch1_line = ""
     json_match = re.search(r"\{[\s\S]*\}", cleaned)
     if json_match:
         raw_json = json_match.group(0)
@@ -1129,6 +1137,7 @@ def _parse_ai_regex_reply(raw_out: str) -> Tuple[str, str]:
                 if isinstance(parsed, dict):
                     regex_str = str(parsed.get("regex") or "").strip()
                     reason = str(parsed.get("reason") or "").strip()
+                    ch1_line = str(parsed.get("chapter1_line") or parsed.get("chapter1") or "").strip()
                     if regex_str:
                         break
             except ValueError:
@@ -1140,6 +1149,9 @@ def _parse_ai_regex_reply(raw_out: str) -> Tuple[str, str]:
             m_rs = re.search(r'"reason"\s*:\s*"(.*?)"\s*(?:,|\})', raw_json, flags=re.DOTALL)
             if m_rs:
                 reason = m_rs.group(1).strip()
+            m_c1 = re.search(r'"chapter1_line"\s*:\s*"(.*?)"\s*(?:,|\})', raw_json, flags=re.DOTALL)
+            if m_c1:
+                ch1_line = m_c1.group(1).strip()
 
     if not regex_str:
         m_line = re.search(r"^(?:REGEX|regex)\s*[:：]\s*(.+)$", cleaned, flags=re.MULTILINE)
@@ -1160,7 +1172,7 @@ def _parse_ai_regex_reply(raw_out: str) -> Tuple[str, str]:
     if js_m:
         regex_str = js_m.group(1)
 
-    return regex_str.strip(), reason.strip()
+    return regex_str.strip(), reason.strip(), ch1_line.strip()
 
 
 def _count_regex_matches_in_volumes(volumes: Sequence[Tuple[str, str]], pat: re.Pattern) -> int:
@@ -1173,6 +1185,194 @@ def _count_regex_matches_in_volumes(volumes: Sequence[Tuple[str, str]], pat: re.
     return hits
 
 
+def _shape_heading_sig(line: str) -> str:
+    s = re.sub(r"\d+", "#", line.strip())
+    s = re.sub(r"[가-힣]+(?:\s+[가-힣]+)*", "KO", s)
+    s = re.sub(r"[\u4e00-\u9fff]+(?:\s+[\u4e00-\u9fff]+)*", "ZH", s)
+    s = re.sub(r"[A-Za-z]+(?:\s+[A-Za-z]+)*", "EN", s)
+    s = re.sub(r"[!?！？]+$", ".", s)
+    return s[:40]
+
+
+def _extract_compact_opening_lines(
+    volumes: Sequence[Tuple[str, str]],
+    *,
+    scan_limit: int = 120,
+    max_out: int = 16,
+) -> Tuple[List[str], set]:
+    """Extract compact opening lines from Volume 1 (collapsing long prose runs) to locate Chapter 1."""
+    out: List[str] = []
+    opening_set = set()
+    if not volumes:
+        return out, opening_set
+
+    _prose_end_re = re.compile(r"(?:다|요|죠|네|군|구나|까|니|지)[.!?]$|[。」』”\"…]$")
+    raw_lines = (volumes[0][1] or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    prev_blank = True
+    non_empty_idx = 0
+    prose_run = 0
+    prose_head = ""
+
+    def _flush_prose():
+        nonlocal prose_run, prose_head
+        if prose_run > 0 and len(out) < max_out:
+            if prose_run == 1:
+                out.append(prose_head[:30] + ("…" if len(prose_head) > 30 else ""))
+            else:
+                out.append(f"{prose_head[:16]}…(略{prose_run}行正文)")
+        prose_run = 0
+        prose_head = ""
+
+    for raw_ln in raw_lines:
+        s = raw_ln.strip()
+        if not s:
+            prev_blank = True
+            continue
+        non_empty_idx += 1
+        if non_empty_idx <= 160 and len(s) <= 100:
+            opening_set.add(s)
+        if non_empty_idx > scan_limit:
+            break
+
+        starts_quote = s[0] in "\"“‘「『'"
+        is_short_cand = (
+            non_empty_idx <= 4
+            or (len(s) <= 46 and not starts_quote and not (len(s) > 16 and _prose_end_re.search(s)))
+            or (prev_blank and len(s) <= 52 and not starts_quote)
+        )
+        if is_short_cand:
+            _flush_prose()
+            if len(out) < max_out:
+                mark = "*" if prev_blank else ""
+                out.append(f"{mark}{s[:48]}")
+        else:
+            if prose_run == 0:
+                prose_head = s
+            prose_run += 1
+        prev_blank = False
+
+    _flush_prose()
+    return out[:max_out], opening_set
+
+
+def _rank_preset_references(
+    presets: Sequence[Dict[str, Any]],
+    *,
+    total_lines: int,
+    opening_set: set,
+) -> List[Dict[str, Any]]:
+    """Rank built-in preset hits by plausibility, penalizing over-matching noisy presets."""
+    high_prec = {
+        "auto", "zh_chapter", "classical_light", "front_matter_chapter",
+        "ko_chapter", "en_chapter", "day_ep", "unit_prefix_num",
+        "symbol_regular", "bracket_seq_heading", "num_symbol_title",
+    }
+    max_plausible = max(25, int(total_lines * 0.6)) if total_lines < 80 else max(45, int(total_lines * 0.08))
+    scored: List[Dict[str, Any]] = []
+    for p in presets:
+        hits = int(p.get("matched_count") or 0)
+        if hits <= 0:
+            continue
+        pid = p.get("id") or ""
+        samples = list(p.get("sample_titles") or [])
+        over_matched = hits > max_plausible
+        score = 0.0
+        if pid in high_prec:
+            score += 28.0
+        if hits >= 2:
+            score += 18.0
+        if any(st in opening_set for st in samples[:3]):
+            score += 20.0
+        if over_matched:
+            score -= 65.0
+        elif total_lines >= 80:
+            score += min(hits, 120) * 0.12
+        else:
+            score += min(hits, 20) * 0.8
+        if hits == 1 and total_lines >= 150:
+            score -= 22.0
+        scored.append({**p, "over_matched": over_matched, "_score": score})
+
+    scored.sort(key=lambda item: (-item["_score"], int(item.get("matched_count") or 0)))
+    return scored
+
+
+def _find_followup_candidates_from_chapter1(
+    volumes: Sequence[Tuple[str, str]],
+    chapter1_line: str,
+    *,
+    max_hits: int = 12,
+) -> List[str]:
+    """Find likely Chapter 2..N headings across the book anchored on Chapter 1's structure."""
+    ch1 = (chapter1_line or "").strip()
+    if not ch1:
+        return []
+    prefix_raw = re.split(r"[\d一二三四五六七八九十百千萬零〇]+", ch1, maxsplit=1)[0].strip()
+    ch1_shape = _shape_heading_sig(ch1)
+    cands: List[str] = []
+    seen = {ch1}
+    for _lbl, text in volumes:
+        lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        prev_blank = True
+        for raw_ln in lines:
+            s = raw_ln.strip()
+            if not s:
+                prev_blank = True
+                continue
+            if len(s) <= 80 and s not in seen:
+                prefix_hit = len(prefix_raw) >= 2 and s.startswith(prefix_raw)
+                shape_hit = _shape_heading_sig(s) == ch1_shape
+                blank_num_hit = prev_blank and len(s) <= 44 and bool(re.search(r"\d|[一二三四五六七八九十]", s))
+                if prefix_hit or shape_hit or (blank_num_hit and len(cands) < 4):
+                    seen.add(s)
+                    cands.append(s[:56])
+            prev_blank = False
+
+    if len(cands) <= max_hits:
+        return cands
+    # Spread samples across start/middle/end of the book
+    step = len(cands) / float(max_hits)
+    return [cands[int(i * step)] for i in range(max_hits)]
+
+
+def _validate_ai_regex_candidate(
+    cand_regex: str,
+    chapter1_line: str,
+    volumes: Sequence[Tuple[str, str]],
+    negatives: Sequence[str],
+    total_lines: int,
+    opening_set: set,
+) -> Tuple[Optional[re.Pattern], int, List[str], str]:
+    """Test AI regex against the full book, Chapter 1, negatives, and plausible density."""
+    pat, _is_custom = compile_chapter_regex(cand_regex)
+    if chapter1_line and chapter1_line in opening_set and not pat.search(chapter1_line):
+        return None, 0, [], f"正則 `{cand_regex}` 未匹配你辨識的第1章標題「{chapter1_line}」"
+
+    matched_all: List[str] = []
+    for _lbl, text in volumes:
+        for ln in (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            s = ln.strip()
+            if 0 < len(s) <= 120 and pat.search(s):
+                matched_all.append(s[:48])
+
+    hits = len(matched_all)
+    max_plausible = max(25, int(total_lines * 0.6)) if total_lines < 80 else max(45, int(total_lines * 0.08))
+    if hits == 0:
+        return None, 0, [], f"正則 `{cand_regex}` 在全文匹配 0 行，請確認確實匹配開頭首章與後續章節"
+    if hits <= 1 and total_lines >= 150:
+        return None, hits, matched_all, f"正則 `{cand_regex}` 在 {total_lines} 行中僅匹配 {hits} 行（疑只寫死首章）"
+
+    for neg in negatives:
+        if pat.search(neg):
+            return None, hits, matched_all[:5], f"正則誤匹配正文反例「{neg[:32]}」，請收緊條件"
+
+    if hits > max_plausible:
+        preview = " | ".join(matched_all[:4])
+        return None, hits, matched_all[:6], f"正則 `{cand_regex}` 過於寬鬆（匹配 {hits} 行，疑含誤判），命中抽樣：{preview}"
+
+    return pat, hits, matched_all[:6], ""
+
+
 def generate_txt_chapter_regex_with_ai(
     volumes: Sequence[Tuple[str, str]],
     *,
@@ -1180,7 +1380,11 @@ def generate_txt_chapter_regex_with_ai(
     model: str,
     max_tokens: int = 10000,
 ) -> Dict[str, Any]:
-    """Infer an accurate Python single-line chapter heading regex with minimal tokens and closed-loop verification."""
+    """
+    Infer an accurate Python single-line chapter heading regex anchored on Volume 1's opening
+    (Chapter 1 first -> follow-up generalization) plus plausibility-scored preset references,
+    with closed-loop full-text verification and deterministic fallback.
+    """
     if client is None or not model:
         raise ValueError("尚未設定可用的 AI 模型或 API 金鑰")
 
@@ -1192,32 +1396,47 @@ def generate_txt_chapter_regex_with_ai(
     samples = extract_txt_heading_samples_for_ai(volumes)
     positives = samples["positives"]
     negatives = samples["negatives"]
-    clusters = samples.get("clusters") or []
-    if not positives:
+    total_lines = samples["total_lines"]
+    if not positives and total_lines == 0:
         return {
             "regex": _CHAPTER_HEADING_RE.pattern,
             "reason": "文稿中無短行候選標題，沿用預設全能正則",
+            "chapter1_line": "",
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
             "sample_count": 0,
             "max_tokens": resolved_max_tokens,
         }
 
-    cluster_lines = [
-        f"[{c['count']}次] " + " | ".join(c["examples"][:2])
-        for c in clusters[:7]
-    ]
-    pos_block = "\n".join(cluster_lines) if cluster_lines else "\n".join(positives[:16])
-    neg_block = "\n".join(negatives[:5]) if negatives else "（無）"
+    opening_lines, opening_set = _extract_compact_opening_lines(volumes)
+    eval_res = evaluate_txt_regex_presets(volumes)
+    ranked_presets = _rank_preset_references(
+        eval_res.get("presets", []),
+        total_lines=total_lines,
+        opening_set=opening_set,
+    )
+
+    preset_lines: List[str] = []
+    for p in ranked_presets[:3]:
+        samps = p.get("sample_titles") or []
+        samp_txt = " | ".join(s[:22] for s in samps[:3])
+        flag = "·疑過多" if p.get("over_matched") else ""
+        preset_lines.append(f"- {p['id']}({p['matched_count']}條{flag}): {samp_txt}")
+
+    opening_block = "\n".join(opening_lines) if opening_lines else "\n".join(positives[:10])
+    preset_block = "\n".join(preset_lines) if preset_lines else "（無明顯匹配，請直接依開頭首章格式推斷）"
+    neg_block = "\n".join(n[:32] for n in negatives[:3]) if negatives else "（無）"
+
     sys_prompt = (
-        "你是 Python re 章節標題正則專家。根據候選短行（附全書出現次數）與反例，"
-        "寫一個匹配章節／序章／番外標題行的單行正則（對每行 strip() 後 re.search），"
-        "必須用 ^ 與 $ 錨定整行且不可匹配反例。只輸出合法 JSON（反斜線須雙寫如 \\\\d、\\\\s）："
-        '{"regex":"^...$","reason":"一句繁體中文說明"}'
+        "你是 Python re 章節標題正則專家。先從【開頭原文】找出第1章標題(chapter1_line)，"
+        "再對照【現有規則參考】（標「疑過多」者含誤傷需收緊）推及後續各章，寫出 ^...$ 單行正則且勿匹配反例。"
+        "只輸出合法 JSON（反斜線雙寫）："
+        '{"chapter1_line":"第1章原行","regex":"^...$","reason":"一句繁體說明"}'
     )
     user_prompt = (
-        f"共{samples['volume_count']}卷/{samples['total_lines']}行，候選結構：\n"
-        f"{pos_block}\n"
-        f"反例（勿匹配）：\n{neg_block}"
+        f"共{samples['volume_count']}卷/{total_lines}行\n"
+        f"【開頭原文】\n{opening_block}\n"
+        f"【現有規則參考】\n{preset_block}\n"
+        f"【反例(勿匹配)】\n{neg_block}"
     )
 
     messages: List[Dict[str, str]] = [
@@ -1228,6 +1447,7 @@ def generate_txt_chapter_regex_with_ai(
     last_error = ""
     regex_str = ""
     reason = ""
+    chapter1_line = ""
 
     for attempt in range(2):
         resp = client.chat.completions.create(
@@ -1245,45 +1465,57 @@ def generate_txt_chapter_regex_with_ai(
         raw_content = (getattr(msg_obj, "content", None) or "").strip()
         if not raw_content:
             raw_content = (getattr(msg_obj, "reasoning_content", None) or "").strip()
-        cand_regex, cand_reason = _parse_ai_regex_reply(raw_content)
+        cand_regex, cand_reason, cand_ch1 = _parse_ai_regex_reply_with_ch1(raw_content)
+        if cand_ch1 and not chapter1_line:
+            chapter1_line = cand_ch1
 
         if not cand_regex:
             last_error = "未輸出正則表達式"
         else:
             try:
-                pat, _is_custom = compile_chapter_regex(cand_regex)
-                hits = _count_regex_matches_in_volumes(volumes, pat)
-                max_plausible = max(300, int(samples["total_lines"] * 0.25))
-                if hits == 0:
-                    last_error = f"正則 `{cand_regex}` 在全文僅匹配到 0 行，請修正為確實匹配上方高頻樣本行的正則"
-                elif hits > max_plausible:
-                    last_error = f"正則 `{cand_regex}` 過於寬鬆（誤匹配 {hits} 行），請收緊條件只匹配章節標題"
-                else:
+                pat, _hits, _matched_samples, val_err = _validate_ai_regex_candidate(
+                    cand_regex,
+                    cand_ch1 or chapter1_line,
+                    volumes,
+                    negatives,
+                    total_lines,
+                    opening_set,
+                )
+                if pat is not None:
                     regex_str = cand_regex
                     reason = cand_reason
                     break
+                last_error = val_err
             except ValueError as exc:
                 last_error = f"正則語法無效（{exc}）"
 
         if attempt == 0:
+            followup_hint = ""
+            anchor = cand_ch1 or chapter1_line
+            if anchor:
+                followups = _find_followup_candidates_from_chapter1(volumes, anchor, max_hits=10)
+                if followups:
+                    followup_hint = "\n後續同結構候選行參考：" + " | ".join(followups[:8])
             messages.append({"role": "assistant", "content": raw_content or "{}"})
             messages.append({
                 "role": "user",
-                "content": f"驗證失敗：{last_error}。請修正並只輸出 JSON：{{\"regex\":\"^...$\",\"reason\":\"...\"}}",
+                "content": (
+                    f"驗證失敗：{last_error}{followup_hint}\n"
+                    '請修正為更精準的 ^...$ 並只輸出 JSON：{"chapter1_line":"...","regex":"^...$","reason":"..."}'
+                ),
             })
 
     if not regex_str:
-        # Deterministic fallback to best-matching built-in preset when AI fails twice
-        eval_res = evaluate_txt_regex_presets(volumes)
-        best_preset = max(
-            (p for p in eval_res.get("presets", []) if int(p.get("matched_count") or 0) >= 2),
-            key=lambda p: int(p.get("matched_count") or 0),
-            default=None,
-        )
+        # Deterministic fallback to highest plausibility preset (not raw over-matched count)
+        best_preset = next(
+            (p for p in ranked_presets if int(p.get("matched_count") or 0) >= 2 and not p.get("over_matched")),
+            None,
+        ) or next((p for p in ranked_presets if int(p.get("matched_count") or 0) >= 2), None)
         if best_preset:
             return {
                 "regex": best_preset["pattern"],
-                "reason": f"已自動切換為匹配 {best_preset['matched_count']} 章的內建規則（{best_preset['label']}）",
+                "reason": f"已自動切換為最合理的內建規則（{best_preset['label']} · {best_preset['matched_count']} 章）",
+                "chapter1_line": chapter1_line,
                 "usage": total_usage,
                 "sample_count": len(positives),
                 "max_tokens": resolved_max_tokens,
@@ -1292,7 +1524,8 @@ def generate_txt_chapter_regex_with_ai(
 
     return {
         "regex": regex_str,
-        "reason": reason or "依樣本結構推斷的章節標題正則",
+        "reason": reason or "已依首章與全文規則校準之章節正則",
+        "chapter1_line": chapter1_line,
         "usage": total_usage,
         "sample_count": len(positives),
         "max_tokens": resolved_max_tokens,

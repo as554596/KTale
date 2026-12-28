@@ -1680,6 +1680,103 @@ def test_txt_regex_presets_cover_all_chinese_and_korean_patterns():
             assert not pat.match(neg), f"Preset {pid!r} should NOT match {neg!r}"
 
 
+def test_ai_txt_regex_chapter1_anchor_followup_and_overmatch_preset_guard():
+    from types import SimpleNamespace
+    from epub.epub_builder import generate_txt_chapter_regex_with_ai
+
+    # Build a 220+ line novel where short reaction lines trigger noisy presets (>45 hits)
+    # while true chapters follow "百老匯藍調. N" starting right after an opening blurb.
+    short_noise = [
+        "他點了點頭", "真的嗎", "我不知道", "這不可能", "算了吧", "別這樣",
+        "太好了", "再說吧", "誰知道呢", "應該沒事", "快走吧", "先等等",
+    ]
+    prose_block = "\n".join([f"基斯看著窗外的街景慢慢說出第{i}句話，心中思緒萬千。" for i in range(1, 36)])
+    lines = ["簡介", "1950年代百老匯物語"]
+    for ch in range(1, 6):
+        lines.append("")
+        lines.append(f"百老匯藍調. {ch}")
+        lines.extend(short_noise)
+        lines.append(prose_block)
+    novel_text = "\n".join(lines)
+
+    seen_messages = []
+
+    class _Chapter1RetryCompletions:
+        def create(self, **kwargs):
+            seen_messages.append(kwargs["messages"])
+            if len(seen_messages) == 1:
+                # Overly narrow regex that matches ONLY chapter 1 verbatim
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content=(
+                        '{"chapter1_line":"百老匯藍調. 1","regex":"^百老匯藍調\\\\. 1$","reason":"僅首章"}'
+                    )))],
+                    usage=SimpleNamespace(prompt_tokens=150, completion_tokens=30, total_tokens=180),
+                )
+            # Uses follow-up candidates supplied from chapter 1 anchor to generalize to 1..N
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=(
+                    '{"chapter1_line":"百老匯藍調. 1","regex":"^百老匯藍調\\\\.\\\\s*\\\\d+$","reason":"依首章推及各章"}'
+                )))],
+                usage=SimpleNamespace(prompt_tokens=200, completion_tokens=35, total_tokens=235),
+            )
+
+    res = generate_txt_chapter_regex_with_ai(
+        [("百老匯藍調", novel_text)],
+        client=SimpleNamespace(chat=SimpleNamespace(completions=_Chapter1RetryCompletions())),
+        model="deepseek-chat",
+    )
+    assert len(seen_messages) == 2
+    first_user_prompt = seen_messages[0][1]["content"]
+    retry_user_prompt = seen_messages[1][-1]["content"]
+    assert "【開頭原文】" in first_user_prompt
+    assert "百老匯藍調. 1" in first_user_prompt
+    assert "title_num(5條)" in first_user_prompt
+    assert "後續同結構候選行參考" in retry_user_prompt
+    assert "百老匯藍調. 2" in retry_user_prompt
+    assert res["chapter1_line"] == "百老匯藍調. 1"
+    assert res["regex"] == r"^百老匯藍調\.\s*\d+$"
+
+    # When noisy preset enters top-3 candidates, prompt explicitly flags it as 疑過多
+    noisy_novel = "\n".join(
+        ["★ 01 ★ 開端"] + short_noise * 5 + [prose_block]
+        + ["★ 02 ★ 延續"] + short_noise * 5 + [prose_block]
+    )
+    noisy_prompts = []
+
+    class _CaptureOnly:
+        def create(self, **kwargs):
+            noisy_prompts.append(kwargs["messages"])
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=(
+                    '{"chapter1_line":"★ 01 ★ 開端","regex":"^★\\\\s*\\\\d+\\\\s*★.+$","reason":"match star"}'
+                )))],
+                usage=SimpleNamespace(prompt_tokens=80, completion_tokens=20, total_tokens=100),
+            )
+
+    generate_txt_chapter_regex_with_ai(
+        [("star", noisy_novel)],
+        client=SimpleNamespace(chat=SimpleNamespace(completions=_CaptureOnly())),
+        model="deepseek-chat",
+    )
+    assert "疑過多" in noisy_prompts[0][1]["content"]
+
+    # If AI fails both attempts, fallback must avoid over-matched noisy short_cjk (60 hits) and pick title_num (5 hits)
+    class _AlwaysOvermatchCompletions:
+        def create(self, **kwargs):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"chapter1_line":"百老匯藍調. 1","regex":"^.*$","reason":"too broad"}'))],
+                usage=SimpleNamespace(prompt_tokens=50, completion_tokens=10, total_tokens=60),
+            )
+
+    fb = generate_txt_chapter_regex_with_ai(
+        [("百老匯藍調", novel_text)],
+        client=SimpleNamespace(chat=SimpleNamespace(completions=_AlwaysOvermatchCompletions())),
+        model="deepseek-chat",
+    )
+    assert "5 章" in fb["reason"]
+
+
+
 
 
 

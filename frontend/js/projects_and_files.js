@@ -3382,8 +3382,9 @@ async function generateTxtChapterRegexWithAi() {
 
         const tok = (data.usage && data.usage.total_tokens) ? `（僅耗用 ${data.usage.total_tokens} Tokens）` : '';
         const hits = Number((data.active_preview && data.active_preview.matched_count) || 0);
+        const ch1Info = data.chapter1_line ? `首章「${data.chapter1_line}」｜` : '';
         _setTxtRegexStatus(
-            `AI 正則已生成並完成驗證${tok}：${data.reason || ''}｜共匹配 ${hits} 章`,
+            `AI 正則已生成並完成驗證${tok}：${ch1Info}${data.reason || ''}｜共匹配 ${hits} 章`,
             hits > 0 ? 'success' : 'info'
         );
     } catch (err) {
