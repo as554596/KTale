@@ -501,7 +501,7 @@ async function retryStageFailures(stage) {
                     custom_prompt: extPromptSub.custom_prompt,
                     use_system_default: extPromptSub.use_system_default,
                     concurrency: Math.max(1, parseInt(document.getElementById('extractMaxWorkers')?.value, 10) || 5),
-                    batch_size: Math.max(500, parseInt(document.getElementById('extractBatchSize')?.value, 10) || 3000),
+                    batch_size: Math.max(500, parseInt(document.getElementById('extractBatchSize')?.value, 10) || 5000),
                     output_language: outputLanguage
                 })
             });

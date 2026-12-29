@@ -2,6 +2,7 @@
 Glossary extraction engine.
 Uses an LLM API to extract terms (not simple frequency counting).
 """
+import asyncio
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
@@ -57,26 +58,36 @@ def _split_slash_candidates(raw_dst: str):
     return [p.strip() for p in re.split(r'[|/／]', str(raw_dst or '')) if p.strip()]
 
 
+def _is_real_openai_cls():
+    return str(getattr(openai.OpenAI, "__module__", "") or "").startswith("openai")
+
+
 class GlossaryExtractor:
     """
     Glossary extractor that uses an LLM to identify terms requiring translation.
     """
 
     def __init__(self, api_key, base_url="https://api.deepseek.com", model="deepseek-chat",
-                 custom_prompt="", output_language="zh-HK"):
+                 custom_prompt="", output_language="zh-HK", max_concurrency=10):
         normalized_url = _normalize_base_url(base_url)
+        pool_size = max(10, min(int(max_concurrency or 10), 900))
+        self._async_creds = (api_key, normalized_url) if _is_real_openai_cls() else None
         client = None
         try:
             from app_state import _build_openai_client
-            client = _build_openai_client(api_key, normalized_url, max_concurrency=10)
+            client = _build_openai_client(api_key, normalized_url, max_concurrency=min(pool_size, 64))
         except Exception:
-            kwargs = {"api_key": api_key, "base_url": normalized_url}
+            kwargs = {"api_key": api_key, "base_url": normalized_url, "max_retries": 0}
             if _is_openrouter_url(normalized_url):
                 kwargs["default_headers"] = {
                     "HTTP-Referer": os.environ.get("OPENROUTER_REFERER", "http://localhost:5000"),
                     "X-Title": "KTale",
                 }
-            client = openai.OpenAI(**kwargs)
+            try:
+                client = openai.OpenAI(**kwargs)
+            except TypeError:
+                kwargs.pop("max_retries", None)
+                client = openai.OpenAI(**kwargs)
         self.client = client
         self.model = model
         self.custom_prompt = (custom_prompt or "").strip()
@@ -84,7 +95,7 @@ class GlossaryExtractor:
         self.stopped = False
 
     def extract_from_text_chunks(self, text_chunks, source_lang="韓文", target_lang=None,
-                                 chunk_char_limit=3000, callback=None, should_stop=None,
+                                 chunk_char_limit=5000, callback=None, should_stop=None,
                                  skip_indices=None, initial_candidates=None, checkpoint_out=None,
                                  custom_prompt=None, concurrency=1, output_language=None,
                                  existing_glossary=None, incremental=False):
@@ -160,26 +171,48 @@ class GlossaryExtractor:
             _sync_checkpoint_failures()
 
         state_lock = threading.Lock()
+        last_cb_ts = 0.0
+        cached_sys_prompt = self.build_extract_system_prompt(
+            source_lang=source_lang,
+            target_lang=effective_target_label,
+            custom_prompt=custom_prompt,
+            output_language=norm_lang,
+        )
 
-        def _emit_progress(done_count, found_count, pct_override=None):
-            if callback:
-                pct = pct_override if pct_override is not None else (int((done_count / total_chunks) * 100) if total_chunks else 0)
-                with state_lock:
-                    fail_cnt = len(failed_errors)
-                    err_logs = _snapshot_error_logs() if fail_cnt else []
-                callback({
-                    'current': done_count,
-                    'total': total_chunks,
-                    'percent': pct,
-                    'found': found_count,
-                    'failed': fail_cnt,
-                    'error_logs': err_logs,
-                    'message': f'提取術語中... ({done_count}/{total_chunks})'
-                })
+        def _sync_full_checkpoint():
+            self.completed_chunk_indices = sorted(completed_set)
+            self.raw_candidates = list(all_candidates)
+            if checkpoint_out is not None:
+                checkpoint_out['completed_indices'] = list(self.completed_chunk_indices)
+                checkpoint_out['raw_candidates'] = list(all_candidates)
+                checkpoint_out['total_chunks'] = total_chunks
+                _sync_checkpoint_failures()
+
+        def _emit_progress(done_count, found_count, pct_override=None, force=False):
+            nonlocal last_cb_ts
+            if not callback:
+                return
+            now_ts = time.monotonic()
+            if not force and done_count < total_chunks and (now_ts - last_cb_ts) < 0.25:
+                return
+            last_cb_ts = now_ts
+            pct = pct_override if pct_override is not None else (int((done_count / total_chunks) * 100) if total_chunks else 0)
+            with state_lock:
+                fail_cnt = len(failed_errors)
+                err_logs = _snapshot_error_logs() if fail_cnt else []
+            callback({
+                'current': done_count,
+                'total': total_chunks,
+                'percent': pct,
+                'found': found_count,
+                'failed': fail_cnt,
+                'error_logs': err_logs,
+                'message': f'提取術語中... ({done_count}/{total_chunks})'
+            })
 
         pending_indices = [i for i in range(total_chunks) if i not in completed_set]
 
-        if workers == 1:
+        if workers == 1 or len(pending_indices) <= 1:
             for i in pending_indices:
                 if should_stop and should_stop():
                     self.stopped = True
@@ -195,22 +228,18 @@ class GlossaryExtractor:
                         custom_prompt=custom_prompt,
                         output_language=norm_lang,
                         known_terms=known_terms if incremental else None,
+                        system_prompt_override=cached_sys_prompt,
+                        should_stop=should_stop,
                     )
                     all_candidates.extend(candidates)
                     completed_set.add(i)
                     failed_errors.pop(i, None)
-                    self.completed_chunk_indices = sorted(completed_set)
-                    self.raw_candidates = list(all_candidates)
-                    if checkpoint_out is not None:
-                        checkpoint_out['completed_indices'] = list(self.completed_chunk_indices)
-                        checkpoint_out['raw_candidates'] = list(all_candidates)
-                        checkpoint_out['total_chunks'] = total_chunks
-                        _sync_checkpoint_failures()
+                    _sync_full_checkpoint()
                 except Exception as e:
                     print(f"Chunk {i} extraction failed: {e}")
                     failed_errors[i] = str(e)
                     _sync_checkpoint_failures()
-                    _emit_progress(len(completed_set), len(all_candidates))
+                    _emit_progress(len(completed_set), len(all_candidates), force=True)
                     continue
 
                 _emit_progress(
@@ -219,32 +248,142 @@ class GlossaryExtractor:
                     pct_override=int((len(completed_set) / total_chunks) * 100) if total_chunks else 100,
                 )
         else:
-            def _run_one(idx):
-                if should_stop and should_stop():
-                    return idx, None
-                cands = self._extract_chunk(
-                    text_chunks[idx],
-                    source_lang,
-                    effective_target_label,
-                    custom_prompt=custom_prompt,
-                    output_language=norm_lang,
-                    known_terms=known_terms if incremental else None,
-                )
-                return idx, cands
+            ran_async = False
+            async_creds = getattr(self, "_async_creds", None)
+            if async_creds and workers > 1:
+                try:
+                    from app_state import _build_async_openai_client
+                    api_key_a, base_url_a = async_creds
 
-            for wave_start in range(0, len(pending_indices), workers):
-                if should_stop and should_stop():
-                    self.stopped = True
-                    break
-                wave = pending_indices[wave_start:wave_start + workers]
-                with state_lock:
-                    done_init = len(completed_set)
-                    found_init = len(all_candidates)
-                _emit_progress(done_init, found_init)
-                with ThreadPoolExecutor(max_workers=min(workers, len(wave))) as pool:
-                    futures = {pool.submit(_run_one, idx): idx for idx in wave}
+                    async def _run_async_pool():
+                        async_client, http_client = _build_async_openai_client(api_key_a, base_url_a, max_concurrency=workers)
+                        work_q = asyncio.Queue()
+                        for idx in pending_indices:
+                            work_q.put_nowait(idx)
+
+                        async def _worker():
+                            while True:
+                                if should_stop and should_stop():
+                                    self.stopped = True
+                                    return
+                                try:
+                                    idx = work_q.get_nowait()
+                                except asyncio.QueueEmpty:
+                                    return
+                                text_chunk = text_chunks[idx]
+                                usr_prompt = self.build_extract_user_prompt(
+                                    text_chunk,
+                                    known_terms=known_terms if incremental else None,
+                                )
+                                req_max_tokens = min(4096, max(1024, int(len(text_chunk or "") * 1.2) + 512))
+                                last_err = None
+                                cands = None
+                                for attempt in range(3):
+                                    if should_stop and should_stop():
+                                        self.stopped = True
+                                        return
+                                    try:
+                                        resp = await async_client.chat.completions.create(
+                                            model=self.model,
+                                            messages=[
+                                                {"role": "system", "content": cached_sys_prompt},
+                                                {"role": "user", "content": usr_prompt},
+                                            ],
+                                            temperature=0.3,
+                                            max_tokens=req_max_tokens,
+                                        )
+                                        content = (resp.choices[0].message.content or "").strip()
+                                        cands = self._parse_json_response(content)
+                                        last_err = None
+                                        break
+                                    except Exception as e:
+                                        last_err = e
+                                        code = getattr(e, "status_code", None)
+                                        if code is None:
+                                            r_obj = getattr(e, "response", None)
+                                            code = getattr(r_obj, "status_code", None)
+                                        msg_l = str(e).lower()
+                                        is_all_dead = type(e).__name__ == "AllKeysFailedError"
+                                        is_retryable = (not is_all_dead) and (
+                                            (isinstance(code, int) and (code == 429 or 500 <= code < 600))
+                                            or any(tok in msg_l for tok in ("429", "rate limit", "too many requests", "timeout", "timed out", "connection", "502", "503", "504"))
+                                        )
+                                        if is_retryable and attempt < 2:
+                                            wait_s = min(15.0, (2 ** attempt) * 0.5 + random.uniform(0.05, 0.35))
+                                            await asyncio.sleep(wait_s)
+                                            continue
+                                        break
+
+                                if last_err is None and cands is not None:
+                                    with state_lock:
+                                        all_candidates.extend(cands)
+                                        completed_set.add(idx)
+                                        failed_errors.pop(idx, None)
+                                        done_now = len(completed_set)
+                                        found_now = len(all_candidates)
+                                    _emit_progress(
+                                        done_now,
+                                        found_now,
+                                        pct_override=int((done_now / total_chunks) * 100) if total_chunks else 100,
+                                    )
+                                else:
+                                    with state_lock:
+                                        failed_errors[idx] = str(last_err)
+                                        _sync_checkpoint_failures()
+                                        done_now = len(completed_set)
+                                        found_now = len(all_candidates)
+                                    _emit_progress(done_now, found_now, force=True)
+
+                        worker_cnt = min(workers, len(pending_indices))
+                        try:
+                            _emit_progress(len(completed_set), len(all_candidates), force=True)
+                            await asyncio.gather(*(_worker() for _ in range(worker_cnt)))
+                        finally:
+                            try:
+                                await async_client.close()
+                            except Exception:
+                                pass
+                            try:
+                                await http_client.aclose()
+                            except Exception:
+                                pass
+
+                    asyncio.run(_run_async_pool())
+                    ran_async = True
+                except Exception as async_exc:
+                    print(f"[GlossaryExtract] async pool fallback to sync threads: {async_exc}")
+
+            if not ran_async:
+                pool_size = min(workers, 64, len(pending_indices))
+
+                def _run_one(idx):
+                    if should_stop and should_stop():
+                        return idx, None
+                    cands = self._extract_chunk(
+                        text_chunks[idx],
+                        source_lang,
+                        effective_target_label,
+                        custom_prompt=custom_prompt,
+                        output_language=norm_lang,
+                        known_terms=known_terms if incremental else None,
+                        system_prompt_override=cached_sys_prompt,
+                        should_stop=should_stop,
+                    )
+                    return idx, cands
+
+                _emit_progress(len(completed_set), len(all_candidates), force=True)
+                # Single continuous pool (zero wave barrier — fast workers immediately pick up the next chunk)
+                with ThreadPoolExecutor(max_workers=pool_size) as pool:
+                    futures = {pool.submit(_run_one, idx): idx for idx in pending_indices}
                     for fut in as_completed(futures):
+                        if should_stop and should_stop():
+                            self.stopped = True
+                            for pending_fut in futures:
+                                if not pending_fut.done():
+                                    pending_fut.cancel()
                         idx = futures[fut]
+                        if fut.cancelled():
+                            continue
                         try:
                             _, candidates = fut.result()
                             if candidates is None:
@@ -253,13 +392,6 @@ class GlossaryExtractor:
                                 all_candidates.extend(candidates)
                                 completed_set.add(idx)
                                 failed_errors.pop(idx, None)
-                                self.completed_chunk_indices = sorted(completed_set)
-                                self.raw_candidates = list(all_candidates)
-                                if checkpoint_out is not None:
-                                    checkpoint_out['completed_indices'] = list(self.completed_chunk_indices)
-                                    checkpoint_out['raw_candidates'] = list(all_candidates)
-                                    checkpoint_out['total_chunks'] = total_chunks
-                                    _sync_checkpoint_failures()
                                 done_now = len(completed_set)
                                 found_now = len(all_candidates)
                             _emit_progress(
@@ -274,10 +406,18 @@ class GlossaryExtractor:
                                 _sync_checkpoint_failures()
                                 done_now = len(completed_set)
                                 found_now = len(all_candidates)
-                            _emit_progress(done_now, found_now)
-                if should_stop and stop_fn_check(should_stop) if False else (should_stop and should_stop()):
+                            _emit_progress(done_now, found_now, force=True)
+
+            with state_lock:
+                _sync_full_checkpoint()
+                if should_stop and should_stop():
                     self.stopped = True
-                    break
+            _emit_progress(
+                len(completed_set),
+                len(all_candidates),
+                pct_override=int((len(completed_set) / total_chunks) * 100) if total_chunks else 100,
+                force=True,
+            )
 
         # Merge and normalize
         normalized = self._normalize_candidates(all_candidates)
@@ -351,53 +491,21 @@ class GlossaryExtractor:
         if effective_custom:
             style_section = f"【術語提取風格與分類規則（完全依此執行，優先於系統預設）】\n{effective_custom}"
             protocol_section = f"""【強制輸出協議（不可覆蓋）】
-請嚴格返回 JSON 陣列格式的術語列表，每個術語包含：
-- src: 原文術語
-- dst: {effective_target_label}翻譯（**所有分類一律只填寫唯一單一的譯名，嚴禁使用 `/` 列出多個候選譯名或近義詞**；例如不可寫成「海柱/海週/海宙」、「保鑣/警衛」或「老闆/社長」，只能依上下文選定最適切的一個。若遇無需鎖定譯法的通用多義普通詞，請略過不提取）
-- info: 分類（**完全依照上方使用者自定義提示詞定義的分類名稱與規則填寫**，切勿擅自改成未指定的固定分類或強迫拆分性別）
-
-格式範例（`info` 值請完全依上方提示詞決定）：
-[
-  {{"src": "노아", "dst": "諾亞", "info": "<依上方提示詞填寫分類>"}},
-  {{"src": "드래곤 길드", "dst": "龍之公會", "info": "<依上方提示詞填寫分類>"}}
-]
-
-重要：
-- 嚴格遵守上方自定義提示詞對提取範圍與 `info` 分類名稱的定義
-- **所有分類（人名、組織、地名、稱號職稱、事件設定等）一律只允許單一統一譯名**，禁止在 `dst` 內使用 `/` 並存多個譯名
-- 只返回合法的 JSON 陣列，不要 Markdown 表格或其他說明文字"""
+僅輸出緊湊 JSONLINE（每行一個 JSON 物件，無需說明或 Markdown 表格）：
+```jsonline
+{{"src":"原文","dst":"單一{effective_target_label}譯名","info":"<依上方提示詞填寫分類>"}}
+```
+規則：所有分類 `dst` 一律單一統一譯名（嚴禁 `/` 並列多個候選）；`info` 完全依照上方使用者自定義提示詞定義的分類名稱與規則填寫；通用多義普通詞略過。"""
         else:
-            style_section = """提取規則：
-1. **人名**：所有角色名字（請判斷性別：男性人名/女性人名/性別不明）
-2. **地名**：所有地點名稱
-3. **專有名詞**：組織、物品、技能、稱號等
-4. **核心設定**：世界觀相關的重要詞彙
-5. **高頻詞**：反復出現的關鍵詞
-
-不需要提取：
-- 普通名詞（書、桌子、房間等）
-- 動詞（去、看、說等）
-- 形容詞（大、小、美麗等）
-- 代詞（我、你、他等）"""
+            style_section = """提取規則：1.人名（男性人名/女性人名/性別不明，依語境代詞判斷）2.地名/場所 3.專有名詞（組織、物品、技能、稱號）4.核心設定/高頻關鍵詞。
+略過：普通名詞、動詞、形容詞、代詞。"""
             protocol_section = f"""【強制輸出協議（不可覆蓋）】
-請嚴格返回 JSON 陣列格式的術語列表，每個術語包含：
-- src: 原文術語
-- dst: {effective_target_label}翻譯（**所有分類一律只填寫唯一單一的譯名，嚴禁使用 `/` 列出多個候選譯名或近義詞**；例如不可寫成「海柱/海週」或「保鑣/警衛」，只能依上下文選定最適切的一個。若遇隨語境改變含義的通用普通詞，請略過不提取）
-- info: 分類（**對於人名，必須標註性別：男性人名/女性人名/性別不明**；其他為：地名/專有名詞等）
-
-格式範例：
-[
-  {{"src": "노아", "dst": "諾亞", "info": "男性人名"}},
-  {{"src": "소피아", "dst": "索菲亞", "info": "女性人名"}},
-  {{"src": "갤러리", "dst": "畫廊", "info": "地名/場所"}},
-  {{"src": "드래곤 길드", "dst": "龍之公會", "info": "組織"}}
-]
-
-重要：
-- 人名必須判斷性別（根據文本中的代詞、描述、互動推斷）
-- 如果完全無法判斷性別，標註為「性別不明」
-- **所有分類一律只允許單一統一譯名**，禁止在 `dst` 內使用 `/` 並存多個譯名
-- 只返回合法的 JSON 陣列，不要 Markdown 表格或其他說明文字"""
+僅輸出緊湊 JSONLINE（每行一個 JSON 物件，無需說明或 Markdown 表格）：
+```jsonline
+{{"src":"노아","dst":"諾亞","info":"男性人名"}}
+{{"src":"드래곤 길드","dst":"龍之公會","info":"組織"}}
+```
+規則：所有分類 `dst` 一律單一統一譯名（嚴禁 `/` 並列多個候選）；通用多義普通詞略過。"""
 
         return f"""請從使用者提供的{source_lang}文本中提取需要翻譯的術語，並提供{effective_target_label}翻譯。
 
@@ -459,22 +567,31 @@ class GlossaryExtractor:
         usr_part = self.build_extract_user_prompt(text_chunk, known_terms=known_terms)
         return f"{sys_part}\n\n{usr_part}"
 
-    def _extract_chunk(self, text_chunk, source_lang, target_lang, custom_prompt=None, output_language=None, known_terms=None):
+    def _extract_chunk(self, text_chunk, source_lang, target_lang, custom_prompt=None,
+                       output_language=None, known_terms=None, system_prompt_override=None,
+                       should_stop=None):
         """
         Use an LLM to extract and translate terms from a single text chunk,
         sending static rules in system prompt for Context Cache and dynamic chunk in user prompt.
         """
-        sys_prompt = self.build_extract_system_prompt(
-            source_lang=source_lang,
-            target_lang=target_lang,
-            custom_prompt=custom_prompt,
-            output_language=output_language,
+        sys_prompt = (
+            system_prompt_override
+            if system_prompt_override is not None
+            else self.build_extract_system_prompt(
+                source_lang=source_lang,
+                target_lang=target_lang,
+                custom_prompt=custom_prompt,
+                output_language=output_language,
+            )
         )
         usr_prompt = self.build_extract_user_prompt(text_chunk, known_terms=known_terms)
+        req_max_tokens = min(4096, max(1024, int(len(text_chunk or "") * 1.2) + 512))
 
-        max_retries = 3
+        max_retries = 2
         last_err = None
         for attempt in range(max_retries + 1):
+            if should_stop and should_stop():
+                raise Exception("已手動停止")
             try:
                 response = self.client.chat.completions.create(
                     model=self.model,
@@ -483,7 +600,7 @@ class GlossaryExtractor:
                         {"role": "user", "content": usr_prompt},
                     ],
                     temperature=0.3,
-                    max_tokens=4096
+                    max_tokens=req_max_tokens,
                 )
 
                 content = response.choices[0].message.content.strip()
@@ -504,44 +621,66 @@ class GlossaryExtractor:
                     or any(tok in msg_l for tok in ("429", "rate limit", "too many requests", "timeout", "timed out", "connection", "502", "503", "504"))
                 )
                 if is_retryable and attempt < max_retries:
-                    wait_s = min(30.0, (2 ** attempt) * 0.8 + random.uniform(0.1, 0.6))
-                    time.sleep(wait_s)
+                    wait_s = min(15.0, (2 ** attempt) * 0.5 + random.uniform(0.05, 0.35))
+                    deadline = time.monotonic() + wait_s
+                    while time.monotonic() < deadline:
+                        if should_stop and should_stop():
+                            raise Exception("已手動停止")
+                        time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
                     continue
-                print(f"API call failed: {e}")
-                print(f"Error type: {type(e).__name__}")
-                import traceback
-                traceback.print_exc()
+                print(f"API call failed ({type(e).__name__}): {e}")
                 raise Exception(f"術語提取失敗: {str(e)}")
         raise Exception(f"術語提取失敗: {str(last_err)}")
 
     def _parse_json_response(self, response_text):
-        """Parse the JSON returned by the AI (three-layer fallback parsing)."""
+        """Parse JSONLINE or JSON array returned by the AI (truncation-tolerant)."""
         if not response_text:
             return []
 
-        clean_text = re.sub(r'```json\s*|\s*```', '', response_text).strip()
+        clean_text = re.sub(r'```(?:jsonline|jsonl|json)?\s*|\s*```', '', response_text, flags=re.IGNORECASE).strip()
 
-        # Layer 1: direct parse
-        try:
-            data = json.loads(clean_text)
-            return data if isinstance(data, list) else []
-        except json.JSONDecodeError:
-            pass
+        # Layer 1: direct JSON array parse
+        if clean_text.startswith('['):
+            try:
+                data = json.loads(clean_text)
+                if isinstance(data, list):
+                    return data
+            except json.JSONDecodeError:
+                pass
 
-        # Layer 2: extract JSON array
+        # Layer 2: compact JSONLINE (recovers every valid object even if last line is truncated!)
+        line_items = []
+        for raw_line in clean_text.splitlines():
+            s = raw_line.strip().rstrip(',')
+            if not (s.startswith('{') and s.endswith('}')):
+                continue
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict) and obj.get('src'):
+                if 'info' not in obj and 'type' in obj:
+                    obj['info'] = obj['type']
+                line_items.append(obj)
+        if line_items:
+            return line_items
+
+        # Layer 3: extract JSON array embedded in prose
         match = re.search(r'\[.*\]', clean_text, re.DOTALL)
         if match:
             try:
                 data = json.loads(match.group(0))
-                return data if isinstance(data, list) else []
+                if isinstance(data, list):
+                    return data
             except json.JSONDecodeError:
                 pass
 
-        # Layer 3: repair truncated array
+        # Layer 4: repair truncated JSON array
         if clean_text.startswith('[') and not clean_text.rstrip().endswith(']'):
             try:
                 data = json.loads(clean_text + ']')
-                return data if isinstance(data, list) else []
+                if isinstance(data, list):
+                    return data
             except json.JSONDecodeError:
                 pass
 
@@ -691,7 +830,7 @@ class GlossaryExtractor:
 
 def extract_glossary_with_llm(file_paths, api_key, base_url, model, callback=None, should_stop=None,
                               skip_indices=None, initial_candidates=None, checkpoint_out=None,
-                              custom_prompt="", concurrency=1, batch_size=3000, output_language="zh-HK",
+                              custom_prompt="", concurrency=1, batch_size=5000, output_language="zh-HK",
                               existing_glossary=None, incremental=False):
     """
     Extract a glossary from files using an LLM.
@@ -727,6 +866,7 @@ def extract_glossary_with_llm(file_paths, api_key, base_url, model, callback=Non
         model,
         custom_prompt=custom_prompt,
         output_language=output_language,
+        max_concurrency=max(10, min(int(concurrency or 1), 900)),
     )
 
     # Collect all text
@@ -794,24 +934,28 @@ def extract_glossary_with_llm(file_paths, api_key, base_url, model, callback=Non
         print("WARNING: No text chunks found!")
         return []
 
-    # Extract in chunks (configurable char limit per batch, default 3000)
+    # Extract in chunks (configurable char limit per batch, default 5000)
     try:
-        chunk_limit = max(100, int(batch_size or 3000))
+        chunk_limit = max(100, int(batch_size or 5000))
     except (TypeError, ValueError):
-        chunk_limit = 3000
+        chunk_limit = 5000
     batched_chunks = []
-    current_batch = ""
+    current_parts = []
+    current_len = 0
 
     for chunk in all_text_chunks:
-        if len(current_batch) + len(chunk) > chunk_limit:
-            if current_batch:
-                batched_chunks.append(current_batch)
-            current_batch = chunk
+        c_len = len(chunk)
+        extra = c_len + (1 if current_parts else 0)
+        if current_parts and current_len + extra > chunk_limit:
+            batched_chunks.append("\n".join(current_parts))
+            current_parts = [chunk]
+            current_len = c_len
         else:
-            current_batch += "\n" + chunk
+            current_parts.append(chunk)
+            current_len += extra
 
-    if current_batch:
-        batched_chunks.append(current_batch)
+    if current_parts:
+        batched_chunks.append("\n".join(current_parts))
 
     print(f"Created {len(batched_chunks)} batches for extraction")
 

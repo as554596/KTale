@@ -62,8 +62,8 @@ async function extractGlossary() {
         const apiConfigId = inlineKey ? '' : (document.getElementById('extractApiConfigSelect')?.value || '');
         const stageUrl = document.getElementById('extractApiUrl')?.value.trim() || settings.extract_api_url;
         const stageModel = document.getElementById('extractApiModel')?.value.trim() || settings.extract_api_model;
-        const concurrency = Math.max(1, parseInt(document.getElementById('extractMaxWorkers')?.value, 10) || 5);
-        const batchSize = Math.max(500, parseInt(document.getElementById('extractBatchSize')?.value, 10) || 3000);
+        const concurrency = Math.max(1, parseInt(document.getElementById('extractMaxWorkers')?.value, 10) || 16);
+        const batchSize = Math.max(500, parseInt(document.getElementById('extractBatchSize')?.value, 10) || 5000);
         const outputLanguage = typeof normalizeOutputLanguage === 'function'
             ? normalizeOutputLanguage(settings.output_language)
             : (settings.output_language || 'zh-HK');

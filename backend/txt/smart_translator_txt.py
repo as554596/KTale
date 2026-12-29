@@ -124,6 +124,12 @@ def translate_txt_smart(txt_path, glossary, api_key, callback=None,
             from language.traditional_converter import resolve_post_replace_config
             post_replace_config = resolve_post_replace_config(user_uid=user_uid)
 
+        async_creds = (
+            (api_key, normalized_url)
+            if (workers > 1 and str(getattr(openai.OpenAI, "__module__", "") or "").startswith("openai"))
+            else None
+        )
+
         # Use the smart translator
         smart_translator = SmartTranslator(
             client=client,
@@ -138,6 +144,7 @@ def translate_txt_smart(txt_path, glossary, api_key, callback=None,
             custom_prompt=custom_prompt,
             max_workers=workers,
             max_batch_chars=max_batch_chars,
+            async_creds=async_creds,
             post_replace_config=post_replace_config,
         )
 

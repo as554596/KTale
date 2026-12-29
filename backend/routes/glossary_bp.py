@@ -57,7 +57,7 @@ def _start_extract_task(
     custom_prompt='',
     output_language='zh-HK',
     concurrency=1,
-    batch_size=3000,
+    batch_size=5000,
     user_uid=None,
     project_id=None,
     project_ids=None,
@@ -73,7 +73,7 @@ def _start_extract_task(
     checkpoint.setdefault('total_chunks', 0)
 
     concurrency = _parse_pos_int(concurrency, 1)
-    batch_size = _parse_pos_int(batch_size, 3000, min_val=100)
+    batch_size = _parse_pos_int(batch_size, 5000, min_val=100)
     norm_lang = normalize_output_language(output_language)
 
     cancel_event = (existing.get('cancel_event') if existing else None) or threading.Event()
@@ -257,7 +257,7 @@ def extract_glossary():
     custom_prompt = _resolve_prompt(data, user_uid=user_uid, category='glossary')
     output_language = normalize_output_language(data.get('output_language', 'zh-HK'))
     concurrency = _parse_pos_int(data.get('concurrency', data.get('max_workers')), 1)
-    batch_size = _parse_pos_int(data.get('batch_size', data.get('chunk_size')), 3000, min_val=100)
+    batch_size = _parse_pos_int(data.get('batch_size', data.get('chunk_size')), 5000, min_val=100)
 
     if not files:
         return jsonify({'status': 'error', 'error': '沒有文件'}), 400

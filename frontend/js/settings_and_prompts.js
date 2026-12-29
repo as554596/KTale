@@ -25,8 +25,8 @@ function loadSettings() {
         translate_api_model: 'deepseek-chat',
         extract_prompt: defaultPrompts.extract || '',
         translate_prompt: defaultPrompts.translate || '',
-        extract_max_workers: 5,
-        extract_batch_size: 3000,
+        extract_max_workers: 16,
+        extract_batch_size: 5000,
         review_max_workers: 5,
         review_batch_size: 10,
         translate_max_workers: 10,
@@ -64,8 +64,8 @@ function applySettingsToForm(settings) {
     }
 
     const numericBindings = [
-        ['extractMaxWorkers', settings.extract_max_workers, 5],
-        ['extractBatchSize', settings.extract_batch_size, 3000],
+        ['extractMaxWorkers', settings.extract_max_workers, 16],
+        ['extractBatchSize', settings.extract_batch_size, 5000],
         ['reviewMaxWorkers', settings.review_max_workers, 5],
         ['reviewBatchSize', settings.review_batch_size, 10],
         ['maxWorkers', settings.translate_max_workers, 10],
@@ -152,7 +152,7 @@ async function saveSettings() {
         extract_prompt: document.getElementById('extractPrompt')?.value || '',
         translate_prompt: document.getElementById('translatePrompt')?.value || '',
         extract_max_workers: Math.max(1, parseInt(document.getElementById('extractMaxWorkers')?.value, 10) || 5),
-        extract_batch_size: Math.max(500, parseInt(document.getElementById('extractBatchSize')?.value, 10) || 3000),
+        extract_batch_size: Math.max(500, parseInt(document.getElementById('extractBatchSize')?.value, 10) || 5000),
         review_max_workers: Math.max(1, parseInt(document.getElementById('reviewMaxWorkers')?.value, 10) || 5),
         review_batch_size: Math.max(1, parseInt(document.getElementById('reviewBatchSize')?.value, 10) || 10),
         translate_max_workers: Math.max(1, parseInt(document.getElementById('maxWorkers')?.value, 10) || 10),

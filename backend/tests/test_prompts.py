@@ -167,7 +167,7 @@ def test_backend_protocol_layer_preserved_with_arbitrary_custom_prompt():
     extractor = GlossaryExtractor(api_key='sk-test', custom_prompt=arbitrary_style)
     ext_prompt = extractor.build_extract_prompt('한수연이 중앙 광장에 도착했다.')
     assert arbitrary_style in ext_prompt
-    assert '只返回合法的 JSON 陣列' in ext_prompt
+    assert 'JSONLINE' in ext_prompt
     assert '"src"' in ext_prompt and '"dst"' in ext_prompt and '"info"' in ext_prompt
     assert ext_prompt.index(arbitrary_style) < ext_prompt.index('【強制輸出協議（不可覆蓋）】')
 

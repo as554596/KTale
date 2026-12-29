@@ -724,3 +724,178 @@ def test_high_concurrency_sdk_no_hidden_retries_epub_queue_and_light_progress(tm
     r_done = client.get("/api/progress/prog_light_1").get_json()
     assert len(r_done["stats"]["failed_nodes"]) == 200
     assert len(r_done["stats"]["error_logs"]) == 75
+
+
+def test_stage02_glossary_extract_continuous_pool_and_dynamic_tokens(monkeypatch):
+    import threading
+    import time
+    import glossary_extractor_llm as gel
+
+    seen_pool_sizes = []
+    seen_max_tokens = []
+    seen_sys_prompts = []
+    lock = threading.Lock()
+    in_flight = 0
+    peak_in_flight = 0
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            nonlocal in_flight, peak_in_flight
+            with lock:
+                in_flight += 1
+                if in_flight > peak_in_flight:
+                    peak_in_flight = in_flight
+                seen_max_tokens.append(kwargs.get("max_tokens"))
+                seen_sys_prompts.append(kwargs["messages"][0]["content"])
+            try:
+                user_msg = kwargs["messages"][1]["content"]
+                # Chunk 0 is intentionally slow; with old wave barrier, chunks 4..11 would stall behind it!
+                if "SLOW_CHUNK_0" in user_msg:
+                    time.sleep(0.32)
+                else:
+                    time.sleep(0.02)
+                content = json.dumps([{"src": "노아", "dst": "諾亞", "info": "男性人名"}], ensure_ascii=False)
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+            finally:
+                with lock:
+                    in_flight -= 1
+
+    import app_state
+    monkeypatch.setattr(
+        app_state,
+        "_build_openai_client",
+        lambda _k, _u, max_concurrency=10, timeout=None: (
+            seen_pool_sizes.append(max_concurrency)
+            or SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+        ),
+    )
+
+    ext = gel.GlossaryExtractor("sk-test", "https://api.deepseek.com", "deepseek-chat", max_concurrency=32)
+    ext._async_creds = None  # Force sync fallback path for this continuous ThreadPoolExecutor test
+    assert seen_pool_sizes == [32]
+
+    chunks = ["SLOW_CHUNK_0 노아" if i == 0 else f"FAST_CHUNK_{i} 노아" for i in range(12)]
+    cp = {}
+    t0 = time.monotonic()
+    glossary = ext.extract_from_text_chunks(chunks, concurrency=4, checkpoint_out=cp)
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 0.65
+    assert peak_in_flight >= 3
+    assert len(cp["completed_indices"]) == 12
+    assert len(cp["raw_candidates"]) == 12
+    assert len(set(seen_sys_prompts)) == 1
+    assert all(1024 <= mt < 4096 for mt in seen_max_tokens if mt is not None)
+    assert any(t["src"] == "노아" for t in glossary)
+
+
+def test_true_300_async_concurrency_for_glossary_and_txt(monkeypatch):
+    import asyncio
+    import threading
+    import time
+    import app_state
+    import glossary_extractor_llm as gel
+
+    # 1. GlossaryExtractor true 300-way async concurrency + JSONLINE truncation recovery
+    gl_in_flight = 0
+    gl_peak = 0
+    gl_pool_sizes = []
+
+    class _FakeAsyncGlCompletions:
+        async def create(self, **kwargs):
+            nonlocal gl_in_flight, gl_peak
+            gl_in_flight += 1
+            if gl_in_flight > gl_peak:
+                gl_peak = gl_in_flight
+            try:
+                await asyncio.sleep(0.08)
+                # Intentionally truncate last line to verify JSONLINE rescues valid objects!
+                body = (
+                    '```jsonline\n'
+                    '{"src":"노아","dst":"諾亞","info":"男性人名"}\n'
+                    '{"src":"케이","dst":"凱伊","type":"男性人名"}\n'
+                    '{"src":"잘린","dst":"截斷中'
+                )
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=body))])
+            finally:
+                gl_in_flight -= 1
+
+    class _FakeAsyncClient:
+        def __init__(self, comp):
+            self.chat = SimpleNamespace(completions=comp)
+        async def close(self):
+            return None
+
+    class _FakeHttp:
+        async def aclose(self):
+            return None
+
+    # 2. SmartTranslator TXT true 300-way async concurrency
+    tx_in_flight = 0
+    tx_peak = 0
+    tx_pool_sizes = []
+
+    class _FakeAsyncTxCompletions:
+        async def create(self, **kwargs):
+            nonlocal tx_in_flight, tx_peak
+            tx_in_flight += 1
+            if tx_in_flight > tx_peak:
+                tx_peak = tx_in_flight
+            try:
+                await asyncio.sleep(0.08)
+                user_msg = kwargs["messages"][-1]["content"]
+                out = []
+                for line in user_msg.splitlines():
+                    s = line.strip()
+                    if s.startswith("{"):
+                        obj = json.loads(s)
+                        k = next(iter(obj.keys()))
+                        out.append(json.dumps({k: "這是完整流暢的中文譯文。"}, ensure_ascii=False, separators=(",", ":")))
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="\n".join(out)))],
+                    usage=SimpleNamespace(total_tokens=10),
+                )
+            finally:
+                tx_in_flight -= 1
+
+    call_mode = {"which": "gl"}
+
+    def _fake_async_builder(_k, _u, max_concurrency=10):
+        if call_mode["which"] == "gl":
+            gl_pool_sizes.append(max_concurrency)
+            return _FakeAsyncClient(_FakeAsyncGlCompletions()), _FakeHttp()
+        tx_pool_sizes.append(max_concurrency)
+        return _FakeAsyncClient(_FakeAsyncTxCompletions()), _FakeHttp()
+
+    monkeypatch.setattr(app_state, "_build_async_openai_client", _fake_async_builder)
+
+    ext = gel.GlossaryExtractor("sk-test", "https://api.deepseek.com", "deepseek-chat", max_concurrency=300)
+    ext._async_creds = ("sk-test", "https://api.deepseek.com")
+    t0 = time.monotonic()
+    gl_res = ext.extract_from_text_chunks(["노아와 케이가 웃었다." for _ in range(300)], concurrency=300)
+    gl_elapsed = time.monotonic() - t0
+    assert gl_pool_sizes == [300]
+    assert gl_peak >= 200
+    assert gl_elapsed < 1.5  # 300 * 0.08s sync = 24s; async finishes in ~0.1s!
+    assert {g["src"] for g in gl_res} == {"노아", "케이"}
+
+    call_mode["which"] = "tx"
+    sync_preflight = _make_fake_client([])
+    tr = SmartTranslator(
+        client=sync_preflight,
+        model="deepseek-chat",
+        glossary_dict={},
+        chunk_size=1,
+        use_adaptive_chunking=False,
+        max_workers=300,
+        async_creds=("sk-test", "https://api.deepseek.com"),
+    )
+    paras = [{"index": i, "text": f"제{i}문장 노아가 웃었다."} for i in range(301)]
+    t1 = time.monotonic()
+    tx_res = tr.translate_paragraphs(paras)
+    tx_elapsed = time.monotonic() - t1
+    assert tx_pool_sizes == [300]
+    assert tx_peak >= 200
+    assert tx_elapsed < 2.0
+    assert len(tx_res) == 301
+    assert all(r["text"] == "這是完整流暢的中文譯文。" for r in tx_res[1:])

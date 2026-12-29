@@ -5,6 +5,7 @@ Optimizes token usage and translation quality.
 v2.0: added adaptive chunking and a dynamic glossary.
 """
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
@@ -194,7 +195,8 @@ class SmartTranslator:
                  sibling_notes=None,
                  glossary_entries=None,
                  output_language=None,
-                 post_replace_config=None):
+                 post_replace_config=None,
+                 async_creds=None):
         """
         Initialize the translator
 
@@ -255,6 +257,7 @@ class SmartTranslator:
         else:
             self.max_batch_chars = max(200, int(max_batch_chars))
         self.post_replace_config = post_replace_config
+        self._async_creds = async_creds
         self._stats_lock = threading.Lock()
         self._compiled_glossary = []
         for src, dst in self.glossary_dict.items():
@@ -543,14 +546,127 @@ class SmartTranslator:
                         _record_chunk_result(c_idx, c_info, p_chunk, newly)
                     if not (self.stopped or (should_stop and should_stop())):
                         remaining_jobs = pending_jobs[1:]
-                        # Cap sync OS threads cleanly at 64 to prevent GIL & httpcore pool contention
-                        pool_size = min(self.max_workers, 64, len(remaining_jobs))
-                        with ThreadPoolExecutor(max_workers=pool_size) as executor:
-                            futures = [executor.submit(_run_job, job) for job in remaining_jobs]
-                            for fut in as_completed(futures):
-                                c_idx, c_info, p_chunk, newly = fut.result()
-                                if newly:
-                                    _record_chunk_result(c_idx, c_info, p_chunk, newly)
+                        async_creds = getattr(self, "_async_creds", None)
+                        ran_async = False
+                        retry_jobs = []
+
+                        # High-concurrency non-blocking asyncio.Queue path (true 300-900 concurrent TXT calls!)
+                        if async_creds and remaining_jobs:
+                            try:
+                                from app_state import _build_async_openai_client
+                                api_key_a, base_url_a = async_creds
+                                sys_prompt = (
+                                    get_stage3_system_prompt(getattr(self, "output_language", self.target_lang))
+                                    if getattr(self, "_explicit_output_language", False)
+                                    else STAGE3_SYSTEM_PROMPT
+                                )
+                                extra_headers = None
+                                if "openrouter.ai" in str(base_url_a or "").lower():
+                                    extra_headers = {
+                                        "HTTP-Referer": os.environ.get("OPENROUTER_REFERER", "http://localhost:5000"),
+                                        "X-Title": "KTale",
+                                    }
+
+                                async def _run_async_jobs():
+                                    async_client, http_client = _build_async_openai_client(
+                                        api_key_a, base_url_a, max_concurrency=self.max_workers
+                                    )
+                                    work_q = asyncio.Queue()
+                                    for jb in remaining_jobs:
+                                        work_q.put_nowait(jb)
+
+                                    async def _worker():
+                                        while True:
+                                            if should_stop and should_stop():
+                                                self.stopped = True
+                                                return
+                                            try:
+                                                job = work_q.get_nowait()
+                                            except asyncio.QueueEmpty:
+                                                return
+                                            c_idx, c_info, p_chunk, ctx = job
+                                            prompt = self._build_prompt(p_chunk, ctx)
+                                            req_kwargs = {
+                                                "model": self.model,
+                                                "messages": [
+                                                    {"role": "system", "content": sys_prompt},
+                                                    {"role": "user", "content": prompt},
+                                                ],
+                                                "temperature": 0.3,
+                                            }
+                                            if extra_headers:
+                                                req_kwargs["extra_headers"] = extra_headers
+                                            parsed = None
+                                            for attempt in range(3):
+                                                if should_stop and should_stop():
+                                                    self.stopped = True
+                                                    return
+                                                try:
+                                                    resp = await async_client.chat.completions.create(**req_kwargs)
+                                                    usage = getattr(resp, "usage", None)
+                                                    if usage and getattr(usage, "total_tokens", None) is not None:
+                                                        with self._stats_lock:
+                                                            self.stats["total_tokens"] += usage.total_tokens
+                                                    output = resp.choices[0].message.content
+                                                    parsed = self._parse_jsonline_output(output, p_chunk)
+                                                    break
+                                                except Exception as e:
+                                                    sc = _extract_http_status(e)
+                                                    if _is_retryable_exc(e, sc) and attempt < 2:
+                                                        ra = _parse_retry_after(e)
+                                                        wait_s = ra if ra > 0 else min(15.0, (2 ** attempt) * 0.4 + random.uniform(0.05, 0.35))
+                                                        await asyncio.sleep(wait_s)
+                                                        continue
+                                                    parsed = None
+                                                    break
+
+                                            if parsed and len(parsed) == len(p_chunk):
+                                                ordered_ids = [item.get("index") for item in parsed]
+                                                if len(set(ordered_ids)) == len(p_chunk):
+                                                    issues = self._check_quality(p_chunk, parsed)
+                                                    if not issues:
+                                                        _record_chunk_result(c_idx, c_info, p_chunk, parsed)
+                                                        continue
+                                            # Route only incomplete/problematic batches to sync halving/quality retry
+                                            with progress_lock:
+                                                retry_jobs.append(job)
+
+                                    worker_cnt = min(self.max_workers, len(remaining_jobs))
+                                    try:
+                                        await asyncio.gather(*(_worker() for _ in range(worker_cnt)))
+                                    finally:
+                                        try:
+                                            await async_client.close()
+                                        except Exception:
+                                            pass
+                                        try:
+                                            await http_client.aclose()
+                                        except Exception:
+                                            pass
+
+                                asyncio.run(_run_async_jobs())
+                                ran_async = True
+                            except Exception as async_exc:
+                                print(f"[SmartTranslator] async pool fallback to sync threads: {async_exc}")
+
+                        if ran_async:
+                            if retry_jobs and not (self.stopped or (should_stop and should_stop())):
+                                retry_pool_size = min(self.max_workers, 32, len(retry_jobs))
+                                with ThreadPoolExecutor(max_workers=retry_pool_size) as executor:
+                                    futures = [executor.submit(_run_job, job) for job in retry_jobs]
+                                    for fut in as_completed(futures):
+                                        c_idx, c_info, p_chunk, newly = fut.result()
+                                        if newly:
+                                            _record_chunk_result(c_idx, c_info, p_chunk, newly)
+                        else:
+                            # Fallback sync OS thread pool (capped at 64 to prevent GIL contention)
+                            pool_size = min(self.max_workers, 64, len(remaining_jobs))
+                            with ThreadPoolExecutor(max_workers=pool_size) as executor:
+                                futures = [executor.submit(_run_job, job) for job in remaining_jobs]
+                                for fut in as_completed(futures):
+                                    c_idx, c_info, p_chunk, newly = fut.result()
+                                    if newly:
+                                        _record_chunk_result(c_idx, c_info, p_chunk, newly)
                     elif should_stop and should_stop():
                         self.stopped = True
             else:
