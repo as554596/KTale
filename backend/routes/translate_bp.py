@@ -443,13 +443,24 @@ def get_progress(task_id):
                 return jsonify({'status': 'error', 'error': 'Unauthorized'}), 401
             if owner != user_uid:
                 return jsonify({'status': 'error', 'error': '無權訪問該任務'}), 403
+        raw_stats = task.get('stats')
+        if task.get('status') in ('processing', 'running', 'stopping') and isinstance(raw_stats, dict):
+            live_stats = {
+                'total_paragraphs': raw_stats.get('total_paragraphs', 0),
+                'translated': raw_stats.get('translated', 0),
+                'retried': raw_stats.get('retried', 0),
+                'failed': raw_stats.get('failed', 0),
+                'error_logs': list((raw_stats.get('error_logs') or [])[-50:]),
+            }
+        else:
+            live_stats = raw_stats
         return jsonify({
             'status': task['status'],
             'project_id': task.get('project_id'),
             'progress': task.get('progress', {}),
             'result_file': task.get('result_file'),
             'result': task.get('result'),
-            'stats': task.get('stats'),
+            'stats': live_stats,
             'error': task.get('error'),
             'step': task.get('step') or ('completed' if task.get('status') == 'completed' else 'translate'),
             'step_label': task.get('step_label') or ('已完成' if task.get('status') == 'completed' else '正文翻譯中'),

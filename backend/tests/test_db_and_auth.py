@@ -91,14 +91,24 @@ class _FakeCompletions:
         lines = []
         for raw_line in user_msg.splitlines():
             raw_line = raw_line.strip()
-            if raw_line.startswith('{') and '"index"' in raw_line:
+            if raw_line.startswith('{'):
                 obj = json.loads(raw_line)
-                lines.append(
-                    json.dumps(
-                        {'index': obj['index'], 'text': f"這是第{obj['index']}段的完整中文翻譯。"},
-                        ensure_ascii=False,
+                if 'index' in obj:
+                    lines.append(
+                        json.dumps(
+                            {'index': obj['index'], 'text': f"這是第{obj['index']}段的完整中文翻譯。"},
+                            ensure_ascii=False,
+                        )
                     )
-                )
+                elif len(obj) == 1:
+                    k = next(iter(obj.keys()))
+                    lines.append(
+                        json.dumps(
+                            {k: '這是第1段的完整中文翻譯。'},
+                            ensure_ascii=False,
+                            separators=(',', ':'),
+                        )
+                    )
         return SimpleNamespace(
             usage=SimpleNamespace(total_tokens=10),
             choices=[SimpleNamespace(message=SimpleNamespace(content='\n'.join(lines)))],
@@ -440,7 +450,9 @@ def test_chunk_checkpoint_and_hash_reuse_on_resume(temp_db):
 
     assert [r['text'] for r in results] == ['這是第一段。', '這是第1段的完整中文翻譯。', '這是快取第三段。']
     assert len(fake_completions.calls) == 1
-    assert '"index": 1' in fake_completions.calls[0]
+    assert '"0":"두 번째 문단입니다."' in fake_completions.calls[0]
+    assert '첫 번째 문단입니다.' not in fake_completions.calls[0]
+    assert '세 번째 문단입니다.' not in fake_completions.calls[0]
     assert translator.stats['resumed_from_cache'] == 2
 
     stored = {c['chunk_idx']: c for c in db.get_chunks(pid, user_uid=user['uid'], db_path=temp_db)}

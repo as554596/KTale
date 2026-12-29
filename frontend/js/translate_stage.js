@@ -449,8 +449,11 @@ function pollTranslationProgressAsync(targetTaskId = state.taskId, volPrefix = '
         const startTime = Date.now();
         let lastProcessed = 0;
         let lastTime = startTime;
+        let inFlight = false;
 
         const interval = setInterval(async () => {
+            if (inFlight) return;
+            inFlight = true;
             try {
                 const response = await apiFetch(`/api/progress/${encodeURIComponent(targetTaskId)}`);
                 const data = await response.json();
@@ -467,13 +470,19 @@ function pollTranslationProgressAsync(targetTaskId = state.taskId, volPrefix = '
                     const message = `${volPrefix}${rawMsg}`;
 
                     if (qItem) {
+                        const prevStep = qItem.stepLabel;
+                        const prevPct = qItem.percent;
+                        const prevProc = qItem.processed;
                         qItem.status = 'running';
                         qItem.stepLabel = data.step_label || '正文翻譯中';
                         qItem.processed = processed;
                         qItem.total = total;
                         qItem.percent = percent;
                         qItem.lastActivityAt = data.last_activity_at || new Date().toISOString();
-                        renderTranslateQueue();
+                        const queueCardVisible = (state.translateQueue || []).length > 1 || state.translateBatchActive;
+                        if (queueCardVisible && (prevStep !== qItem.stepLabel || prevPct !== percent || prevProc !== processed)) {
+                            renderTranslateQueue();
+                        }
                     }
 
                     const now = Date.now();
@@ -538,6 +547,8 @@ function pollTranslationProgressAsync(targetTaskId = state.taskId, volPrefix = '
             } catch (error) {
                 clearInterval(interval);
                 resolve({ status: 'error', error: '獲取進度失敗' });
+            } finally {
+                inFlight = false;
             }
         }, 2000);
     });

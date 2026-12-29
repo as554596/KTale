@@ -396,6 +396,7 @@ function updateStageFailurePanel(stage, info = {}) {
     if (failedCount <= 0 && errorLogs.length === 0 && failedTasks.length === 0) {
         state.stageFailures[stage] = null;
         if (panel) {
+            panel.dataset.failSig = '';
             panel.classList.add('hidden');
             panel.innerHTML = '';
         }
@@ -405,6 +406,12 @@ function updateStageFailurePanel(stage, info = {}) {
     const effectiveCount = Math.max(failedCount, errorLogs.length, failedTasks.length);
     state.stageFailures[stage] = { failedCount: effectiveCount, errorLogs, taskId, failedTasks };
     if (!panel) return;
+    const lastErrReason = errorLogs.length > 0 ? String(errorLogs[errorLogs.length - 1]?.reason || '').slice(0, 32) : '';
+    const failSig = `${effectiveCount}:${errorLogs.length}:${askPrompt ? 1 : 0}:${taskId}:${lastErrReason}`;
+    if (panel.dataset.failSig === failSig) {
+        return;
+    }
+    panel.dataset.failSig = failSig;
 
     const stageLabels = { extract: '術語提取', review: '術語校對', translate: '正文翻譯' };
     const unitLabels = { extract: '批文本', review: '個術語', translate: '個段落/節點' };

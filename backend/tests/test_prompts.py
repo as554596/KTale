@@ -155,12 +155,13 @@ def test_backend_protocol_layer_preserved_with_arbitrary_custom_prompt():
     assert arbitrary_style in tr_prompt
     assert '[Glossary]' in tr_prompt
     assert '노아 -> 諾亞' in tr_prompt
-    assert '[0] 노아가 도착했다.' in tr_prompt
-    assert '[1] 오늘 밤 출발하자.' in tr_prompt
-    assert 'Output: JSONLINE format' in tr_prompt
-    assert 'Do NOT merge, split, omit, or reorder paragraphs' in tr_prompt
-    assert '{"index": <int>, "text": "<translation>"}' in STAGE3_SYSTEM_PROMPT
-    assert tr_prompt.index(arbitrary_style) < tr_prompt.index('[0] 노아가 도착했다.')
+    assert '"0":"노아가 도착했다."' in tr_prompt
+    assert '"1":"오늘 밤 출발하자."' in tr_prompt
+    assert tr_prompt.count('노아가 도착했다.') == 1
+    assert 'JSONLINE' in tr_prompt
+    assert 'Do NOT merge, split, omit, or reorder lines' in tr_prompt
+    assert '{"<id>":"<translation>"}' in STAGE3_SYSTEM_PROMPT
+    assert tr_prompt.index(arbitrary_style) < tr_prompt.index('"0":"노아가 도착했다."')
 
     # Stage 1 Glossary Extractor
     extractor = GlossaryExtractor(api_key='sk-test', custom_prompt=arbitrary_style)

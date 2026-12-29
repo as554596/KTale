@@ -255,21 +255,34 @@ def test_stop_stage2_review_halts_remaining_batches_and_preserves_partial(client
 
 
 def _format_chinese_batch_response(user_msg: str) -> str:
+    import re as _re
     lines = []
     for raw in user_msg.splitlines():
         raw = raw.strip()
-        if raw.startswith("{") and '"index"' in raw:
+        if raw.startswith("{"):
             try:
                 obj = json.loads(raw)
-                lines.append(
-                    json.dumps(
-                        {"index": obj["index"], "text": f"這是第 {obj['index']} 段的繁體中文譯文。"},
-                        ensure_ascii=False,
+                if "index" in obj:
+                    lines.append(
+                        json.dumps(
+                            {"index": obj["index"], "text": f"這是第 {obj['index']} 段的繁體中文譯文。"},
+                            ensure_ascii=False,
+                        )
                     )
-                )
+                elif len(obj) == 1:
+                    k, src_txt = next(iter(obj.items()))
+                    m = _re.search(r"제(\d+)문단", str(src_txt))
+                    g_idx = str(int(m.group(1)) - 1) if m else k
+                    lines.append(
+                        json.dumps(
+                            {k: f"這是第 {g_idx} 段的繁體中文譯文。"},
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        )
+                    )
             except Exception:
                 pass
-    return "\n".join(lines) if lines else '{"index": 0, "text": "這是繁體中文譯文。"}'
+    return "\n".join(lines) if lines else '{"0":"這是繁體中文譯文。"}'
 
 
 def test_stop_stage3_translation_preserves_sqlite_chunks_and_resumes(client, tmp_path, monkeypatch):
@@ -486,19 +499,25 @@ def test_clean_restart_after_stop_clears_progress_and_retranslates_all(client, t
             first_started.set()
             assert release_first.wait(timeout=3.0)
             return _format_chinese_batch_response(user_msg)
-        for line in user_msg.splitlines():
-            line = line.strip()
-            if line.startswith("{") and '"index"' in line:
-                try:
-                    restart_requested_indices.append(json.loads(line)["index"])
-                except Exception:
-                    pass
+        import re as _re
         lines = []
         for line in user_msg.splitlines():
             line = line.strip()
-            if line.startswith("{") and '"index"' in line:
-                obj = json.loads(line)
-                lines.append(json.dumps({"index": obj["index"], "text": f"全新重譯第 {obj['index']} 段。"}, ensure_ascii=False))
+            if line.startswith("{"):
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if "index" in obj:
+                    idx = obj["index"]
+                    restart_requested_indices.append(idx)
+                    lines.append(json.dumps({"index": idx, "text": f"全新重譯第 {idx} 段。"}, ensure_ascii=False))
+                elif len(obj) == 1:
+                    k, src_txt = next(iter(obj.items()))
+                    m = _re.search(r"제(\d+)문단", str(src_txt))
+                    global_idx = int(m.group(1)) - 1 if m else int(k)
+                    restart_requested_indices.append(global_idx)
+                    lines.append(json.dumps({k: f"全新重譯第 {global_idx} 段。"}, ensure_ascii=False, separators=(",", ":")))
         return "\n".join(lines)
 
     monkeypatch.setattr("openai.OpenAI", _make_fake_openai_factory(handle_llm))

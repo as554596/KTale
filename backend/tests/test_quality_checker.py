@@ -640,26 +640,35 @@ def test_batch_missing_index_triggers_split_retry_without_shifting():
             user_msg = kwargs["messages"][1]["content"]
             calls.append(user_msg)
             # Detect indices requested in JSONLINE block
-            req_indices = []
+            req_items = []
+            ord_map = {"첫": 0, "두": 1, "세": 2, "네": 3}
             for line in user_msg.splitlines():
                 line = line.strip()
                 if line.startswith("{"):
                     try:
-                        req_indices.append(json.loads(line)["index"])
+                        obj = json.loads(line)
+                        if "index" in obj:
+                            req_items.append((str(obj["index"]), int(obj["index"])))
+                        elif len(obj) == 1:
+                            k, txt = next(iter(obj.items()))
+                            if str(k).isdigit():
+                                g_idx = next((v for tok, v in ord_map.items() if str(txt).startswith(tok)), int(k))
+                                req_items.append((str(k), g_idx))
                     except Exception:
                         pass
+            req_indices = [g for _, g in req_items]
 
             # First full batch omits index 1 to simulate line drop/merge
             if req_indices == [0, 1, 2, 3]:
                 out = "\n".join([
-                    json.dumps({"index": 0, "text": "譯文零"}, ensure_ascii=False),
-                    json.dumps({"index": 2, "text": "譯文二"}, ensure_ascii=False),
-                    json.dumps({"index": 3, "text": "譯文三"}, ensure_ascii=False),
+                    json.dumps({"0": "譯文零"}, ensure_ascii=False, separators=(",", ":")),
+                    json.dumps({"2": "譯文二"}, ensure_ascii=False, separators=(",", ":")),
+                    json.dumps({"3": "譯文三"}, ensure_ascii=False, separators=(",", ":")),
                 ])
             else:
                 # Split/single retry returns via [i] marker format for the missing index
                 out = "\n".join([
-                    f"[{idx}] 譯文{idx}" for idx in req_indices
+                    f"[{local_k}] 譯文{g_idx}" for local_k, g_idx in req_items
                 ])
             return SimpleNamespace(
                 choices=[SimpleNamespace(message=SimpleNamespace(content=out))],
@@ -870,22 +879,31 @@ def test_batch_retry_isolates_failures_reports_counts_and_persists_successes(cli
     class FakeCompletions:
         def create(self, **kwargs):
             user_msg = kwargs["messages"][1]["content"]
-            req_indices = []
+            req_items = []
+            ord_map = {"첫": 0, "두": 1, "세": 2}
             for line in user_msg.splitlines():
                 line = line.strip()
                 if line.startswith("{"):
                     try:
-                        req_indices.append(json.loads(line)["index"])
+                        obj = json.loads(line)
+                        if "index" in obj:
+                            req_items.append((str(obj["index"]), int(obj["index"])))
+                        elif len(obj) == 1:
+                            k, txt = next(iter(obj.items()))
+                            if str(k).isdigit():
+                                g_idx = next((v for tok, v in ord_map.items() if str(txt).startswith(tok)), int(k))
+                                req_items.append((str(k), g_idx))
                     except Exception:
                         pass
+            req_indices = [g for _, g in req_items]
             # Fail index 1 completely (simulate refusal / error), succeed 0 and 2
             if 1 in req_indices and len(req_indices) == 1:
                 raise RuntimeError("model refused paragraph 1")
             lines = []
-            for idx in req_indices:
-                if idx == 1:
+            for local_k, g_idx in req_items:
+                if g_idx == 1:
                     continue  # omit 1 in batch to trigger isolated single retry failure
-                lines.append(json.dumps({"index": idx, "text": f"這是第 {idx} 段的新譯文。"}, ensure_ascii=False))
+                lines.append(json.dumps({local_k: f"這是第 {g_idx} 段的新譯文。"}, ensure_ascii=False, separators=(",", ":")))
             return SimpleNamespace(
                 choices=[SimpleNamespace(message=SimpleNamespace(content="\n".join(lines)))],
                 usage=SimpleNamespace(total_tokens=10),
@@ -1076,8 +1094,16 @@ def test_batch_retry_concurrency_runs_in_parallel_and_persists_safely(client, tm
                     s = line.strip()
                     if s.startswith("{"):
                         try:
-                            idx = json.loads(s)["index"]
-                            lines.append(json.dumps({"index": idx, "text": f"並發重譯第 {idx} 句。"}, ensure_ascii=False))
+                            obj = json.loads(s)
+                            if "index" in obj:
+                                idx = obj["index"]
+                                lines.append(json.dumps({"index": idx, "text": f"並發重譯第 {idx} 句。"}, ensure_ascii=False))
+                            elif len(obj) == 1:
+                                import re as _re
+                                k, src_txt = next(iter(obj.items()))
+                                m = _re.search(r"(\d+)", str(src_txt))
+                                g_idx = m.group(1) if m else k
+                                lines.append(json.dumps({k: f"並發重譯第 {g_idx} 句。"}, ensure_ascii=False, separators=(",", ":")))
                         except Exception:
                             pass
                 return SimpleNamespace(
@@ -1655,8 +1681,12 @@ def test_batch_retry_multi_sentence_single_api_call_with_selective_fallback(clie
                 if s.startswith("{"):
                     try:
                         obj = json.loads(s)
-                        idx = obj["index"]
-                        lines.append(json.dumps({"index": idx, "text": f"整批重譯第 {idx} 句成功。"}, ensure_ascii=False))
+                        if "index" in obj:
+                            idx = obj["index"]
+                            lines.append(json.dumps({"index": idx, "text": f"整批重譯第 {idx} 句成功。"}, ensure_ascii=False))
+                        elif len(obj) == 1:
+                            k = next(iter(obj.keys()))
+                            lines.append(json.dumps({k: f"整批重譯第 {k} 句成功。"}, ensure_ascii=False, separators=(",", ":")))
                     except Exception:
                         pass
             return SimpleNamespace(
@@ -1712,8 +1742,13 @@ def test_batch_retry_multi_sentence_single_api_call_with_selective_fallback(clie
                 s = line.strip()
                 if s.startswith("{"):
                     try:
-                        idx = json.loads(s)["index"]
-                        lines.append(json.dumps({"index": idx, "text": f"含術語韓語譯文 {idx}。"}, ensure_ascii=False))
+                        obj = json.loads(s)
+                        if "index" in obj:
+                            idx = obj["index"]
+                            lines.append(json.dumps({"index": idx, "text": f"含術語韓語譯文 {idx}。"}, ensure_ascii=False))
+                        elif len(obj) == 1:
+                            k = next(iter(obj.keys()))
+                            lines.append(json.dumps({k: f"含術語韓語譯文 {k}。"}, ensure_ascii=False, separators=(",", ":")))
                     except Exception:
                         pass
             return SimpleNamespace(

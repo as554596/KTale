@@ -44,19 +44,28 @@ def _make_fake_client(capture_list, status_sequence=None):
             out_lines = []
             for raw in user_msg.splitlines():
                 raw = raw.strip()
-                if raw.startswith("{") and '"index"' in raw:
-                    obj = json.loads(raw)
-                    idx = obj["index"]
-                    src_text = obj.get("text", "")
-                    target_len = max(6, int(len(src_text) * 0.8))
-                    filler = ("譯文內容流暢自然" * ((target_len // 8) + 2))[: max(4, target_len - 1)]
-                    translated_text = filler + ("。" if src_text.endswith((".", "。", "!", "?")) else "")
-                    out_lines.append(
-                        json.dumps(
-                            {"index": idx, "text": translated_text},
-                            ensure_ascii=False,
+                if raw.startswith("{"):
+                    try:
+                        obj = json.loads(raw)
+                    except Exception:
+                        continue
+                    if "index" in obj:
+                        idx = obj["index"]
+                        src_text = obj.get("text", "")
+                        target_len = max(6, int(len(src_text) * 0.8))
+                        filler = ("譯文內容流暢自然" * ((target_len // 8) + 2))[: max(4, target_len - 1)]
+                        translated_text = filler + ("。" if src_text.endswith((".", "。", "!", "?")) else "")
+                        out_lines.append(
+                            json.dumps({"index": idx, "text": translated_text}, ensure_ascii=False)
                         )
-                    )
+                    elif len(obj) == 1:
+                        k, src_text = next(iter(obj.items()))
+                        target_len = max(6, int(len(str(src_text)) * 0.8))
+                        filler = ("譯文內容流暢自然" * ((target_len // 8) + 2))[: max(4, target_len - 1)]
+                        translated_text = filler + ("。" if str(src_text).endswith((".", "。", "!", "?")) else "")
+                        out_lines.append(
+                            json.dumps({k: translated_text}, ensure_ascii=False, separators=(",", ":"))
+                        )
             return SimpleNamespace(
                 choices=[SimpleNamespace(message=SimpleNamespace(content="\n".join(out_lines)))],
                 usage=SimpleNamespace(total_tokens=42),
@@ -170,13 +179,14 @@ def test_character_ceiling_splits_oversized_batches_preserving_order_and_stop_re
     assert len(captured) >= 4
     for req in captured:
         user_msg = req["messages"][-1]["content"]
-        batch_indices = [
-            json.loads(line)["index"]
-            for line in user_msg.splitlines()
-            if line.strip().startswith("{") and '"index"' in line
-        ]
-        batch_chars = sum(len(paragraphs[idx]["text"]) for idx in batch_indices)
-        assert batch_chars <= 1800 or len(batch_indices) == 1
+        batch_texts = []
+        for line in user_msg.splitlines():
+            line = line.strip()
+            if line.startswith("{"):
+                obj = json.loads(line)
+                batch_texts.append(obj["text"] if "index" in obj else next(iter(obj.values())))
+        batch_chars = sum(len(str(t)) for t in batch_texts)
+        assert batch_chars <= 1800 or len(batch_texts) == 1
 
     # Now stop mid-way after 2 batches and resume via checkpoint without duplicating earlier batches
     captured_stop = []
@@ -299,10 +309,17 @@ def test_high_concurrency_batch_db_flush_no_sqlite_lock(tmp_path):
                 out_lines = []
                 for raw in user_msg.splitlines():
                     raw = raw.strip()
-                    if raw.startswith("{") and '"index"' in raw:
+                    if raw.startswith("{"):
                         obj = json.loads(raw)
-                        idx = obj["index"]
-                        out_lines.append(json.dumps({"index": idx, "text": f"高並發譯文第 {idx} 段。"}, ensure_ascii=False))
+                        if "index" in obj:
+                            idx = obj["index"]
+                            out_lines.append(json.dumps({"index": idx, "text": f"高並發譯文第 {idx} 段。"}, ensure_ascii=False))
+                        elif len(obj) == 1:
+                            import re as _re
+                            k, src_t = next(iter(obj.items()))
+                            m = _re.search(r"(\d+)", str(src_t))
+                            g_idx = m.group(1) if m else k
+                            out_lines.append(json.dumps({k: f"高並發譯文第 {g_idx} 段。"}, ensure_ascii=False, separators=(",", ":")))
                 return SimpleNamespace(
                     choices=[SimpleNamespace(message=SimpleNamespace(content="\n".join(out_lines)))],
                     usage=SimpleNamespace(total_tokens=12),
@@ -608,3 +625,102 @@ def test_epub_streaming_stop_preserves_progress_and_filters_glossary(tmp_path, m
         max_batch_chars=220,
     )
     assert len(calls) == 3  # 152 chars each > 220 when combined, so batch_size=10 splits cleanly into 3 batches!
+
+
+def test_high_concurrency_sdk_no_hidden_retries_epub_queue_and_light_progress(tmp_path, monkeypatch):
+    import asyncio
+    import time
+    import zipfile
+    import openai
+    import app_state
+    import auth
+    from translator import translate_epub_streaming
+
+    # 1. Both sync and async OpenAI clients set max_retries=0 so SDK does not multiply retries on 429
+    seen_sync_kw = []
+    seen_async_kw = []
+    monkeypatch.setattr(openai, "OpenAI", lambda **kw: (seen_sync_kw.append(kw), SimpleNamespace())[1])
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kw: (seen_async_kw.append(kw), SimpleNamespace())[1])
+
+    app_state._build_openai_client("sk-test", "https://api.deepseek.com", max_concurrency=50)
+    _, hc = app_state._build_async_openai_client("sk-test", "https://api.deepseek.com", max_concurrency=50)
+    asyncio.run(hc.aclose())
+    assert seen_sync_kw and seen_sync_kw[0].get("max_retries") == 0
+    assert seen_async_kw and seen_async_kw[0].get("max_retries") == 0
+
+    # 2. EPUB worker-queue executes 40 batches concurrently well below sequential time
+    big_epub = tmp_path / "fast_concurrent.epub"
+    ps = "".join(f"<p>한국어 문단 {i} 테스트입니다.</p>" for i in range(40))
+    with zipfile.ZipFile(big_epub, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip")
+        zf.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+        zf.writestr("content.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>')
+        zf.writestr("ch1.xhtml", f'<html xmlns="http://www.w3.org/1999/xhtml"><body>{ps}</body></html>')
+
+    in_flight = 0
+    peak_in_flight = 0
+    req_max_tokens = []
+
+    class _FastAsyncCompletions:
+        async def create(self, **kwargs):
+            nonlocal in_flight, peak_in_flight
+            in_flight += 1
+            if in_flight > peak_in_flight:
+                peak_in_flight = in_flight
+            req_max_tokens.append(kwargs.get("max_tokens"))
+            try:
+                await asyncio.sleep(0.05)
+                usr = kwargs["messages"][-1]["content"]
+                arr_raw = usr.split("[Translate Paragraphs]\n")[1].split("\n\nReturn ONLY")[0]
+                items = json.loads(arr_raw)
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps([f"譯文{j}" for j in range(len(items))], ensure_ascii=False)))]
+                )
+            finally:
+                in_flight -= 1
+
+    class _FastAsyncCli:
+        def __init__(self, **_kw):
+            self.chat = SimpleNamespace(completions=_FastAsyncCompletions())
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kw: _FastAsyncCli(**kw))
+    t0 = time.monotonic()
+    cb_events = []
+    translate_epub_streaming(
+        str(big_epub),
+        [],
+        "sk-test",
+        callback=cb_events.append,
+        max_workers=40,
+        batch_size=1,
+    )
+    elapsed = time.monotonic() - t0
+    assert peak_in_flight >= 20
+    assert elapsed < 1.5  # Sequential 40 * 0.05s would take >= 2.0s
+    assert all(1536 <= mt < 8192 for mt in req_max_tokens if mt is not None)
+
+    # 3. /api/progress omits heavy failed_nodes while running, includes it when completed
+    monkeypatch.setattr(auth, "is_auth_enabled", lambda: False)
+    app_state.tasks["prog_light_1"] = {
+        "user_uid": None,
+        "status": "running",
+        "progress": {"current": 5, "total": 100, "percent": 5},
+        "stats": {
+            "translated": 5,
+            "failed": 2,
+            "error_logs": [{"index": i, "label": f"#{i}", "reason": "err"} for i in range(75)],
+            "failed_nodes": [{"index": i, "original": "raw" * 20} for i in range(200)],
+        },
+    }
+    client = app_new.app.test_client()
+    r_run = client.get("/api/progress/prog_light_1").get_json()
+    assert "failed_nodes" not in r_run["stats"]
+    assert len(r_run["stats"]["error_logs"]) == 50
+
+    app_state.tasks["prog_light_1"]["status"] = "completed"
+    r_done = client.get("/api/progress/prog_light_1").get_json()
+    assert len(r_done["stats"]["failed_nodes"]) == 200
+    assert len(r_done["stats"]["error_logs"]) == 75

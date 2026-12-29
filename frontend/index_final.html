@@ -7,6 +7,8 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="default">
     <title>KTale — 文學翻譯工作室</title>
     <link rel="stylesheet" href="/css/index_final.css">
+    <link rel="stylesheet" href="/css/themes.css">
+    <script src="/js/themes.js"></script>
 </head>
 <body>
     <!-- Workspace Shell (opens directly in Guest Mode or Login Mode) -->
@@ -102,6 +104,10 @@
                 <div class="topbar-title" id="pageTitle">專案與上傳</div>
             </div>
             <div class="topbar-right">
+                <div class="ktale-theme-wrap">
+                    <button type="button" class="ktale-theme-btn" id="btnThemeToggle" aria-label="切換介面主題" title="切換介面主題"></button>
+                    <div class="ktale-theme-popover hidden" id="themePopover" role="menu"></div>
+                </div>
                 <span class="badge" id="currentUserBadge">訪客模式</span>
                 <button class="btn btn-primary btn-sm" id="btnTopSignIn" onclick="openAuthModal('login')">登入 / 建立帳號</button>
                 <button class="btn btn-danger-outline btn-sm hidden" id="btnTopSignOut" onclick="handleLogout()">登出</button>
@@ -1291,6 +1297,13 @@
 
             <!-- Settings & APIs Page -->
             <div class="page" id="page-settings">
+                <div class="card">
+                    <div class="card-title">介面主題配色與造型</div>
+                    <div class="card-subtitle">可自由混搭 6 種介面排版／UI 造型（含原版典藏簡約、常駐雙欄、浮島儀表板、毛玻璃、韓雜風與可愛圓潤）× 16 款淺深色配色，自動同步至校對頁。</div>
+                    <div class="ktale-style-switch" id="settingsStyleSwitch"></div>
+                    <div class="ktale-theme-gallery" id="settingsThemeGallery"></div>
+                </div>
+
                 <div class="card">
                     <div class="card-title">模型與偏好設定</div>
                     <div class="card-subtitle">端點、模型、輸出語言與偏好設定將保存至後端 SQLite。</div>

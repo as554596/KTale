@@ -49,7 +49,7 @@ except ImportError:
 STAGE3_SYSTEM_PROMPT = (
     "You are a professional literary translator specializing in fiction. "
     "Translate accurately into natural target prose while strictly preserving formatting, paragraph order, and provided glossary terms. "
-    "Output strictly valid JSONLINE where each line is {\"index\": <int>, \"text\": \"<translation>\"}."
+    'Output strictly valid JSONLINE in the exact format {"<id>":"<translation>"} (one JSON object per line, matching every input id 1-to-1).'
 )
 
 
@@ -189,7 +189,7 @@ class SmartTranslator:
                  use_adaptive_chunking=True,
                  use_dynamic_glossary=True,
                  max_workers=10,
-                 max_batch_chars=1800,
+                 max_batch_chars=None,
                  glossary_notes=None,
                  sibling_notes=None,
                  glossary_entries=None,
@@ -250,9 +250,19 @@ class SmartTranslator:
             self.max_workers = max(1, min(int(max_workers or 10), 900))
         except (TypeError, ValueError):
             self.max_workers = 10
-        self.max_batch_chars = max(200, int(max_batch_chars or 1800))
+        if max_batch_chars is None:
+            self.max_batch_chars = min(4800, max(1800, int(chunk_size or 15) * 160))
+        else:
+            self.max_batch_chars = max(200, int(max_batch_chars))
         self.post_replace_config = post_replace_config
         self._stats_lock = threading.Lock()
+        self._compiled_glossary = []
+        for src, dst in self.glossary_dict.items():
+            if not src or not dst:
+                continue
+            has_latin = any(('A' <= ch <= 'Z') or ('a' <= ch <= 'z') for ch in src)
+            note = " ".join(str(self.glossary_notes.get(src, "") or "").split())[:60]
+            self._compiled_glossary.append((src.lower() if has_latin else src, has_latin, src, dst, note))
 
         # Quality checker
         qc_target = (
@@ -445,6 +455,7 @@ class SmartTranslator:
             progress_lock = threading.Lock()
             completed_para_count = sum(len(m) for m in chunk_cached_maps.values())
             total_paras = len(paragraphs)
+            last_cb_state = {"ts": 0.0}
 
             def _record_chunk_result(chunk_idx: int, chunk_info: Dict, pending_chunk: List[Dict], newly_translated: List[Dict]):
                 nonlocal completed_para_count
@@ -477,24 +488,28 @@ class SmartTranslator:
                             })
                     flusher.enqueue(db_rows, db_issues)
 
-                if checkpoint_out is not None:
-                    with progress_lock:
+                emit_cb = False
+                with progress_lock:
+                    if checkpoint_out is not None:
                         saved_map = checkpoint_out.setdefault('completed_paragraphs', {})
                         for item in newly_translated:
                             if item.get('text') and item.get('confidence', 0) > 0:
                                 saved_map[item['index']] = item
                         checkpoint_out['total_paragraphs'] = total_paras
-
-                with progress_lock:
                     completed_para_count += len(newly_translated)
                     done_now = min(total_paras, completed_para_count)
-                with self._stats_lock:
-                    self.stats["translated"] = done_now
-                    stats_snapshot = {
-                        **self.stats,
-                        "error_logs": list(self.stats.get("error_logs") or []),
-                    }
-                if callback:
+                    now_ts = time.monotonic()
+                    if callback and ((now_ts - last_cb_state["ts"]) >= 0.25 or done_now >= total_paras):
+                        last_cb_state["ts"] = now_ts
+                        emit_cb = True
+
+                if emit_cb and callback:
+                    with self._stats_lock:
+                        self.stats["translated"] = done_now
+                        stats_snapshot = {
+                            **self.stats,
+                            "error_logs": list((self.stats.get("error_logs") or [])[-50:]),
+                        }
                     callback({
                         "current": done_now,
                         "processed": done_now,
@@ -503,6 +518,9 @@ class SmartTranslator:
                         "message": f"翻譯中 {done_now}/{total_paras}",
                         "stats": stats_snapshot,
                     })
+                else:
+                    with self._stats_lock:
+                        self.stats["translated"] = done_now
 
             def _run_job(job):
                 c_idx, c_info, p_chunk, ctx = job
@@ -525,7 +543,8 @@ class SmartTranslator:
                         _record_chunk_result(c_idx, c_info, p_chunk, newly)
                     if not (self.stopped or (should_stop and should_stop())):
                         remaining_jobs = pending_jobs[1:]
-                        pool_size = min(self.max_workers, len(remaining_jobs))
+                        # Cap sync OS threads cleanly at 64 to prevent GIL & httpcore pool contention
+                        pool_size = min(self.max_workers, 64, len(remaining_jobs))
                         with ThreadPoolExecutor(max_workers=pool_size) as executor:
                             futures = [executor.submit(_run_job, job) for job in remaining_jobs]
                             for fut in as_completed(futures):
@@ -812,16 +831,11 @@ class SmartTranslator:
         if not batch_text:
             return []
         batch_lower = batch_text.lower()
-        matched = []
-        for src, dst in self.glossary_dict.items():
-            if not src or not dst:
-                continue
-            has_latin = bool(re.search(r"[A-Za-z]", src))
-            is_match = (src.lower() in batch_lower) if has_latin else (src in batch_text)
-            if is_match:
-                note = " ".join(str(self.glossary_notes.get(src, "") or "").split())[:60]
-                matched.append((src, dst, note))
-        return matched
+        return [
+            (src, dst, note)
+            for key, has_latin, src, dst, note in self._compiled_glossary
+            if (key in batch_lower if has_latin else key in batch_text)
+        ]
 
     def _translate_chunk(self, chunk: List[Dict], context: List[Dict],
                         retry_hint: str = None, should_stop: Callable = None) -> List[Dict]:
@@ -859,7 +873,7 @@ class SmartTranslator:
                 "X-Title": "KTale",
             }
 
-        max_api_attempts = 4
+        max_api_attempts = 3
         last_api_error = ""
         for attempt in range(max_api_attempts):
             if should_stop and should_stop():
@@ -884,7 +898,7 @@ class SmartTranslator:
                 is_retryable = _is_retryable_exc(e, status_code)
                 if is_retryable and attempt < max_api_attempts - 1:
                     retry_after = _parse_retry_after(e)
-                    wait_s = retry_after if retry_after > 0 else min(30.0, (2 ** attempt) * 0.5 + random.uniform(0.05, 0.5))
+                    wait_s = retry_after if retry_after > 0 else min(15.0, (2 ** attempt) * 0.4 + random.uniform(0.05, 0.35))
                     deadline = time.monotonic() + wait_s
                     while time.monotonic() < deadline:
                         if should_stop and should_stop():
@@ -985,23 +999,17 @@ class SmartTranslator:
             else ""
         )
 
-        # 5. Translation task (non-negotiable protocol layer: 1-to-1 paragraph count, [i] markers, JSONLINE)
-        indexed_lines = "\n".join([
-            f"[{local_i}] {p['text']}"
-            for local_i, p in enumerate(chunk)
-        ])
+        # 5. Translation task (single-pass compact JSONLINE protocol: 1-to-1 short id alignment)
         jsonline_input = "\n".join([
-            json.dumps({"index": p["index"], "text": p["text"]}, ensure_ascii=False)
-            for p in chunk
+            json.dumps({str(local_i): p["text"]}, ensure_ascii=False, separators=(",", ":"))
+            for local_i, p in enumerate(chunk)
         ])
 
         prompt_parts.append(
-            f"[Translate to Chinese — Mandatory Output Protocol]\n"
-            f"Do NOT merge, split, omit, or reorder paragraphs. Preserve exact 1-to-1 paragraph count and [index] alignment.\n"
+            f"[Translate to Chinese — JSONLINE Output]\n"
+            f"Do NOT merge, split, omit, or reorder lines. Return ONLY JSONLINE matching every id (0..{max(0, len(chunk) - 1)}):\n"
             f"{inline_rule}"
-            f"Indexed paragraphs (0..{max(0, len(chunk) - 1)}):\n{indexed_lines}\n\n"
-            f"Output: JSONLINE format\n"
-            f"{jsonline_input}\n"
+            f"```jsonline\n{jsonline_input}\n```"
         )
 
         return "\n".join(prompt_parts)
@@ -1046,25 +1054,47 @@ class SmartTranslator:
                 "confidence": 1.0,
             }
 
-        # 1. Try JSONLINE line by line
-        json_items = []
+        # 1. Try JSONLINE line by line (compact {"0":"譯文"} + legacy {"index":0,"text":"譯文"})
+        compact_items = []
+        legacy_items = []
+
+        def _collect_obj(obj):
+            if not isinstance(obj, dict):
+                return
+            if "index" in obj and "text" in obj:
+                legacy_items.append((obj["index"], obj["text"]))
+            elif len(obj) == 1:
+                k, v = next(iter(obj.items()))
+                if str(k).strip().isdigit() and not isinstance(v, (dict, list)):
+                    compact_items.append((str(k).strip(), v))
+
         for line in raw_text.split('\n'):
             line = line.strip()
             if not line or not (line.startswith('{') or line.startswith('[')):
                 continue
             try:
                 obj = json.loads(line)
-                if isinstance(obj, dict) and "index" in obj and "text" in obj:
-                    json_items.append((obj["index"], obj["text"]))
+                if isinstance(obj, dict):
+                    _collect_obj(obj)
                 elif isinstance(obj, list):
                     for sub in obj:
-                        if isinstance(sub, dict) and "index" in sub and "text" in sub:
-                            json_items.append((sub["index"], sub["text"]))
+                        _collect_obj(sub)
             except Exception:
                 continue
-        if json_items:
+
+        if compact_items and not legacy_items:
+            parsed_compact_indices = [int(k) for k, _ in compact_items]
+            # Compact protocol emits batch-local short ids 0..len(chunk)-1; map strictly via local_to_global
+            if all(0 <= i < len(chunk) for i in parsed_compact_indices):
+                for raw_idx, text_val in compact_items:
+                    global_idx = local_to_global[int(raw_idx)]
+                    _record_item(global_idx, text_val, allow_local_map=False)
+            else:
+                for raw_idx, text_val in compact_items:
+                    _record_item(raw_idx, text_val, allow_local_map=False)
+        elif legacy_items:
             parsed_json_indices = []
-            for raw_idx, _ in json_items:
+            for raw_idx, _ in legacy_items:
                 try:
                     parsed_json_indices.append(int(raw_idx))
                 except (TypeError, ValueError):
@@ -1074,7 +1104,7 @@ class SmartTranslator:
                 and all(0 <= i < len(chunk) for i in parsed_json_indices)
                 and not set(parsed_json_indices).intersection(set(index_map.keys()))
             )
-            for raw_idx, text_val in json_items:
+            for raw_idx, text_val in legacy_items:
                 _record_item(raw_idx, text_val, allow_local_map=allow_json_local)
 
         # 2. Try [i] indexed line/block markers (e.g., "[0] 譯文") when JSONLINE matched nothing
@@ -1089,13 +1119,28 @@ class SmartTranslator:
                 for m in marker_matches:
                     _record_item(m.group(1), m.group(2).strip(), allow_local_map=use_local_mapping)
 
-        # 3. Try whole-block JSON array fallback
+        # 3. Try whole-block JSON array fallback (e.g., {"0":"a"}{"1":"b"} or legacy objects)
         if not parsed_by_idx:
             try:
                 objs = json.loads("[" + raw_text.replace("}\n{", "},{") + "]")
+                compact_fb = []
+                legacy_fb = []
                 for obj in objs:
-                    if isinstance(obj, dict) and "index" in obj and "text" in obj:
-                        _record_item(obj["index"], obj["text"], allow_local_map=False)
+                    if not isinstance(obj, dict):
+                        continue
+                    if "index" in obj and "text" in obj:
+                        legacy_fb.append((obj["index"], obj["text"]))
+                    elif len(obj) == 1:
+                        k, v = next(iter(obj.items()))
+                        if str(k).strip().isdigit() and not isinstance(v, (dict, list)):
+                            compact_fb.append((str(k).strip(), v))
+                if compact_fb and not legacy_fb:
+                    use_local = all(0 <= int(k) < len(chunk) for k, _ in compact_fb)
+                    for raw_idx, text_val in compact_fb:
+                        _record_item(local_to_global[int(raw_idx)] if use_local else raw_idx, text_val, allow_local_map=False)
+                else:
+                    for raw_idx, text_val in legacy_fb:
+                        _record_item(raw_idx, text_val, allow_local_map=False)
             except Exception:
                 pass
 

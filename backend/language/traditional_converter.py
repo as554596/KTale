@@ -187,18 +187,14 @@ def get_language_prompt_guidance(output_language, scope='general'):
         )
     if norm == 'zh-TW':
         return (
-            "【繁體中文（台灣）與台灣讀者本地化規範（務必嚴格遵守）】\n"
-            "1. 目標文體：自然、典雅的「繁體中文書面語」，符合台灣讀者的閱讀與文化習慣。\n"
-            "2. 採用台灣常見書面用詞與譯法（例如：「網路」、「軟體」、「計程車」、「便當」；韓國「수능」可依語境譯為「大學學測／大考／入學試」；「원룸」譯為「套房」）。\n"
-            "3. 嚴禁廣東話／粵語口語字（佢、係、啲、唔、嘅、喺、咗、咁、冇、乜、嘢、嚟），並避免中國內地專用詞與生硬直譯。\n"
-            "4. 確保全部輸出皆為純正繁體中文（零簡體字殘留）。"
+            "【繁體中文（台灣）規範】\n"
+            "一律使用自然流暢的台灣繁體書面語（零簡體字；禁用粵語字：佢、係、啲、唔、嘅、喺、咗、咁、冇、乜、嘢、嚟）；"
+            "用詞在地化（如網路、軟體、計程車、便當；수능→大學學測／大考；원룸→套房）。"
         )
     return (
-        "【繁體中文（香港）書面語與香港讀者本地化規範（務必嚴格遵守）】\n"
-        "1. 目標文體：自然、典雅的「繁體中文書面語」，符合香港讀者的閱讀與文化習慣。\n"
-        "2. 嚴禁廣東話口語字：絕對不可使用「佢、係、啲、唔、嘅、喺、咗、咁、冇、乜、嘢、嚟」等粵語口語或方言用字。\n"
-        "3. 避免中國內地專用詞與生硬直譯：優先採用香港讀者熟悉的自然繁體書面語（例如：韓國「수능」避免譯作「高考」，應譯為「公開試」「大考」或「大學入學試」；「원룸」避免譯作「單間套房」，應譯為「開放式單位」或「套房」；科技／日常用語如「軟件」「網絡」「資訊」）。\n"
-        "4. 確保全部輸出皆為純正繁體中文（零簡體字殘留）。"
+        "【繁體中文（香港）規範】\n"
+        "一律使用自然流暢的香港繁體書面語（零簡體字；禁用粵語字：佢、係、啲、唔、嘅、喺、咗、咁、冇、乜、嘢、嚟）；"
+        "用詞在地化（如軟件、網絡、資訊；수능→公開試／大學入學試；원룸→開放式單位／套房）。"
     )
 
 
@@ -718,6 +714,23 @@ def resolve_post_replace_config(user_uid=None, override=None):
     return sanitize_post_replace_config(None)
 
 
+_RESTORE_PAIR_FN = None
+_QUOTE_PREFIX_CHARS = frozenset('"\'“‘「『')
+
+
+def _get_restore_pair_fn():
+    global _RESTORE_PAIR_FN
+    if _RESTORE_PAIR_FN is None:
+        from quality.quote_restorer import restore_pair_dialogue_quote
+        _RESTORE_PAIR_FN = restore_pair_dialogue_quote
+    return _RESTORE_PAIR_FN
+
+
+def _has_opening_dialogue_quote(source_text: str) -> bool:
+    s = str(source_text or '').lstrip()
+    return bool(s) and s[0] in _QUOTE_PREFIX_CHARS
+
+
 def apply_default_traditional_rules(text, target_lang='zh-HK', post_replace_config=None, source_text=None):
     """Apply default (or user-customized) Traditional Chinese symbol, quote-restore & post-replace rules."""
     if not text or not isinstance(text, str):
@@ -746,10 +759,9 @@ def apply_default_traditional_rules(text, target_lang='zh-HK', post_replace_conf
             if protected:
                 for idx, orig in enumerate(protected):
                     out = out.replace(f'\ue000{idx}\ue001', orig)
-        if source_text:
+        if source_text and _has_opening_dialogue_quote(source_text):
             try:
-                from quality.quote_restorer import restore_pair_dialogue_quote
-                out, _ = restore_pair_dialogue_quote(source_text, out, quote_style=quote_style)
+                out, _ = _get_restore_pair_fn()(source_text, out, quote_style=quote_style)
             except Exception:
                 pass
         return out
@@ -787,10 +799,9 @@ def apply_default_traditional_rules(text, target_lang='zh-HK', post_replace_conf
                     for idx, orig in enumerate(protected):
                         out = out.replace(f'\ue000{idx}\ue001', orig)
 
-    if auto_restore_quotes and source_text:
+    if auto_restore_quotes and source_text and _has_opening_dialogue_quote(source_text):
         try:
-            from quality.quote_restorer import restore_pair_dialogue_quote
-            out, _ = restore_pair_dialogue_quote(source_text, out, quote_style=quote_style)
+            out, _ = _get_restore_pair_fn()(source_text, out, quote_style=quote_style)
         except Exception:
             pass
 

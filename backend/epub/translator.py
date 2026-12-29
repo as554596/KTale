@@ -71,7 +71,7 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
                              target_lang="zh-HK",
                              output_language=None,
                              context_lines=2,
-                             max_batch_chars=1800,
+                             max_batch_chars=None,
                              post_replace_config=None):
     """
     Translate an EPUB file in a streaming fashion using high-concurrency async pooled HTTP I/O,
@@ -247,8 +247,13 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
 
         # Flatten pending batches across chapters using adaptive count + char ceiling
         step_size = max(1, int(batch_size or 10))
-        soft_char_cap = max(200, int(max_batch_chars or 1800))
+        if max_batch_chars is None:
+            soft_char_cap = min(4800, max(1800, step_size * 160))
+        else:
+            soft_char_cap = max(200, int(max_batch_chars))
         ctx_limit = max(0, int(context_lines if context_lines is not None else 2))
+        compiled_glossary = _compile_epub_glossary(glossary_dict, glossary_notes, sibling_notes)
+        static_sys_prompt = _build_batch_system_prompt(custom_prompt=custom_prompt, output_language=norm_lang)
         work_batches = []
         for filename, p_nodes in pending_nodes_by_file.items():
             chap_nodes = file_groups[filename]
@@ -283,9 +288,10 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
             'error_logs': [],
             'failed_nodes': [],
         }
+        last_cb_ts = 0.0
 
         async def _run_async_batches():
-            nonlocal processed_count
+            nonlocal processed_count, last_cb_ts
             try:
                 from app_state import _build_async_openai_client
                 async_client, http_client = _build_async_openai_client(api_key, base_url, max_concurrency=workers)
@@ -295,110 +301,124 @@ def translate_epub_streaming(epub_path, glossary, api_key, callback=None,
                     limits=httpx.Limits(max_connections=max(workers + 32, 128), max_keepalive_connections=max(workers, 64)),
                     timeout=httpx.Timeout(120.0, connect=15.0),
                 )
-                async_client = openai.AsyncOpenAI(api_key=api_key, base_url=base_url, http_client=http_client)
+                async_client = openai.AsyncOpenAI(api_key=api_key, base_url=base_url, http_client=http_client, max_retries=0)
 
-            sem = asyncio.Semaphore(workers)
+            work_q = asyncio.Queue()
+            for wb in work_batches:
+                work_q.put_nowait(wb)
 
-            async def _run_one(filename, batch_idx, batch, ctx_texts):
-                nonlocal processed_count
-                if should_stop and should_stop():
-                    return
-                async with sem:
+            async def _worker_loop():
+                nonlocal processed_count, last_cb_ts
+                while True:
                     if should_stop and should_stop():
                         return
-                    texts = [node['text'] for node in batch]
-                    translated_texts, batch_err, retried_cnt = await _translate_batch_async_with_status(
-                        async_client,
-                        model,
-                        texts,
-                        glossary_dict,
-                        custom_prompt,
-                        should_stop=should_stop,
-                        output_language=norm_lang,
-                        context_texts=ctx_texts,
-                        glossary_notes=glossary_notes,
-                        sibling_notes=sibling_notes,
-                        post_replace_config=post_replace_config,
-                    )
-                    if should_stop and should_stop() and batch_err == '已手動停止':
+                    try:
+                        filename, batch_idx, batch, ctx_texts = work_q.get_nowait()
+                    except asyncio.QueueEmpty:
                         return
-                    stats_state['retried'] += retried_cnt
-                    db_rows = []
-                    if batch_err:
-                        stats_state['failed'] += len(batch)
-                        short_file = os.path.basename(filename)
-                        first_idx = batch[0]['index']
-                        last_idx = batch[-1]['index']
-                        label = f"{short_file} #{first_idx + 1}" if len(batch) == 1 else f"{short_file} #{first_idx + 1}–#{last_idx + 1} ({len(batch)} 段)"
-                        if len(stats_state['error_logs']) < 200:
-                            stats_state['error_logs'].append({
-                                'index': first_idx,
-                                'label': label,
-                                'reason': batch_err,
-                            })
-                        for node in batch:
-                            if len(stats_state['failed_nodes']) < 1000:
-                                stats_state['failed_nodes'].append({
-                                    'index': node['index'],
-                                    'file': node['file'],
-                                    'type': node['type'],
-                                    'original': node['text'],
+                    try:
+                        if should_stop and should_stop():
+                            return
+                        texts = [node['text'] for node in batch]
+                        translated_texts, batch_err, retried_cnt = await _translate_batch_async_with_status(
+                            async_client,
+                            model,
+                            texts,
+                            glossary_dict,
+                            custom_prompt,
+                            should_stop=should_stop,
+                            output_language=norm_lang,
+                            context_texts=ctx_texts,
+                            glossary_notes=glossary_notes,
+                            sibling_notes=sibling_notes,
+                            post_replace_config=post_replace_config,
+                            precompiled_glossary=compiled_glossary,
+                            system_prompt_override=static_sys_prompt,
+                        )
+                        if should_stop and should_stop() and batch_err == '已手動停止':
+                            return
+                        stats_state['retried'] += retried_cnt
+                        db_rows = []
+                        if batch_err:
+                            stats_state['failed'] += len(batch)
+                            short_file = os.path.basename(filename)
+                            first_idx = batch[0]['index']
+                            last_idx = batch[-1]['index']
+                            label = f"{short_file} #{first_idx + 1}" if len(batch) == 1 else f"{short_file} #{first_idx + 1}–#{last_idx + 1} ({len(batch)} 段)"
+                            if len(stats_state['error_logs']) < 200:
+                                stats_state['error_logs'].append({
+                                    'index': first_idx,
+                                    'label': label,
                                     'reason': batch_err,
                                 })
-                        failed_batches_list.append((filename, batch_idx, batch_err))
-                    else:
-                        stats_state['translated'] += len(batch)
+                            for node in batch:
+                                if len(stats_state['failed_nodes']) < 1000:
+                                    stats_state['failed_nodes'].append({
+                                        'index': node['index'],
+                                        'file': node['file'],
+                                        'type': node['type'],
+                                        'original': node['text'],
+                                        'reason': batch_err,
+                                    })
+                            failed_batches_list.append((filename, batch_idx, batch_err))
+                        else:
+                            stats_state['translated'] += len(batch)
 
-                    for node, translated in zip(batch, translated_texts):
-                        seq_idx = node['_seq_idx']
-                        item = {
-                            'index': node['index'],
-                            'text': translated,
-                            'original': node['text'],
-                            'file': node['file'],
-                            'type': node['type'],
-                        }
-                        completed_by_seq[seq_idx] = item
-                        if not batch_err:
-                            if isinstance(checkpoint_out, dict):
-                                nkey = f"{node['file']}::{node['index']}"
-                                checkpoint_out.setdefault('completed_paragraphs', {})[nkey] = {
-                                    'text': translated,
-                                    'original': node['text'],
-                                }
-                            if flusher and db_mod:
-                                db_rows.append({
-                                    'chapter_idx': 0,
-                                    'chunk_idx': seq_idx,
-                                    'source_text': node['text'],
-                                    'translated_text': translated,
-                                    'status': 'completed',
-                                    'source_hash': db_mod.compute_source_hash(node['text']),
+                        for node, translated in zip(batch, translated_texts):
+                            seq_idx = node['_seq_idx']
+                            item = {
+                                'index': node['index'],
+                                'text': translated,
+                                'original': node['text'],
+                                'file': node['file'],
+                                'type': node['type'],
+                            }
+                            completed_by_seq[seq_idx] = item
+                            if not batch_err:
+                                if isinstance(checkpoint_out, dict):
+                                    nkey = f"{node['file']}::{node['index']}"
+                                    checkpoint_out.setdefault('completed_paragraphs', {})[nkey] = {
+                                        'text': translated,
+                                        'original': node['text'],
+                                    }
+                                if flusher and db_mod:
+                                    db_rows.append({
+                                        'chapter_idx': 0,
+                                        'chunk_idx': seq_idx,
+                                        'source_text': node['text'],
+                                        'translated_text': translated,
+                                        'status': 'completed',
+                                        'source_hash': db_mod.compute_source_hash(node['text']),
+                                    })
+                        if flusher and db_rows:
+                            flusher.enqueue(db_rows)
+                        processed_count += len(batch)
+                        if callback:
+                            now_ts = time.monotonic()
+                            if (now_ts - last_cb_ts) >= 0.25 or processed_count >= total_nodes or bool(batch_err):
+                                last_cb_ts = now_ts
+                                callback({
+                                    'current': processed_count,
+                                    'total': total_nodes,
+                                    'percent': 10 + int((processed_count / total_nodes) * 80) if total_nodes else 10,
+                                    'message': f'翻譯中... ({processed_count}/{total_nodes})',
+                                    'stats': {
+                                        'total_paragraphs': total_nodes,
+                                        'translated': stats_state['translated'],
+                                        'retried': stats_state['retried'],
+                                        'failed': stats_state['failed'],
+                                        'error_logs': list(stats_state['error_logs'][-50:]),
+                                    },
                                 })
-                    if flusher and db_rows:
-                        flusher.enqueue(db_rows)
-                    processed_count += len(batch)
-                    if callback:
-                        callback({
-                            'current': processed_count,
-                            'total': total_nodes,
-                            'percent': 10 + int((processed_count / total_nodes) * 80) if total_nodes else 10,
-                            'message': f'翻譯中... ({processed_count}/{total_nodes})',
-                            'stats': {
-                                'total_paragraphs': total_nodes,
-                                'translated': stats_state['translated'],
-                                'retried': stats_state['retried'],
-                                'failed': stats_state['failed'],
-                                'error_logs': list(stats_state['error_logs']),
-                                'failed_nodes': list(stats_state['failed_nodes']),
-                            },
-                        })
-                    if delay and delay > 0 and workers <= 5:
-                        await asyncio.sleep(delay)
+                        if delay and delay > 0 and workers <= 5:
+                            await asyncio.sleep(delay)
+                    finally:
+                        work_q.task_done()
 
             try:
                 if work_batches:
-                    await asyncio.gather(*(_run_one(fn, bi, b, ctx) for fn, bi, b, ctx in work_batches))
+                    worker_cnt = min(workers, len(work_batches))
+                    await asyncio.gather(*(_worker_loop() for _ in range(worker_cnt)))
             finally:
                 try:
                     await async_client.close()
@@ -586,34 +606,47 @@ def _build_batch_system_prompt(custom_prompt="", output_language="zh-HK") -> str
     return "\n\n".join(p for p in parts if p)
 
 
+def _compile_epub_glossary(glossary_dict, glossary_notes=None, sibling_notes=None):
+    """Precompile glossary lookup table once per job to avoid per-batch regex compilation."""
+    if not glossary_dict:
+        return []
+    notes_map = glossary_notes or {}
+    sib_map = sibling_notes or {}
+    compiled = []
+    for k, v in glossary_dict.items():
+        if not k or not v:
+            continue
+        k_str = str(k)
+        is_latin = any(('A' <= ch <= 'Z') or ('a' <= ch <= 'z') for ch in k_str)
+        sib = _clean_epub_sibling_note(sib_map.get(k))
+        dst_with_sib = f"{v}({sib})" if sib else str(v)
+        note = " ".join(str(notes_map.get(k, "") or "").split())[:60]
+        line = f"- {k_str} -> {dst_with_sib}（{note}）" if note else f"- {k_str} -> {dst_with_sib}"
+        compiled.append((k_str.lower() if is_latin else k_str, is_latin, line))
+    return compiled
+
+
 def _build_batch_user_prompt(
     texts,
     glossary_dict,
     context_texts=None,
     glossary_notes=None,
     sibling_notes=None,
+    precompiled_glossary=None,
 ) -> str:
     """Build dynamic per-batch user prompt containing matched glossary, read-only context, and source texts."""
-    import re
     sections = []
 
-    if glossary_dict:
+    compiled = precompiled_glossary if precompiled_glossary is not None else _compile_epub_glossary(
+        glossary_dict, glossary_notes=glossary_notes, sibling_notes=sibling_notes
+    )
+    if compiled:
         batch_text = "\n".join(str(t or "") for t in (texts or []))
         batch_lower = batch_text.lower()
-        notes_map = glossary_notes or {}
-        sib_map = sibling_notes or {}
-        matched_items = []
-        for k, v in glossary_dict.items():
-            if not k or not v:
-                continue
-            has_latin = bool(re.search(r"[A-Za-z]", str(k)))
-            is_match = (str(k).lower() in batch_lower) if has_latin else (str(k) in batch_text)
-            if is_match:
-                sib = _clean_epub_sibling_note(sib_map.get(k))
-                dst_with_sib = f"{v}({sib})" if sib else str(v)
-                note = " ".join(str(notes_map.get(k, "") or "").split())[:60]
-                line = f"- {k} -> {dst_with_sib}（{note}）" if note else f"- {k} -> {dst_with_sib}"
-                matched_items.append(line)
+        matched_items = [
+            line for key, is_latin, line in compiled
+            if (key in batch_lower if is_latin else key in batch_text)
+        ]
         if matched_items:
             sections.append("[Glossary]\n" + "\n".join(matched_items[:50]))
 
@@ -622,14 +655,14 @@ def _build_batch_user_prompt(
         ctx_lines = [str(c).strip() for c in context_texts if str(c or "").strip()]
         sections.append("[Context - for reference only, do not translate]\n" + "\n".join(ctx_lines))
 
-    texts_json = json.dumps(texts, ensure_ascii=False)
+    texts_json = json.dumps(texts, ensure_ascii=False, separators=(",", ":"))
     ctx_rule = "do NOT translate [Context], and " if has_ctx else ""
     sections.append(
         "[Translate Paragraphs]\n"
         f"{texts_json}\n\n"
         f"Return ONLY the JSON array of EXACTLY {len(texts)} translated string(s) matching input order "
         f"({ctx_rule}do NOT merge, split, or duplicate lines):\n"
-        '["翻譯1", "翻譯2", ...]'
+        '["翻譯1","翻譯2",...]'
     )
     return "\n\n".join(sections)
 
@@ -642,10 +675,22 @@ def _build_batch_messages(
     context_texts=None,
     glossary_notes=None,
     sibling_notes=None,
+    precompiled_glossary=None,
+    system_prompt_override=None,
 ):
+    sys_msg = system_prompt_override if system_prompt_override is not None else _build_batch_system_prompt(
+        custom_prompt=custom_prompt, output_language=output_language
+    )
     return [
-        {"role": "system", "content": _build_batch_system_prompt(custom_prompt=custom_prompt, output_language=output_language)},
-        {"role": "user", "content": _build_batch_user_prompt(texts, glossary_dict, context_texts=context_texts, glossary_notes=glossary_notes, sibling_notes=sibling_notes)},
+        {"role": "system", "content": sys_msg},
+        {"role": "user", "content": _build_batch_user_prompt(
+            texts,
+            glossary_dict,
+            context_texts=context_texts,
+            glossary_notes=glossary_notes,
+            sibling_notes=sibling_notes,
+            precompiled_glossary=precompiled_glossary,
+        )},
     ]
 
 
@@ -666,9 +711,12 @@ def _are_adjacent_duplicates_suspicious(texts, translated):
         s_cur = str(texts[i] or '').strip()
         t_prev = str(translated[i - 1] or '').strip()
         t_cur = str(translated[i] or '').strip()
-        if len(t_prev) < 12 or len(t_cur) < 12:
+        lp, lc = len(t_prev), len(t_cur)
+        if lp < 12 or lc < 12 or len(s_prev) < 8 or len(s_cur) < 8:
             continue
-        if len(s_prev) < 8 or len(s_cur) < 8:
+        if min(lp, lc) / max(lp, lc) < 0.75:
+            continue
+        if t_prev[:4] != t_cur[:4] and t_prev[-4:] != t_cur[-4:]:
             continue
         t_sim = SequenceMatcher(None, t_prev, t_cur).ratio()
         if t_sim >= 0.88:
@@ -736,6 +784,8 @@ async def _translate_batch_async_with_status(
     glossary_notes=None,
     sibling_notes=None,
     post_replace_config=None,
+    precompiled_glossary=None,
+    system_prompt_override=None,
 ):
     if not texts:
         return [], None, 0
@@ -749,8 +799,11 @@ async def _translate_batch_async_with_status(
         context_texts=context_texts,
         glossary_notes=glossary_notes,
         sibling_notes=sibling_notes,
+        precompiled_glossary=precompiled_glossary,
+        system_prompt_override=system_prompt_override,
     )
-    max_attempts = 4
+    req_max_tokens = min(8192, max(1536, sum(len(str(t or "")) for t in texts) * 4))
+    max_attempts = 3
     last_err = None
     last_exc = None
     retried_count = 0
@@ -762,7 +815,7 @@ async def _translate_batch_async_with_status(
                 model=model,
                 messages=messages,
                 temperature=0.3,
-                max_tokens=8192
+                max_tokens=req_max_tokens,
             )
             content = response.choices[0].message.content
             if not content or not str(content).strip():
@@ -787,7 +840,7 @@ async def _translate_batch_async_with_status(
             max_for_err = 1 if is_val else (max_attempts - 1)
             if attempt < max_for_err and (_is_retryable_exc(e) or is_val):
                 retried_count += 1
-                wait_s = 0.25 if is_val else min(30.0, (2 ** attempt) * 0.6 + random.uniform(0.05, 0.5))
+                wait_s = 0.2 if is_val else min(15.0, (2 ** attempt) * 0.5 + random.uniform(0.05, 0.35))
                 await asyncio.sleep(wait_s)
                 continue
             break
@@ -801,6 +854,8 @@ async def _translate_batch_async_with_status(
             output_language=output_language, context_texts=context_texts,
             glossary_notes=glossary_notes, sibling_notes=sibling_notes,
             post_replace_config=post_replace_config,
+            precompiled_glossary=precompiled_glossary,
+            system_prompt_override=system_prompt_override,
         )
         right_ctx = texts[max(0, mid - 2):mid] if context_texts else None
         right_res, right_err, right_ret = await _translate_batch_async_with_status(
@@ -809,6 +864,8 @@ async def _translate_batch_async_with_status(
             output_language=output_language, context_texts=right_ctx,
             glossary_notes=glossary_notes, sibling_notes=sibling_notes,
             post_replace_config=post_replace_config,
+            precompiled_glossary=precompiled_glossary,
+            system_prompt_override=system_prompt_override,
         )
         comb_err = '; '.join(x for x in (left_err, right_err) if x) or None
         return left_res + right_res, comb_err, retried_count + 1 + left_ret + right_ret
@@ -821,6 +878,8 @@ async def _translate_batch_async_with_status(
             output_language=output_language, context_texts=None,
             glossary_notes=glossary_notes, sibling_notes=sibling_notes,
             post_replace_config=post_replace_config,
+            precompiled_glossary=precompiled_glossary,
+            system_prompt_override=system_prompt_override,
         )
         return solo_res, solo_err, retried_count + 1 + solo_ret
 

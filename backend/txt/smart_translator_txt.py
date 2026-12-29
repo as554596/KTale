@@ -52,7 +52,7 @@ def translate_txt_smart(txt_path, glossary, api_key, callback=None,
                        initial_results=None,
                        checkpoint_out=None,
                        max_workers=10,
-                       max_batch_chars=1800,
+                       max_batch_chars=None,
                        target_lang="zh-HK",
                        output_language=None,
                        post_replace_config=None):
@@ -72,19 +72,21 @@ def translate_txt_smart(txt_path, glossary, api_key, callback=None,
     Returns:
         (output_path, stats)
     """
-    # Create one shared HTTP pool + OpenAI client per job
+    # Reuse shared pooled HTTP client cleanly (only allocate fallback pool if needed)
     workers = _clamp_workers(max_workers)
-    http_client = _build_pooled_http_client(workers)
+    http_client = None
     normalized_url = _normalize_base_url(base_url)
     client = None
     try:
         from app_state import _build_openai_client
         client = _build_openai_client(api_key, normalized_url, max_concurrency=workers)
     except Exception:
+        http_client = _build_pooled_http_client(workers)
         client_kwargs = {
             "api_key": api_key,
             "base_url": normalized_url,
             "http_client": http_client,
+            "max_retries": 0,
         }
         if _is_openrouter_url(normalized_url):
             client_kwargs["default_headers"] = {
@@ -94,8 +96,12 @@ def translate_txt_smart(txt_path, glossary, api_key, callback=None,
         try:
             client = openai.OpenAI(**client_kwargs)
         except TypeError:
-            client_kwargs.pop("http_client", None)
-            client = openai.OpenAI(**client_kwargs)
+            client_kwargs.pop("max_retries", None)
+            try:
+                client = openai.OpenAI(**client_kwargs)
+            except TypeError:
+                client_kwargs.pop("http_client", None)
+                client = openai.OpenAI(**client_kwargs)
 
     # Build compact glossary dictionary + optional non-empty notes
     glossary_dict = {term['src']: term['dst'] for term in glossary if term.get('src') and term.get('dst')}
@@ -172,10 +178,11 @@ def translate_txt_smart(txt_path, glossary, api_key, callback=None,
 
         return None, stats
     finally:
-        try:
-            http_client.close()
-        except Exception:
-            pass
+        if http_client is not None:
+            try:
+                http_client.close()
+            except Exception:
+                pass
 
 
 def save_quality_report(translated_paragraphs, report_path, stats, glossary=None, output_file=""):

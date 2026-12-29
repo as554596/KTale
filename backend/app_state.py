@@ -411,7 +411,7 @@ class RotatingAsyncOpenAIClient:
 
 
 def _build_single_sync_client(openai_mod, key: str, normalized_url: str, http_client, timeout: float = None):
-    kwargs = {'api_key': key, 'base_url': normalized_url, 'http_client': http_client}
+    kwargs = {'api_key': key, 'base_url': normalized_url, 'http_client': http_client, 'max_retries': 0}
     if timeout is not None:
         kwargs['timeout'] = timeout
     if _is_openrouter_url(normalized_url):
@@ -419,19 +419,27 @@ def _build_single_sync_client(openai_mod, key: str, normalized_url: str, http_cl
     try:
         return openai_mod.OpenAI(**kwargs)
     except TypeError:
-        kwargs.pop('http_client', None)
-        return openai_mod.OpenAI(**kwargs)
+        kwargs.pop('max_retries', None)
+        try:
+            return openai_mod.OpenAI(**kwargs)
+        except TypeError:
+            kwargs.pop('http_client', None)
+            return openai_mod.OpenAI(**kwargs)
 
 
 def _build_single_async_client(openai_mod, key: str, normalized_url: str, http_client):
-    kwargs = {'api_key': key, 'base_url': normalized_url, 'http_client': http_client}
+    kwargs = {'api_key': key, 'base_url': normalized_url, 'http_client': http_client, 'max_retries': 0}
     if _is_openrouter_url(normalized_url):
         kwargs['default_headers'] = _openrouter_headers()
     try:
         return openai_mod.AsyncOpenAI(**kwargs)
     except TypeError:
-        kwargs.pop('http_client', None)
-        return openai_mod.AsyncOpenAI(**kwargs)
+        kwargs.pop('max_retries', None)
+        try:
+            return openai_mod.AsyncOpenAI(**kwargs)
+        except TypeError:
+            kwargs.pop('http_client', None)
+            return openai_mod.AsyncOpenAI(**kwargs)
 
 
 def _build_openai_client(api_key: str, base_url: str, max_concurrency: int = 10, timeout: float = None):

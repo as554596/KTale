@@ -5,6 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>KTale — 漏翻與質量校對</title>
     <link rel="stylesheet" href="/css/quality_checker.css">
+    <link rel="stylesheet" href="/css/themes.css">
+    <script src="/js/themes.js"></script>
     <style>
         .qc-batch-progress-card {
             background: var(--bg-surface);
@@ -104,7 +106,13 @@
             <span class="topbar-title">KTale · 漏翻與質量校對</span>
             <span class="topbar-sub">檢查並修訂低置信度段落</span>
         </div>
-        <a class="btn btn-secondary" href="/">返回工作室</a>
+        <div style="display:flex;align-items:center;gap:10px;">
+            <div class="ktale-theme-wrap">
+                <button type="button" class="ktale-theme-btn" id="btnQcThemeToggle" aria-label="切換介面主題" title="切換介面主題"></button>
+                <div class="ktale-theme-popover hidden" id="qcThemePopover" role="menu"></div>
+            </div>
+            <a class="btn btn-secondary" href="/">返回工作室</a>
+        </div>
     </header>
 
     <div class="container">
