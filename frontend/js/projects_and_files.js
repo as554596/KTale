@@ -1369,6 +1369,7 @@ function renderSavedProjects() {
                 const seriesTitleHtml = isRenamingSeries
                     ? `<div class="proj-rename-row" onclick="event.stopPropagation()">
                            <input type="text" class="form-input proj-rename-input" id="renameSeriesInput_${sid}" value="${escapeHtml(_cleanDisplayProjectTitle(entry.title))}" placeholder="輸入合集名稱" onkeydown="onRenameKeydown(event, 'series', '${sid}')">
+                           <button type="button" class="btn btn-secondary btn-sm" id="btnTranslateSeriesTitle_${sid}" title="用翻譯 API 自動轉為「中文書名 原書名」" onclick="translateRenameTitle('series', '${sid}')">AI 譯書名</button>
                            <button type="button" class="btn btn-primary btn-sm" onclick="submitSeriesRename('${sid}')">儲存</button>
                            <button type="button" class="btn btn-secondary btn-sm" onclick="cancelProjectRename()">取消</button>
                        </div>`
@@ -1436,6 +1437,7 @@ function renderSavedProjects() {
             const projTitleInner = isRenamingProj
                 ? `<div class="proj-rename-row" onclick="event.stopPropagation()">
                        <input type="text" class="form-input proj-rename-input" id="renameProjInput_${pid}" value="${escapeHtml(editableBaseName)}" placeholder="輸入專案名稱" onkeydown="onRenameKeydown(event, 'project', '${pid}')">
+                       <button type="button" class="btn btn-secondary btn-sm" id="btnTranslateProjTitle_${pid}" title="用翻譯 API 自動轉為「中文書名 原書名」" onclick="translateRenameTitle('project', '${pid}')">AI 譯書名</button>
                        <button type="button" class="btn btn-primary btn-sm" onclick="submitProjectRename('${pid}')">儲存</button>
                        <button type="button" class="btn btn-secondary btn-sm" onclick="cancelProjectRename()">取消</button>
                    </div>`
@@ -1519,6 +1521,62 @@ function onRenameKeydown(event, kind, targetId) {
     } else if (event.key === 'Escape') {
         event.preventDefault();
         cancelProjectRename();
+    }
+}
+
+async function translateRenameTitle(kind, targetId) {
+    const inputId = kind === 'series' ? `renameSeriesInput_${targetId}` : `renameProjInput_${targetId}`;
+    const btnId = kind === 'series' ? `btnTranslateSeriesTitle_${targetId}` : `btnTranslateProjTitle_${targetId}`;
+    const input = document.getElementById(inputId);
+    const btn = document.getElementById(btnId);
+    const rawTitle = input ? input.value.trim() : '';
+    if (!rawTitle) {
+        showToast('請先輸入要翻譯的書名');
+        input?.focus();
+        return;
+    }
+    const prevLabel = btn ? btn.textContent : '';
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = '翻譯中...';
+    }
+    try {
+        const settings = (typeof getCurrentSettings === 'function' ? getCurrentSettings() : (state.settings || {}));
+        const inlineKey = (typeof getStageSessionKey === 'function') ? getStageSessionKey('translate') : '';
+        const apiConfigId = inlineKey ? '' : (document.getElementById('translateApiConfigSelect')?.value || settings.translate_api_config_id || '');
+        const resp = await apiFetch('/api/projects/translate-title', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            byokRole: 'translate',
+            body: JSON.stringify({
+                title: rawTitle,
+                project_id: kind === 'project' ? targetId : undefined,
+                api_config_id: apiConfigId || undefined,
+                base_url: document.getElementById('translateApiUrl')?.value.trim() || settings.translate_api_url || '',
+                model: document.getElementById('translateApiModel')?.value.trim() || settings.translate_api_model || '',
+                output_language: settings.output_language || 'zh-HK',
+            }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.status !== 'success') {
+            throw new Error(data.error || '書名翻譯失敗');
+        }
+        if (input && data.combined_title) {
+            input.value = data.combined_title;
+            input.focus();
+        }
+        if (data.note === 'already_bilingual' || data.note === 'already_chinese') {
+            showToast('此書名已包含中文，無需重複翻譯');
+        } else {
+            showToast(`已填入「${data.combined_title}」，確認後按「儲存」即可！`);
+        }
+    } catch (e) {
+        showToast('書名翻譯失敗：' + e.message);
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = prevLabel || 'AI 譯書名';
+        }
     }
 }
 

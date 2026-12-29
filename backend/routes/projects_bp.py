@@ -1281,6 +1281,79 @@ def _translate_book_title_with_default_api(
         return clean_orig, '', f'llm_error:{type(exc).__name__}'
 
 
+def _extract_pure_book_title_for_translation(raw_title: str) -> str:
+    """Strip .epub/.txt ext, leading timestamps, [author] tags, and trailing volume/completion markers."""
+    s = re.sub(r'\.(epub|txt)$', '', str(raw_title or '').strip(), flags=re.IGNORECASE).strip()
+    s = re.sub(r'^(?:\d{10,16}[_-]+)+', '', s).strip()
+    s = re.sub(r'^\s*[\[【(（][^\]】)）]{1,40}[\]】)）]\s*', '', s).strip()
+    s = re.sub(r'\s*-\s*[^\s\-].{0,24}$', '', s).strip() if re.search(r'\s-\s', s) else s
+    s = re.sub(r'\s*[\(（]\s*\d+\s*[～~\-]\s*\d+\s*[卷集冊話]?[\)）]\s*$', '', s).strip()
+    s = re.sub(
+        r'(?:[\s_\-]+(?:본외\s*완?|외전|번외|후기|완결?|완|\d+(?:\s*[～~\-]\s*\d+)?\s*(?:권|화|회|장|부|편|卷|話|章|回|集|冊)|\[\s*\d+[^\]]*\]))+\s*$',
+        '',
+        s,
+        flags=re.IGNORECASE,
+    ).strip()
+    return s or str(raw_title or '').strip()
+
+
+@projects_bp.route('/api/projects/translate-title', methods=['POST'])
+def api_translate_project_title():
+    """Translate a project or series title with the user's LLM API into '<中文書名> <原名>' format."""
+    body = request.get_json(silent=True) or {}
+    raw_title = str(body.get('title') or '').strip()
+    clean_orig = re.sub(r'\.(epub|txt)$', '', raw_title, flags=re.IGNORECASE).strip()
+    clean_orig = re.sub(r'^(?:\d{10,16}[_-]+)+', '', clean_orig).strip()
+    if not clean_orig:
+        return jsonify({'status': 'error', 'error': '請先輸入要翻譯的書名'}), 400
+
+    user_uid = g.current_user['uid'] if g.current_user else None
+    project_id = str(body.get('project_id') or '').strip()
+    glossary_rows = None
+    if user_uid and project_id and db.check_project_ownership(project_id, user_uid) == 'ok':
+        try:
+            glossary_rows = db.to_translator_glossary(db.get_glossary(user_uid, project_id))
+        except Exception:
+            glossary_rows = None
+
+    pure_title = _extract_pure_book_title_for_translation(clean_orig)
+    _, zh_title, note = _translate_book_title_with_default_api(
+        pure_title,
+        user_uid=user_uid,
+        api_config_id=str(body.get('api_config_id') or '').strip(),
+        base_url=str(body.get('base_url') or '').strip(),
+        model=str(body.get('model') or '').strip(),
+        output_language=str(body.get('output_language') or 'zh-HK').strip(),
+        glossary_rows=glossary_rows,
+    )
+
+    if note in ('already_bilingual', 'already_chinese'):
+        return jsonify({
+            'status': 'success',
+            'combined_title': clean_orig,
+            'translated_zh_title': clean_orig,
+            'original_title': clean_orig,
+            'note': note,
+        })
+
+    if not zh_title:
+        err_map = {
+            'no_api_key': '尚未設定可用的翻譯 API Key，請先至「設定」填寫或選擇預設配置。',
+            'empty_output': '模型未回傳有效的中文書名，請重試。',
+        }
+        err_msg = err_map.get(note, f'書名翻譯失敗（{note}）')
+        return jsonify({'status': 'error', 'error': err_msg, 'note': note}), 400
+
+    combined = clean_orig if zh_title in clean_orig else f'{zh_title} {clean_orig}'
+    return jsonify({
+        'status': 'success',
+        'combined_title': combined,
+        'translated_zh_title': zh_title,
+        'original_title': clean_orig,
+        'note': note,
+    })
+
+
 @projects_bp.route('/api/epub/merge', methods=['POST'])
 def api_merge_epub():
     """Losslessly merge 2+ EPUBs (or TXT volumes auto-converted with TOC & cover) in user-chosen order."""
