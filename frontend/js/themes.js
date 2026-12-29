@@ -33,6 +33,10 @@
         { id: 'bento', label: '浮島儀表板', desc: '懸浮側欄島＋Bento 格紋' },
         { id: 'glass', label: '底部 Dock 玻璃', desc: '底部懸浮導覽＋置中按鈕' },
         { id: 'magazine', label: '韓雜編輯風', desc: '銳利直角＋高對比墨線' },
+        { id: 'terminal', label: '極客終端風', desc: '掃描線底紋＋等寬微光框' },
+        { id: 'washi', label: '日系和紙手帳', desc: '織紋和紙＋虛線內框書卷感' },
+        { id: 'neomorphic', label: '柔霧浮雕風', desc: '軟陶立體陰影＋凹槽輸入框' },
+        { id: 'minimal', label: '極簡留白風', desc: '無框線大留白＋純粹閱讀' },
     ];
 
     const THEME_MAP = Object.fromEntries(THEMES.map((t) => [t.id, t]));

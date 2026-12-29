@@ -2289,3 +2289,537 @@
         animation: none !important;
     }
 }
+
+/* =========================================================
+   Single-line Workflow Strip Fix (never wrap awkwardly to 2 lines!)
+   Fits cleanly inside 860px desktop & scrolls horizontally on narrow screens
+   ========================================================= */
+.workflow-strip {
+    flex-wrap: nowrap !important;
+    align-items: center;
+    overflow-x: auto;
+    scrollbar-width: none;
+    gap: 4px !important;
+    padding-left: 10px !important;
+    padding-right: 10px !important;
+}
+
+.workflow-strip::-webkit-scrollbar {
+    display: none;
+}
+
+.workflow-strip .workflow-pill {
+    white-space: nowrap !important;
+    flex-shrink: 0 !important;
+    font-size: 11.5px !important;
+    padding: 5px 8px !important;
+}
+
+.workflow-strip .workflow-divider {
+    flex-shrink: 0 !important;
+    margin: 0 4px !important;
+}
+
+:root[data-ui-style="cute"] .workflow-strip,
+:root[data-ui-style="classic"] .workflow-strip,
+:root:not([data-ui-style]) .workflow-strip {
+    width: fit-content;
+    max-width: 100%;
+    margin-left: auto;
+    margin-right: auto;
+}
+
+:root[data-ui-style="cute"] .content,
+:root[data-ui-style="classic"] .content,
+:root:not([data-ui-style]) .content {
+    max-width: 920px;
+}
+
+/* =========================================================
+   UI Layout 7: 極客終端風 (data-ui-style="terminal")
+   Fine scanline/grid bg, mono console typography, glowing crisp frames
+   ========================================================= */
+@keyframes ktaleTermSnap {
+    0% { opacity: 0; transform: translateY(3px); }
+    100% { opacity: 1; transform: none; }
+}
+
+:root[data-ui-style="terminal"] {
+    --font-serif: ui-monospace, "JetBrains Mono", "Fira Code", SFMono-Regular, Menlo, Consolas, "Noto Sans TC", monospace;
+    --font-sans: ui-monospace, "JetBrains Mono", "Fira Code", SFMono-Regular, Menlo, Consolas, "Noto Sans TC", monospace;
+}
+
+:root[data-ui-style="terminal"] body {
+    background-color: var(--bg-canvas);
+    background-image:
+        repeating-linear-gradient(
+            0deg,
+            transparent,
+            transparent 3px,
+            color-mix(in srgb, var(--accent-primary) 4.5%, transparent) 3px,
+            color-mix(in srgb, var(--accent-primary) 4.5%, transparent) 4px
+        ),
+        radial-gradient(circle at 80% 12%, color-mix(in srgb, var(--accent-primary) 10%, transparent) 0%, transparent 45%);
+    background-attachment: fixed;
+}
+
+:root[data-ui-style="terminal"] .topbar {
+    background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
+    border-bottom: 1px solid var(--accent-primary);
+    box-shadow: 0 1px 0 color-mix(in srgb, var(--accent-primary) 22%, transparent);
+}
+
+:root[data-ui-style="terminal"] .topbar-title::before {
+    content: "> ";
+    color: var(--accent-primary);
+    font-weight: 700;
+}
+
+:root[data-ui-style="terminal"] .brand-title::before {
+    content: "$ ";
+    color: var(--accent-primary);
+}
+
+:root[data-ui-style="terminal"] .sidebar {
+    border-right: 1px solid var(--accent-primary);
+    background: var(--bg-canvas);
+}
+
+:root[data-ui-style="terminal"] .workflow-strip {
+    background: var(--bg-surface);
+    border: 1px solid color-mix(in srgb, var(--accent-primary) 50%, var(--border-hairline));
+    border-radius: 4px;
+    padding: 6px 8px;
+}
+
+:root[data-ui-style="terminal"] .workflow-pill {
+    border-radius: 3px;
+    border: 1px solid transparent;
+    transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+:root[data-ui-style="terminal"] .workflow-pill:hover {
+    border-color: color-mix(in srgb, var(--accent-primary) 55%, transparent);
+    color: var(--accent-primary);
+}
+
+:root[data-ui-style="terminal"] .workflow-pill.active {
+    background: var(--accent-primary);
+    color: var(--accent-on-primary, #FFFFFF);
+    border-color: var(--accent-primary);
+    box-shadow: 0 0 10px color-mix(in srgb, var(--accent-primary) 35%, transparent);
+}
+
+:root[data-ui-style="terminal"] .content {
+    max-width: 1080px;
+}
+
+:root[data-ui-style="terminal"] .card,
+:root[data-ui-style="terminal"] .stats-bar,
+:root[data-ui-style="terminal"] .modal-panel,
+:root[data-ui-style="terminal"] .qc-modal,
+:root[data-ui-style="terminal"] .ktale-theme-popover {
+    border-radius: 5px;
+    border: 1px solid color-mix(in srgb, var(--accent-primary) 42%, var(--border-hairline));
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-primary) 8%, transparent), 0 6px 18px rgba(0, 0, 0, 0.06);
+}
+
+:root[data-ui-style="terminal"] .card-title::before {
+    content: "[";
+    color: var(--accent-primary);
+    margin-right: 4px;
+}
+
+:root[data-ui-style="terminal"] .card-title::after {
+    content: "]";
+    color: var(--accent-primary);
+    margin-left: 4px;
+}
+
+:root[data-ui-style="terminal"] .btn,
+:root[data-ui-style="terminal"] .badge,
+:root[data-ui-style="terminal"] .form-input,
+:root[data-ui-style="terminal"] .form-select,
+:root[data-ui-style="terminal"] .form-textarea,
+:root[data-ui-style="terminal"] .nav-item,
+:root[data-ui-style="terminal"] .progress,
+:root[data-ui-style="terminal"] .progress-bar,
+:root[data-ui-style="terminal"] .qc-batch-track,
+:root[data-ui-style="terminal"] .qc-batch-fill {
+    border-radius: 3px;
+}
+
+:root[data-ui-style="terminal"] .btn-primary {
+    box-shadow: 0 0 12px color-mix(in srgb, var(--accent-primary) 30%, transparent);
+}
+
+:root[data-ui-style="terminal"] .form-input:focus,
+:root[data-ui-style="terminal"] .form-select:focus,
+:root[data-ui-style="terminal"] .form-textarea:focus {
+    outline: none;
+    border-color: var(--accent-primary);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-primary) 26%, transparent);
+}
+
+:root[data-ui-style="terminal"] .nav-item.active {
+    background: color-mix(in srgb, var(--accent-primary) 14%, var(--bg-surface));
+    border: 1px solid var(--accent-primary);
+    color: var(--accent-primary);
+}
+
+:root[data-ui-style="terminal"] .page.active {
+    animation: ktaleTermSnap 0.14s ease-out backwards;
+}
+
+/* =========================================================
+   UI Layout 8: 日系和紙手帳 (data-ui-style="washi")
+   Woven linen paper bg, stitched inner card frame & serene serif craft
+   ========================================================= */
+@keyframes ktaleWashiTurn {
+    0% { opacity: 0; transform: translateX(-6px); }
+    100% { opacity: 1; transform: none; }
+}
+
+:root[data-ui-style="washi"] body {
+    background-color: var(--bg-canvas);
+    background-image:
+        repeating-linear-gradient(
+            90deg,
+            transparent,
+            transparent 7px,
+            color-mix(in srgb, var(--border-hairline) 28%, transparent) 7px,
+            color-mix(in srgb, var(--border-hairline) 28%, transparent) 8px
+        ),
+        repeating-linear-gradient(
+            0deg,
+            transparent,
+            transparent 7px,
+            color-mix(in srgb, var(--border-hairline) 22%, transparent) 7px,
+            color-mix(in srgb, var(--border-hairline) 22%, transparent) 8px
+        );
+    background-attachment: fixed;
+}
+
+:root[data-ui-style="washi"] .content {
+    max-width: 960px;
+}
+
+:root[data-ui-style="washi"] .topbar {
+    background: color-mix(in srgb, var(--bg-surface) 94%, transparent);
+    border-bottom: 1px dashed color-mix(in srgb, var(--text-muted) 50%, var(--border-hairline));
+}
+
+:root[data-ui-style="washi"] .topbar-title {
+    font-family: var(--font-serif);
+    letter-spacing: 0.08em;
+}
+
+:root[data-ui-style="washi"] .sidebar {
+    background: var(--bg-surface);
+    border-right: 1px dashed color-mix(in srgb, var(--text-muted) 45%, var(--border-hairline));
+}
+
+:root[data-ui-style="washi"] .workflow-strip {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+    border-radius: 6px;
+    outline: 1px dashed color-mix(in srgb, var(--border-hairline) 90%, transparent);
+    outline-offset: -4px;
+    padding: 8px 10px;
+}
+
+:root[data-ui-style="washi"] .workflow-pill {
+    border-radius: 4px;
+    font-family: var(--font-serif);
+    letter-spacing: 0.02em;
+}
+
+:root[data-ui-style="washi"] .workflow-pill.active {
+    background: color-mix(in srgb, var(--accent-primary) 12%, var(--bg-surface));
+    border-color: var(--accent-primary);
+    color: var(--accent-primary);
+    font-weight: 600;
+}
+
+:root[data-ui-style="washi"] .card,
+:root[data-ui-style="washi"] .stats-bar,
+:root[data-ui-style="washi"] .modal-panel,
+:root[data-ui-style="washi"] .qc-modal {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+    border-radius: 8px;
+    outline: 1px dashed color-mix(in srgb, var(--border-hairline) 75%, transparent);
+    outline-offset: -6px;
+    box-shadow: 0 3px 12px rgba(0, 0, 0, 0.03);
+}
+
+:root[data-ui-style="washi"] .card-title {
+    font-family: var(--font-serif);
+    letter-spacing: 0.06em;
+    padding-bottom: 6px;
+    border-bottom: 1px solid color-mix(in srgb, var(--accent-primary) 30%, var(--border-hairline));
+}
+
+:root[data-ui-style="washi"] .card-title::before {
+    content: "◈ ";
+    color: var(--accent-secondary);
+    font-size: 0.85em;
+}
+
+:root[data-ui-style="washi"] .btn {
+    border-radius: 5px;
+    letter-spacing: 0.03em;
+}
+
+:root[data-ui-style="washi"] .btn-primary {
+    border: 1px solid var(--accent-primary);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.25);
+}
+
+:root[data-ui-style="washi"] .nav-item.active {
+    background: var(--bg-panel);
+    border: 1px dashed var(--accent-primary);
+    color: var(--accent-primary);
+}
+
+:root[data-ui-style="washi"] .upload-area,
+:root[data-ui-style="washi"] .dropzone {
+    border-radius: 8px;
+    border: 1.5px dashed color-mix(in srgb, var(--accent-secondary) 55%, var(--border-hairline));
+    background: color-mix(in srgb, var(--bg-canvas) 75%, var(--bg-surface));
+}
+
+:root[data-ui-style="washi"] .page.active {
+    animation: ktaleWashiTurn 0.22s ease-out backwards;
+}
+
+/* =========================================================
+   UI Layout 9: 柔霧浮雕風 (data-ui-style="neomorphic")
+   Soft extruded clay/neumorphic surfaces & concave inputs
+   ========================================================= */
+@keyframes ktaleClayPop {
+    0% { opacity: 0; transform: scale(0.975); }
+    100% { opacity: 1; transform: none; }
+}
+
+:root[data-ui-style="neomorphic"] {
+    --neo-hi: rgba(255, 255, 255, 0.78);
+    --neo-lo: rgba(0, 0, 0, 0.09);
+}
+
+:root[data-theme-mode="dark"][data-ui-style="neomorphic"] {
+    --neo-hi: rgba(255, 255, 255, 0.055);
+    --neo-lo: rgba(0, 0, 0, 0.48);
+}
+
+:root[data-ui-style="neomorphic"] body {
+    background: var(--bg-panel);
+}
+
+:root[data-ui-style="neomorphic"] .topbar {
+    background: var(--bg-panel);
+    border-bottom: none;
+    box-shadow: 0 6px 14px var(--neo-lo);
+}
+
+:root[data-ui-style="neomorphic"] .sidebar {
+    background: var(--bg-panel);
+    border-right: none;
+    box-shadow: 8px 0 22px var(--neo-lo);
+}
+
+:root[data-ui-style="neomorphic"] .content {
+    max-width: 1000px;
+}
+
+:root[data-ui-style="neomorphic"] .workflow-strip {
+    background: var(--bg-panel);
+    border: none;
+    border-radius: 18px;
+    padding: 8px 10px;
+    box-shadow: 5px 5px 12px var(--neo-lo), -5px -5px 12px var(--neo-hi);
+}
+
+:root[data-ui-style="neomorphic"] .workflow-pill {
+    border-radius: 12px;
+    border: none;
+}
+
+:root[data-ui-style="neomorphic"] .workflow-pill.active {
+    background: var(--bg-panel);
+    color: var(--accent-primary);
+    box-shadow: inset 3px 3px 6px var(--neo-lo), inset -3px -3px 6px var(--neo-hi);
+    font-weight: 700;
+}
+
+:root[data-ui-style="neomorphic"] .card,
+:root[data-ui-style="neomorphic"] .stats-bar,
+:root[data-ui-style="neomorphic"] .modal-panel,
+:root[data-ui-style="neomorphic"] .qc-modal,
+:root[data-ui-style="neomorphic"] .ktale-theme-popover {
+    background: var(--bg-panel);
+    border: none;
+    border-radius: 22px;
+    box-shadow: 8px 8px 18px var(--neo-lo), -8px -8px 18px var(--neo-hi);
+}
+
+:root[data-ui-style="neomorphic"] .stat-item,
+:root[data-ui-style="neomorphic"] .project-card,
+:root[data-ui-style="neomorphic"] .ktale-theme-card {
+    background: var(--bg-panel);
+    border: none;
+    border-radius: 16px;
+    box-shadow: 4px 4px 10px var(--neo-lo), -4px -4px 10px var(--neo-hi);
+}
+
+:root[data-ui-style="neomorphic"] .btn {
+    border: none;
+    border-radius: 14px;
+    box-shadow: 4px 4px 9px var(--neo-lo), -4px -4px 9px var(--neo-hi);
+    transition: box-shadow 0.14s ease, transform 0.12s ease;
+}
+
+:root[data-ui-style="neomorphic"] .btn:active:not(:disabled) {
+    box-shadow: inset 3px 3px 6px var(--neo-lo), inset -3px -3px 6px var(--neo-hi);
+    transform: scale(0.985);
+}
+
+:root[data-ui-style="neomorphic"] .btn-primary {
+    background: var(--accent-primary);
+    box-shadow: 4px 4px 10px var(--neo-lo), -2px -2px 8px var(--neo-hi);
+}
+
+:root[data-ui-style="neomorphic"] .form-input,
+:root[data-ui-style="neomorphic"] .form-select,
+:root[data-ui-style="neomorphic"] .form-textarea,
+:root[data-ui-style="neomorphic"] .progress,
+:root[data-ui-style="neomorphic"] .qc-batch-track {
+    background: var(--bg-panel);
+    border: none;
+    border-radius: 14px;
+    box-shadow: inset 3px 3px 7px var(--neo-lo), inset -3px -3px 7px var(--neo-hi);
+}
+
+:root[data-ui-style="neomorphic"] .nav-item.active {
+    background: var(--bg-panel);
+    border: none;
+    color: var(--accent-primary);
+    box-shadow: inset 3px 3px 6px var(--neo-lo), inset -3px -3px 6px var(--neo-hi);
+}
+
+:root[data-ui-style="neomorphic"] .page.active {
+    animation: ktaleClayPop 0.22s ease-out backwards;
+}
+
+/* =========================================================
+   UI Layout 10: 極簡留白風 (data-ui-style="minimal")
+   Swiss / Muji airy borderless canvas with razor-thin horizontal dividers
+   ========================================================= */
+@keyframes ktaleMinimalFade {
+    0% { opacity: 0; }
+    100% { opacity: 1; }
+}
+
+:root[data-ui-style="minimal"] body {
+    background: var(--bg-surface);
+}
+
+:root[data-ui-style="minimal"] .topbar {
+    background: var(--bg-surface);
+    border-bottom: 1px solid color-mix(in srgb, var(--border-hairline) 75%, transparent);
+    padding: 14px 32px;
+}
+
+:root[data-ui-style="minimal"] .content {
+    max-width: 920px;
+    padding: 28px 28px 72px;
+}
+
+:root[data-ui-style="minimal"] .workflow-strip {
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid var(--border-hairline);
+    border-radius: 0;
+    padding: 0 0 10px;
+    margin-bottom: 28px;
+}
+
+:root[data-ui-style="minimal"] .workflow-pill {
+    border-radius: 999px;
+    color: var(--text-muted);
+}
+
+:root[data-ui-style="minimal"] .workflow-pill.active {
+    background: color-mix(in srgb, var(--text-ink) 7%, transparent);
+    border-color: transparent;
+    color: var(--text-ink);
+    font-weight: 700;
+}
+
+:root[data-ui-style="minimal"] .card,
+:root[data-ui-style="minimal"] .stats-bar {
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid var(--border-hairline);
+    border-radius: 0;
+    padding: 20px 0 28px;
+    margin-bottom: 24px;
+    box-shadow: none;
+}
+
+:root[data-ui-style="minimal"] .card-title {
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+}
+
+:root[data-ui-style="minimal"] .btn {
+    border-radius: 999px;
+    box-shadow: none;
+}
+
+:root[data-ui-style="minimal"] .btn-secondary {
+    background: transparent;
+    border: 1px solid var(--border-hairline);
+}
+
+:root[data-ui-style="minimal"] .form-input,
+:root[data-ui-style="minimal"] .form-select,
+:root[data-ui-style="minimal"] .form-textarea {
+    background: var(--bg-canvas);
+    border: 1px solid transparent;
+    border-radius: 10px;
+}
+
+:root[data-ui-style="minimal"] .form-input:focus,
+:root[data-ui-style="minimal"] .form-select:focus,
+:root[data-ui-style="minimal"] .form-textarea:focus {
+    background: var(--bg-surface);
+    border-color: var(--text-ink);
+    outline: none;
+}
+
+:root[data-ui-style="minimal"] .stat-item {
+    background: transparent;
+    border: none;
+    border-left: 2px solid var(--border-hairline);
+    border-radius: 0;
+}
+
+:root[data-ui-style="minimal"] .nav-item.active {
+    background: transparent;
+    border-color: transparent;
+    color: var(--accent-primary);
+    font-weight: 700;
+}
+
+:root[data-ui-style="minimal"] .page.active {
+    animation: ktaleMinimalFade 0.16s ease-out backwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    :root[data-ui-style] .page.active,
+    :root[data-ui-style="bento"] .page.active > .card {
+        animation: none !important;
+    }
+}
