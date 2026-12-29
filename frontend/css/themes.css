@@ -2224,3 +2224,68 @@
         margin: 14px 18px 0;
     }
 }
+
+/* =========================================================
+   Signature Page-Switch Animations for ALL 6 UI Styles
+   Each style gets its own tailored entrance feel (with reduced-motion support)
+   ========================================================= */
+@keyframes ktaleFadeClassic {
+    0% { opacity: 0; transform: translateY(5px); }
+    100% { opacity: 1; transform: none; }
+}
+
+@keyframes ktaleSlideWorkspace {
+    0% { opacity: 0; transform: translateY(4px); }
+    100% { opacity: 1; transform: none; }
+}
+
+@keyframes ktaleRiseBento {
+    0% { opacity: 0; transform: translateY(10px) scale(0.985); }
+    100% { opacity: 1; transform: none; }
+}
+
+@keyframes ktaleGlassFocus {
+    0% { opacity: 0; transform: scale(0.986); filter: blur(4px); }
+    100% { opacity: 1; transform: none; filter: none; }
+}
+
+@keyframes ktaleEditorialSnap {
+    0% { opacity: 0; transform: translateX(10px); }
+    100% { opacity: 1; transform: none; }
+}
+
+:root[data-ui-style="classic"] .page.active,
+:root:not([data-ui-style]) .page.active {
+    animation: ktaleFadeClassic 0.18s ease-out backwards;
+}
+
+:root[data-ui-style="workspace"] .page.active {
+    animation: ktaleSlideWorkspace 0.16s ease-out backwards;
+}
+
+:root[data-ui-style="bento"] .page.active > .card {
+    animation: ktaleRiseBento 0.22s cubic-bezier(0.2, 0.85, 0.32, 1) backwards;
+}
+
+:root[data-ui-style="bento"] .page.active > .card:nth-child(2) {
+    animation-delay: 0.04s;
+}
+
+:root[data-ui-style="bento"] .page.active > .card:nth-child(3) {
+    animation-delay: 0.08s;
+}
+
+:root[data-ui-style="glass"] .page.active {
+    animation: ktaleGlassFocus 0.24s cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+:root[data-ui-style="magazine"] .page.active {
+    animation: ktaleEditorialSnap 0.18s cubic-bezier(0.2, 0.9, 0.3, 1) backwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    :root[data-ui-style] .page.active,
+    :root[data-ui-style="bento"] .page.active > .card {
+        animation: none !important;
+    }
+}
