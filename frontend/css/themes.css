@@ -319,48 +319,174 @@
     --accent-on-primary: #1A1422;
 }
 
-/* 16. 晴空青草 (Light — Classic Frutiger Aero Sky & Meadow) */
-:root[data-theme="aero-sky"] {
+/* 16. 芒果慕斯 (Light — Mango Mousse) */
+:root[data-theme="mango-mousse"] {
     color-scheme: light;
-    --bg-canvas: #DCF1FC;
-    --bg-surface: #F7FCFF;
-    --bg-panel: #E3F4FC;
-    --bg-hover: #C8E9FA;
-    --text-ink: #0E2B42;
-    --text-muted: #3E6582;
-    --border-hairline: #B5DEF2;
-    --accent-primary: #0B87C9;
-    --accent-primary-hover: #0770A8;
-    --accent-secondary: #34A853;
-    --accent-amber: #B26B00;
-    --accent-amber-bg: #FFF5D6;
-    --accent-sage: #1E824C;
-    --accent-sage-bg: #DCF6E4;
-    --accent-crimson: #C0392B;
-    --accent-crimson-bg: #FCE9E7;
-    --accent-on-primary: #FFFFFF;
+    --bg-canvas: #FDF8EC;
+    --bg-surface: #FFFCF5;
+    --bg-panel: #F6ECD2;
+    --bg-hover: #EDDFBA;
+    --text-ink: #382B19;
+    --text-muted: #786446;
+    --border-hairline: #E6D6B3;
+    --accent-primary: #B57317;
+    --accent-primary-hover: #965D0E;
+    --accent-secondary: #C26B54;
+    --accent-amber: #A86A10;
+    --accent-amber-bg: #FCF3D9;
+    --accent-sage: #447850;
+    --accent-sage-bg: #ECF5EC;
+    --accent-crimson: #B03F3E;
+    --accent-crimson-bg: #FBEFEF;
 }
 
-/* 17. 深海極光 (Dark Mode — Midnight Ocean & Aurora Aero) */
-:root[data-theme="aero-aurora"] {
+/* 17. 玫瑰荔枝 (Light — Rose Lychee) */
+:root[data-theme="rose-lychee"] {
+    color-scheme: light;
+    --bg-canvas: #FCF4F6;
+    --bg-surface: #FFFBFC;
+    --bg-panel: #F5E5EA;
+    --bg-hover: #ECD4DC;
+    --text-ink: #36212A;
+    --text-muted: #7A5A67;
+    --border-hairline: #E6CCD4;
+    --accent-primary: #B04A68;
+    --accent-primary-hover: #933A55;
+    --accent-secondary: #C47A68;
+    --accent-amber: #A66A20;
+    --accent-amber-bg: #FCF3E4;
+    --accent-sage: #3D7359;
+    --accent-sage-bg: #ECF5F0;
+    --accent-crimson: #AD384B;
+    --accent-crimson-bg: #FCEEEF;
+}
+
+/* 18. 蜂蜜烏龍 (Light — Honey Oolong) */
+:root[data-theme="honey-oolong"] {
+    color-scheme: light;
+    --bg-canvas: #F8F4EE;
+    --bg-surface: #FDFBF8;
+    --bg-panel: #EDE5D9;
+    --bg-hover: #E2D7C7;
+    --text-ink: #30261D;
+    --text-muted: #6E5E4F;
+    --border-hairline: #DDD1C1;
+    --accent-primary: #8A603B;
+    --accent-primary-hover: #704B2C;
+    --accent-secondary: #A8763E;
+    --accent-amber: #9E6818;
+    --accent-amber-bg: #FAF2DF;
+    --accent-sage: #447254;
+    --accent-sage-bg: #ECF4EE;
+    --accent-crimson: #A83E3B;
+    --accent-crimson-bg: #FAEEEE;
+}
+
+/* 19. 香草無花果 (Light — Vanilla Fig) */
+:root[data-theme="vanilla-fig"] {
+    color-scheme: light;
+    --bg-canvas: #FBF5F3;
+    --bg-surface: #FFFCFB;
+    --bg-panel: #F2E5E2;
+    --bg-hover: #E7D4D0;
+    --text-ink: #35242A;
+    --text-muted: #765C64;
+    --border-hairline: #E0CCC8;
+    --accent-primary: #8E5266;
+    --accent-primary-hover: #734052;
+    --accent-secondary: #B57B5A;
+    --accent-amber: #A66A20;
+    --accent-amber-bg: #FAF2E3;
+    --accent-sage: #407358;
+    --accent-sage-bg: #ECF5F0;
+    --accent-crimson: #AA3C48;
+    --accent-crimson-bg: #FBEEEF;
+}
+
+/* 20. 藍莓優格 (Light — Blueberry Yogurt) */
+:root[data-theme="blueberry-yogurt"] {
+    color-scheme: light;
+    --bg-canvas: #F2F4FA;
+    --bg-surface: #FBFCFF;
+    --bg-panel: #E4E8F5;
+    --bg-hover: #D4DBF0;
+    --text-ink: #22273B;
+    --text-muted: #5B6280;
+    --border-hairline: #CCD3EA;
+    --accent-primary: #4D62A3;
+    --accent-primary-hover: #3C4F87;
+    --accent-secondary: #A65E8A;
+    --accent-amber: #A66B20;
+    --accent-amber-bg: #FAF3E4;
+    --accent-sage: #38725E;
+    --accent-sage-bg: #E8F4F0;
+    --accent-crimson: #A83C4C;
+    --accent-crimson-bg: #FAEEEF;
+}
+
+/* 21. 西瓜冰沙 (Light — Watermelon Sorbet) */
+:root[data-theme="watermelon-sorbet"] {
+    color-scheme: light;
+    --bg-canvas: #FCF4F3;
+    --bg-surface: #FFFCFB;
+    --bg-panel: #F6E5E3;
+    --bg-hover: #ECD4D1;
+    --text-ink: #362222;
+    --text-muted: #785B5B;
+    --border-hairline: #E5CBC8;
+    --accent-primary: #BA5050;
+    --accent-primary-hover: #9C3F3F;
+    --accent-secondary: #4E8A63;
+    --accent-amber: #A86B1D;
+    --accent-amber-bg: #FCF3E3;
+    --accent-sage: #3A7A53;
+    --accent-sage-bg: #E9F5EE;
+    --accent-crimson: #AD383E;
+    --accent-crimson-bg: #FCEEEF;
+}
+
+/* 22. 蜜桃摩卡 (Dark Mode — Peach Mocha) */
+:root[data-theme="peach-mocha"] {
     color-scheme: dark;
-    --bg-canvas: #07192B;
-    --bg-surface: #0D253E;
-    --bg-panel: #133252;
-    --bg-hover: #1B4670;
-    --text-ink: #EAF6FF;
-    --text-muted: #98C2DF;
-    --border-hairline: #23537D;
-    --accent-primary: #2EC4F1;
-    --accent-primary-hover: #5AD5FA;
-    --accent-secondary: #34D399;
-    --accent-amber: #FBBF24;
-    --accent-amber-bg: #3D2E10;
-    --accent-sage: #5EEAD4;
-    --accent-sage-bg: #0E3D3A;
-    --accent-crimson: #FB7185;
-    --accent-crimson-bg: #451B28;
-    --accent-on-primary: #041827;
+    --bg-canvas: #1E1818;
+    --bg-surface: #282020;
+    --bg-panel: #332929;
+    --bg-hover: #403333;
+    --text-ink: #F4ECE8;
+    --text-muted: #B6A39E;
+    --border-hairline: #4C3D3D;
+    --accent-primary: #E6A287;
+    --accent-primary-hover: #F0B69F;
+    --accent-secondary: #DDA2B2;
+    --accent-amber: #E8BC72;
+    --accent-amber-bg: #382C1E;
+    --accent-sage: #8FC8A6;
+    --accent-sage-bg: #203227;
+    --accent-crimson: #ED8F96;
+    --accent-crimson-bg: #3D2327;
+    --accent-on-primary: #1F1512;
+}
+
+/* 23. 薄荷午夜 (Dark Mode — Mint Midnight) */
+:root[data-theme="mint-midnight"] {
+    color-scheme: dark;
+    --bg-canvas: #141D1B;
+    --bg-surface: #1B2724;
+    --bg-panel: #23332F;
+    --bg-hover: #2E423D;
+    --text-ink: #E9F4F1;
+    --text-muted: #9AB5AE;
+    --border-hairline: #384F49;
+    --accent-primary: #84D1BE;
+    --accent-primary-hover: #9EE0D0;
+    --accent-secondary: #DAB192;
+    --accent-amber: #E6BC70;
+    --accent-amber-bg: #322B1C;
+    --accent-sage: #8AD1AC;
+    --accent-sage-bg: #1B3328;
+    --accent-crimson: #EB8E96;
+    --accent-crimson-bg: #3A2226;
+    --accent-on-primary: #101D1A;
 }
 
 /* Seamless surface overrides for legacy hardcoded hex rules on non-default themes */
@@ -2862,465 +2988,6 @@
 }
 
 /* =========================================================
-   UI Layout 11 & 12: Frutiger Aero Day (晴空白晝) & Night (極光黑夜)
-   Authentic Vista / Win7 / Aqua glossy acrylic, bokeh sky/ocean bg,
-   Vista right-side gadget rail, full-width bottom Aero taskbar & gel buttons!
-   ========================================================= */
-@keyframes ktaleAeroRise {
-    0% { opacity: 0; transform: translateY(12px) scale(0.98); filter: blur(3px); }
-    100% { opacity: 1; transform: none; filter: none; }
-}
-
-@keyframes ktaleAeroSheen {
-    0% { background-position: -120% 0; }
-    100% { background-position: 220% 0; }
-}
-
-/* --- DAY AERO (100% reactive to ANY selected color palette!) --- */
-:root[data-ui-style="aero-day"] {
-    --aero-glass-bg: color-mix(in srgb, var(--bg-surface) 74%, transparent);
-    --aero-glass-panel: color-mix(in srgb, var(--bg-panel) 66%, transparent);
-    --aero-border-inner: rgba(255, 255, 255, 0.85);
-    --aero-border-outer: color-mix(in srgb, var(--accent-primary) 34%, var(--border-hairline));
-    --aero-shadow: 0 12px 32px color-mix(in srgb, var(--accent-primary) 16%, rgba(0, 0, 0, 0.1)), 0 2px 6px rgba(0, 0, 0, 0.06);
-    --aero-gloss: linear-gradient(180deg, rgba(255,255,255,0.68) 0%, rgba(255,255,255,0.24) 46%, rgba(255,255,255,0.02) 50%, rgba(255,255,255,0.16) 100%);
-    --aero-orb-1: var(--accent-primary);
-    --aero-orb-2: var(--accent-secondary);
-    --aero-orb-3: color-mix(in srgb, var(--accent-primary) 45%, #FFFFFF);
-    --aero-bar-fill: linear-gradient(
-        180deg,
-        color-mix(in srgb, var(--accent-secondary) 55%, #FFFFFF) 0%,
-        var(--accent-secondary) 48%,
-        color-mix(in srgb, var(--accent-secondary) 82%, #000000) 52%,
-        color-mix(in srgb, var(--accent-secondary) 70%, #FFFFFF) 100%
-    );
-}
-
-:root[data-ui-style="aero-day"] body {
-    background-color: var(--bg-canvas);
-    background-image:
-        radial-gradient(circle at 16% 24%, rgba(255,255,255,0.52) 0%, rgba(255,255,255,0.14) 6%, transparent 7%),
-        radial-gradient(circle at 22% 30%, rgba(255,255,255,0.38) 0%, rgba(255,255,255,0.08) 3.5%, transparent 4.2%),
-        radial-gradient(circle at 78% 18%, rgba(255,255,255,0.48) 0%, rgba(255,255,255,0.12) 8%, transparent 9%),
-        radial-gradient(circle at 86% 28%, rgba(255,255,255,0.34) 0%, rgba(255,255,255,0.08) 4.5%, transparent 5.2%),
-        radial-gradient(circle at 64% 72%, rgba(255,255,255,0.36) 0%, rgba(255,255,255,0.08) 9%, transparent 10%),
-        radial-gradient(circle at 30% 80%, color-mix(in srgb, var(--accent-secondary) 28%, transparent) 0%, transparent 32%),
-        radial-gradient(ellipse 90% 55% at 50% 0%, rgba(255,255,255,0.75) 0%, transparent 78%),
-        linear-gradient(
-            180deg,
-            color-mix(in srgb, var(--accent-primary) 34%, var(--bg-canvas)) 0%,
-            var(--bg-canvas) 48%,
-            color-mix(in srgb, var(--accent-secondary) 26%, var(--bg-canvas)) 100%
-        );
-    background-attachment: fixed;
-}
-
-/* --- NIGHT AERO (100% reactive to ANY selected color palette!) --- */
-:root[data-ui-style="aero-night"] {
-    --aero-glass-bg: color-mix(in srgb, var(--bg-surface) 72%, rgba(4, 10, 20, 0.35));
-    --aero-glass-panel: color-mix(in srgb, var(--bg-panel) 66%, rgba(4, 10, 20, 0.28));
-    --aero-border-inner: color-mix(in srgb, var(--accent-primary) 38%, rgba(255, 255, 255, 0.24));
-    --aero-border-outer: color-mix(in srgb, var(--accent-primary) 42%, var(--border-hairline));
-    --aero-shadow: 0 14px 36px rgba(0, 6, 18, 0.48), 0 0 18px color-mix(in srgb, var(--accent-primary) 16%, transparent);
-    --aero-gloss: linear-gradient(180deg, rgba(255,255,255,0.28) 0%, color-mix(in srgb, var(--accent-primary) 16%, transparent) 46%, rgba(0,0,0,0.08) 50%, color-mix(in srgb, var(--accent-secondary) 14%, transparent) 100%);
-    --aero-orb-1: var(--accent-primary);
-    --aero-orb-2: var(--accent-secondary);
-    --aero-orb-3: color-mix(in srgb, var(--accent-primary) 55%, var(--accent-secondary));
-    --aero-bar-fill: linear-gradient(
-        180deg,
-        color-mix(in srgb, var(--accent-primary) 55%, #FFFFFF) 0%,
-        var(--accent-primary) 46%,
-        color-mix(in srgb, var(--accent-primary) 72%, #000000) 52%,
-        var(--accent-secondary) 100%
-    );
-}
-
-:root[data-ui-style="aero-night"] body {
-    background-color: color-mix(in srgb, var(--bg-canvas) 65%, #040914);
-    background-image:
-        radial-gradient(circle at 14% 22%, color-mix(in srgb, var(--accent-primary) 34%, transparent) 0%, transparent 7.5%),
-        radial-gradient(circle at 22% 30%, color-mix(in srgb, var(--accent-secondary) 28%, transparent) 0%, transparent 4.5%),
-        radial-gradient(circle at 80% 16%, color-mix(in srgb, var(--accent-secondary) 30%, transparent) 0%, transparent 9.5%),
-        radial-gradient(circle at 72% 76%, color-mix(in srgb, var(--accent-secondary) 24%, transparent) 0%, transparent 26%),
-        radial-gradient(circle at 28% 82%, color-mix(in srgb, var(--accent-primary) 26%, transparent) 0%, transparent 30%),
-        radial-gradient(ellipse 85% 48% at 50% 0%, color-mix(in srgb, var(--accent-primary) 32%, transparent) 0%, transparent 70%),
-        linear-gradient(
-            180deg,
-            color-mix(in srgb, var(--bg-canvas) 45%, #030710) 0%,
-            color-mix(in srgb, var(--accent-primary) 18%, #071324) 48%,
-            color-mix(in srgb, var(--accent-secondary) 22%, #061522) 82%,
-            color-mix(in srgb, var(--bg-canvas) 55%, #040B16) 100%
-        );
-    background-attachment: fixed;
-}
-
-/* Shared Frutiger Aero Layout Overhaul (Vista right gadget pane + full-width bottom Aero taskbar!) */
-:root[data-ui-style^="aero-"] ::selection {
-    background: color-mix(in srgb, var(--accent-primary) 34%, transparent);
-    color: var(--text-ink);
-}
-
-:root[data-ui-style^="aero-"] .topbar {
-    position: sticky;
-    top: 10px;
-    margin: 10px 16px 0;
-    padding: 10px 20px;
-    border-radius: 16px;
-    background:
-        var(--aero-gloss),
-        var(--aero-glass-bg);
-    backdrop-filter: blur(20px) saturate(1.65);
-    -webkit-backdrop-filter: blur(20px) saturate(1.65);
-    border: 1px solid var(--aero-border-inner);
-    outline: 1px solid var(--aero-border-outer);
-    box-shadow: var(--aero-shadow), inset 0 1px 0 rgba(255,255,255,0.65);
-}
-
-:root[data-ui-style="aero-night"] .topbar {
-    box-shadow: var(--aero-shadow), inset 0 1px 0 rgba(165,232,255,0.32);
-}
-
-:root[data-ui-style^="aero-"] .topbar-left {
-    gap: 12px;
-}
-
-/* Iconic glossy Aqua/Aero 3-orb accent cluster beside title */
-:root[data-ui-style^="aero-"] .topbar-title {
-    display: inline-flex;
-    align-items: center;
-    gap: 10px;
-    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", sans-serif;
-    font-weight: 700;
-    letter-spacing: 0.015em;
-    text-shadow: 0 1px 2px rgba(255,255,255,0.45);
-}
-
-:root[data-ui-style="aero-night"] .topbar-title {
-    text-shadow: 0 0 12px rgba(56,189,248,0.45);
-}
-
-:root[data-ui-style^="aero-"] .topbar-title::before {
-    content: "";
-    width: 11px;
-    height: 11px;
-    border-radius: 50%;
-    background: radial-gradient(circle at 35% 30%, #FFFFFF 0%, var(--aero-orb-1) 42%, var(--accent-primary) 100%);
-    box-shadow:
-        15px 0 0 -1px var(--aero-orb-2),
-        30px 0 0 -2px var(--aero-orb-3),
-        0 0 8px color-mix(in srgb, var(--aero-orb-1) 70%, transparent);
-    margin-right: 28px;
-    flex-shrink: 0;
-}
-
-:root[data-ui-style^="aero-"] .content {
-    max-width: 1080px;
-    padding: 20px 18px 98px;
-}
-
-:root[data-ui-style^="aero-"] .container {
-    max-width: 1180px;
-}
-
-/* Full-width Windows 7 Aero Glass bottom taskbar */
-:root[data-ui-style^="aero-"] .workflow-strip {
-    position: fixed;
-    left: 12px;
-    right: 12px;
-    bottom: 10px;
-    z-index: 920;
-    margin: 0 auto;
-    max-width: 1160px;
-    justify-content: center;
-    padding: 7px 14px !important;
-    border-radius: 16px;
-    background:
-        var(--aero-gloss),
-        var(--aero-glass-bg);
-    backdrop-filter: blur(24px) saturate(1.7);
-    -webkit-backdrop-filter: blur(24px) saturate(1.7);
-    border: 1px solid var(--aero-border-inner);
-    outline: 1px solid var(--aero-border-outer);
-    box-shadow: 0 -2px 24px rgba(0, 32, 64, 0.14), inset 0 1px 0 rgba(255,255,255,0.65);
-}
-
-:root[data-ui-style="aero-night"] .workflow-strip {
-    box-shadow: 0 10px 34px rgba(0, 8, 22, 0.65), 0 0 20px rgba(46,196,241,0.18), inset 0 1px 0 rgba(165,232,255,0.34);
-}
-
-:root[data-ui-style^="aero-"] .workflow-strip .workflow-pill {
-    font-size: 12px !important;
-    padding: 6px 12px !important;
-    border-radius: 10px;
-    color: var(--text-ink);
-    border: 1px solid transparent;
-    transition: transform 0.14s ease, background 0.15s ease, box-shadow 0.15s ease;
-}
-
-:root[data-ui-style^="aero-"] .workflow-strip .workflow-pill:hover {
-    background:
-        linear-gradient(180deg, rgba(255,255,255,0.68) 0%, rgba(255,255,255,0.22) 100%);
-    border-color: var(--border-hairline);
-    box-shadow: 0 2px 10px rgba(11,135,201,0.22);
-    transform: translateY(-2px);
-}
-
-:root[data-ui-style="aero-night"] .workflow-strip .workflow-pill:hover {
-    background: linear-gradient(180deg, rgba(56,189,248,0.32) 0%, rgba(45,212,191,0.18) 100%);
-    box-shadow: 0 0 12px rgba(56,189,248,0.4);
-}
-
-:root[data-ui-style^="aero-"] .workflow-strip .workflow-pill.active {
-    background:
-        linear-gradient(180deg, rgba(255,255,255,0.55) 0%, rgba(255,255,255,0.14) 48%, rgba(0,0,0,0.06) 52%, rgba(255,255,255,0.18) 100%),
-        var(--accent-primary);
-    color: var(--accent-on-primary);
-    border-color: rgba(255,255,255,0.75);
-    box-shadow: 0 3px 14px color-mix(in srgb, var(--accent-primary) 50%, transparent), inset 0 1px 0 rgba(255,255,255,0.8);
-    font-weight: 700;
-}
-
-:root[data-ui-style^="aero-"] .toast {
-    bottom: 76px;
-    border-radius: 999px;
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
-    border: 1px solid var(--border-hairline);
-}
-
-/* Glossy Aero Acrylic Cards */
-:root[data-ui-style^="aero-"] .card,
-:root[data-ui-style^="aero-"] .stats-bar,
-:root[data-ui-style^="aero-"] .modal-panel,
-:root[data-ui-style^="aero-"] .qc-modal,
-:root[data-ui-style^="aero-"] .ktale-theme-popover {
-    background:
-        linear-gradient(180deg, rgba(255,255,255,0.34) 0%, rgba(255,255,255,0.05) 24%, transparent 100%),
-        var(--aero-glass-bg);
-    backdrop-filter: blur(22px) saturate(1.55);
-    -webkit-backdrop-filter: blur(22px) saturate(1.55);
-    border-radius: 18px;
-    border: 1px solid var(--aero-border-inner);
-    outline: 1px solid var(--aero-border-outer);
-    box-shadow: var(--aero-shadow), inset 0 1px 0 rgba(255,255,255,0.65);
-}
-
-:root[data-ui-style="aero-night"] .card,
-:root[data-ui-style="aero-night"] .stats-bar,
-:root[data-ui-style="aero-night"] .modal-panel,
-:root[data-ui-style="aero-night"] .qc-modal,
-:root[data-ui-style="aero-night"] .ktale-theme-popover {
-    background:
-        linear-gradient(180deg, rgba(255,255,255,0.12) 0%, rgba(255,255,255,0.01) 26%, transparent 100%),
-        var(--aero-glass-bg);
-    box-shadow: var(--aero-shadow), inset 0 1px 0 rgba(255,255,255,0.22);
-}
-
-:root[data-ui-style^="aero-"] .card-title {
-    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", sans-serif;
-    font-weight: 700;
-    color: var(--text-ink);
-    display: flex;
-    align-items: center;
-    gap: 9px;
-}
-
-:root[data-ui-style^="aero-"] .card-title::before {
-    content: "";
-    width: 12px;
-    height: 12px;
-    border-radius: 50%;
-    background: radial-gradient(circle at 32% 28%, #FFFFFF 0%, var(--aero-orb-1) 46%, var(--accent-primary) 100%);
-    box-shadow: 0 0 8px color-mix(in srgb, var(--aero-orb-1) 65%, transparent);
-    flex-shrink: 0;
-}
-
-:root[data-ui-style^="aero-"] .card-subtitle {
-    padding-bottom: 12px;
-    border-bottom: 1px solid color-mix(in srgb, var(--aero-border-outer) 85%, transparent);
-}
-
-/* Iconic Aqua / Aero Glossy Gel Pill Buttons (centered inside .stage-action-row!) */
-:root[data-ui-style^="aero-"] .btn {
-    border-radius: 999px;
-    font-weight: 600;
-    border: 1px solid var(--border-hairline);
-    transition: transform 0.14s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.15s ease;
-}
-
-:root[data-ui-style^="aero-"] .btn:hover:not(:disabled) {
-    transform: translateY(-1.5px);
-}
-
-:root[data-ui-style^="aero-"] .btn-primary,
-:root[data-ui-style^="aero-"] .btn-accent {
-    background:
-        linear-gradient(180deg, rgba(255,255,255,0.62) 0%, rgba(255,255,255,0.2) 47%, rgba(0,0,0,0.08) 51%, rgba(255,255,255,0.22) 100%),
-        var(--accent-primary);
-    color: var(--accent-on-primary);
-    border: 1px solid rgba(255,255,255,0.72);
-    outline: 1px solid color-mix(in srgb, var(--accent-primary) 65%, transparent);
-    box-shadow: 0 5px 16px color-mix(in srgb, var(--accent-primary) 42%, transparent), inset 0 1px 0 rgba(255,255,255,0.85);
-}
-
-:root[data-ui-style^="aero-"] .btn-secondary {
-    background:
-        linear-gradient(180deg, rgba(255,255,255,0.72) 0%, rgba(255,255,255,0.28) 48%, rgba(0,0,0,0.03) 52%, rgba(255,255,255,0.32) 100%),
-        var(--bg-panel);
-    color: var(--text-ink);
-    border: 1px solid var(--border-hairline);
-    outline: 1px solid var(--aero-border-outer);
-    box-shadow: 0 3px 10px rgba(0, 40, 80, 0.1), inset 0 1px 0 rgba(255,255,255,0.8);
-}
-
-:root[data-ui-style="aero-night"] .btn-secondary {
-    background:
-        linear-gradient(180deg, rgba(165,232,255,0.22) 0%, rgba(56,189,248,0.06) 48%, rgba(0,0,0,0.18) 52%, rgba(45,212,191,0.14) 100%),
-        var(--bg-panel);
-}
-
-:root[data-ui-style^="aero-"] .stage-action-row {
-    justify-content: center;
-    gap: 14px;
-}
-
-:root[data-ui-style^="aero-"] .stage-action-row .btn,
-:root[data-ui-style^="aero-"] .stage-action-row .btn-block {
-    flex: 0 0 auto !important;
-    width: auto !important;
-    min-width: 170px;
-    padding-left: 26px;
-    padding-right: 26px;
-}
-
-/* Liquid Win7 Aero Progress Bar */
-:root[data-ui-style^="aero-"] .progress,
-:root[data-ui-style^="aero-"] .qc-batch-track {
-    height: 14px;
-    border-radius: 999px;
-    background: var(--bg-panel);
-    border: 1px solid var(--aero-border-outer);
-    box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.12);
-    overflow: hidden;
-}
-
-:root[data-ui-style^="aero-"] .progress-bar,
-:root[data-ui-style^="aero-"] .qc-batch-fill {
-    border-radius: 999px;
-    background:
-        linear-gradient(90deg, transparent 0%, rgba(255,255,255,0.52) 50%, transparent 100%),
-        var(--aero-bar-fill);
-    background-size: 60% 100%, 100% 100%;
-    background-repeat: no-repeat;
-    animation: ktaleAeroSheen 2.4s linear infinite;
-    box-shadow: 0 0 10px color-mix(in srgb, var(--accent-secondary) 55%, transparent);
-}
-
-:root[data-ui-style^="aero-"] .form-input,
-:root[data-ui-style^="aero-"] .form-select,
-:root[data-ui-style^="aero-"] .form-textarea,
-:root[data-ui-style^="aero-"] .stat-item,
-:root[data-ui-style^="aero-"] .api-subtoolbar,
-:root[data-ui-style^="aero-"] .saved-configs-strip {
-    border-radius: 12px;
-    background: var(--bg-panel);
-    border: 1px solid var(--border-hairline);
-    box-shadow: inset 0 1px 3px rgba(0, 32, 64, 0.08);
-    color: var(--text-ink);
-}
-
-:root[data-ui-style^="aero-"] .form-input:focus,
-:root[data-ui-style^="aero-"] .form-select:focus,
-:root[data-ui-style^="aero-"] .form-textarea:focus {
-    outline: none;
-    border-color: var(--accent-primary);
-    box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--accent-primary) 28%, transparent);
-}
-
-:root[data-ui-style^="aero-"] .upload-area,
-:root[data-ui-style^="aero-"] .dropzone {
-    border-radius: 18px;
-    border: 2px dashed color-mix(in srgb, var(--accent-primary) 55%, transparent);
-    background: color-mix(in srgb, var(--bg-surface) 58%, transparent);
-}
-
-/* Windows Vista-style LEFT Glass Sidebar */
-:root[data-ui-style^="aero-"] .sidebar {
-    background:
-        var(--aero-gloss),
-        var(--aero-glass-bg);
-    backdrop-filter: blur(24px) saturate(1.65);
-    -webkit-backdrop-filter: blur(24px) saturate(1.65);
-    border: 1px solid var(--aero-border-inner);
-    outline: 1px solid var(--aero-border-outer);
-    box-shadow: var(--aero-shadow);
-}
-
-:root[data-ui-style^="aero-"] .nav-item {
-    border-radius: 11px;
-    border: 1px solid transparent;
-    transition: transform 0.14s ease, background 0.15s ease, box-shadow 0.15s ease;
-}
-
-:root[data-ui-style^="aero-"] .nav-item:hover {
-    background: var(--bg-hover);
-    border-color: var(--border-hairline);
-    transform: translateX(2px);
-}
-
-:root[data-ui-style^="aero-"] .nav-item.active {
-    background:
-        linear-gradient(180deg, rgba(255,255,255,0.52) 0%, rgba(255,255,255,0.14) 48%, rgba(0,0,0,0.06) 52%, rgba(255,255,255,0.16) 100%),
-        var(--accent-primary);
-    color: var(--accent-on-primary);
-    border-color: rgba(255,255,255,0.72);
-    box-shadow: 0 3px 12px color-mix(in srgb, var(--accent-primary) 42%, transparent);
-}
-
-:root[data-ui-style^="aero-"] .nav-item.active .nav-step {
-    color: var(--accent-on-primary);
-    opacity: 0.9;
-}
-
-/* Windows Vista/7-style LEFT Glass Sidebar on desktop! */
-@media (min-width: 1024px) {
-    :root[data-ui-style^="aero-"] .sidebar {
-        transform: translateX(0) !important;
-        left: 12px;
-        right: auto;
-        top: 10px;
-        bottom: 68px;
-        height: auto;
-        width: 262px;
-        border-radius: 20px;
-        overflow: hidden;
-    }
-    :root[data-ui-style^="aero-"] .overlay {
-        display: none !important;
-    }
-    :root[data-ui-style^="aero-"] .main {
-        margin-left: 274px;
-        margin-right: 0;
-    }
-    :root[data-ui-style^="aero-"] .menu-btn {
-        display: none !important;
-    }
-}
-
-:root[data-ui-style^="aero-"] .page.active {
-    animation: ktaleAeroRise 0.24s cubic-bezier(0.22, 1, 0.36, 1) backwards;
-}
-
-@media (prefers-reduced-motion: reduce) {
-    :root[data-ui-style] .page.active,
-    :root[data-ui-style="bento"] .page.active > .card,
-    :root[data-ui-style^="aero-"] .progress-bar,
-    :root[data-ui-style^="aero-"] .qc-batch-fill {
-        animation: none !important;
-    }
-}
-
-/* =========================================================
    Distinct Layout & Button Placement for Terminal, Washi, Neomorphic & Minimal
    ========================================================= */
 /* Terminal: pinned slim left console sidebar + left-aligned compact buttons */
@@ -3350,38 +3017,22 @@
     min-width: 148px;
 }
 
-/* Washi: sticky RIGHT bookmark-style vertical index rail + right-aligned seal buttons */
+/* Washi: single pinned LEFT bookmark sidebar on desktop (hides duplicate workflow-strip!) + right-aligned seal buttons */
 @media (min-width: 1024px) {
-    :root[data-ui-style="washi"] .content {
-        max-width: 1120px;
-        display: grid;
-        grid-template-columns: minmax(0, 1fr) 172px;
-        gap: 24px;
-        align-items: start;
+    :root[data-ui-style="washi"] .sidebar {
+        transform: translateX(0) !important;
+        width: 268px;
     }
+    :root[data-ui-style="washi"] .overlay,
+    :root[data-ui-style="washi"] .menu-btn,
     :root[data-ui-style="washi"] .workflow-strip {
-        grid-column: 2;
-        grid-row: 1;
-        position: sticky;
-        top: 84px;
-        flex-direction: column;
-        align-items: stretch;
-        margin: 0;
-        padding: 12px 10px !important;
-        gap: 4px !important;
+        display: none !important;
     }
-    :root[data-ui-style="washi"] .workflow-divider {
-        width: 100%;
-        height: 1px;
-        margin: 6px 0 !important;
+    :root[data-ui-style="washi"] .main {
+        margin-left: 268px;
     }
-    :root[data-ui-style="washi"] .workflow-strip .workflow-pill {
-        text-align: left;
-        padding: 7px 10px !important;
-    }
-    :root[data-ui-style="washi"] .page.active {
-        grid-column: 1;
-        grid-row: 1;
+    :root[data-ui-style="washi"] .content {
+        max-width: 980px;
     }
 }
 

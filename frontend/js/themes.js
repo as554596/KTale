@@ -19,13 +19,19 @@
         { id: 'sea-salt-soda', label: '海鹽蘇打', mode: 'light', dots: ['#EFF6F9', '#2F718F', '#B6D7E6'] },
         { id: 'soda-ramune', label: '彈珠汽水', mode: 'light', dots: ['#F0F6FC', '#3B6FA6', '#E5A8B6'] },
         { id: 'taro-gelato', label: '芋泥雪糕', mode: 'light', dots: ['#F5F2FA', '#6D5299', '#CFC0E6'] },
-        { id: 'aero-sky', label: '晴空青草', mode: 'light', dots: ['#B6E3FB', '#0B87C9', '#76D672'] },
+        { id: 'mango-mousse', label: '芒果慕斯', mode: 'light', dots: ['#FDF8EC', '#B57317', '#F0D59D'] },
+        { id: 'rose-lychee', label: '玫瑰荔枝', mode: 'light', dots: ['#FCF4F6', '#B04A68', '#E8C2CE'] },
+        { id: 'honey-oolong', label: '蜂蜜烏龍', mode: 'light', dots: ['#F8F4EE', '#8A603B', '#DFC6A8'] },
+        { id: 'vanilla-fig', label: '香草無花果', mode: 'light', dots: ['#FBF5F3', '#8E5266', '#E6CDD3'] },
+        { id: 'blueberry-yogurt', label: '藍莓優格', mode: 'light', dots: ['#F2F4FA', '#4D62A3', '#C4CEE8'] },
+        { id: 'watermelon-sorbet', label: '西瓜冰沙', mode: 'light', dots: ['#FCF4F3', '#BA5050', '#9DC9A6'] },
         // Dark Mode — Soft Eye-Friendly Palettes
         { id: 'night-cocoa', label: '柔霧可可', mode: 'dark', dots: ['#1B181D', '#93C5AC', '#E39F82'] },
         { id: 'blueberry-night', label: '藍莓夜霜', mode: 'dark', dots: ['#151A23', '#82B6E3', '#E09CB6'] },
         { id: 'matcha-night', label: '抹茶可可', mode: 'dark', dots: ['#171C19', '#9CC79E', '#DFB086'] },
         { id: 'taro-night', label: '芋泥暮色', mode: 'dark', dots: ['#1C1723', '#C4A8E6', '#E6A4BE'] },
-        { id: 'aero-aurora', label: '深海極光', mode: 'dark', dots: ['#07192B', '#2EC4F1', '#34D399'] },
+        { id: 'peach-mocha', label: '蜜桃摩卡', mode: 'dark', dots: ['#1E1818', '#E6A287', '#DDA2B2'] },
+        { id: 'mint-midnight', label: '薄荷午夜', mode: 'dark', dots: ['#141D1B', '#84D1BE', '#DAB192'] },
     ];
 
     const UI_STYLES = [
@@ -36,11 +42,9 @@
         { id: 'glass', label: '底部 Dock 玻璃', desc: '底部懸浮導覽＋置中按鈕' },
         { id: 'magazine', label: '韓雜編輯風', desc: '銳利直角＋高對比墨線' },
         { id: 'terminal', label: '極客終端風', desc: '左常駐終端欄＋靠左按鈕' },
-        { id: 'washi', label: '日系和紙手帳', desc: '右書籤直排軌＋靠右按鈕' },
+        { id: 'washi', label: '日系和紙手帳', desc: '單一左書籤欄＋靠右按鈕' },
         { id: 'neomorphic', label: '柔霧浮雕風', desc: '底部浮雕 Dock＋置中按鈕' },
         { id: 'minimal', label: '極簡留白風', desc: '置中標題＋無框靠左按鈕' },
-        { id: 'aero-day', label: '晴空 Aero 白晝', desc: '左水感側欄＋底工作列＋換色' },
-        { id: 'aero-night', label: '極光 Aero 黑夜', desc: '暗極光玻璃＋底工作列＋換色' },
     ];
 
     const THEME_MAP = Object.fromEntries(THEMES.map((t) => [t.id, t]));
