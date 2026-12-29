@@ -239,6 +239,26 @@ def serve_favicon():
     return send_from_directory(FRONTEND_DIR, 'favicon.ico')
 
 
+@app.route('/favicon.svg')
+def serve_favicon_svg():
+    return send_from_directory(FRONTEND_DIR, 'favicon.svg', mimetype='image/svg+xml')
+
+
+@app.route('/apple-touch-icon.png')
+def serve_apple_touch_icon():
+    return send_from_directory(os.path.join(FRONTEND_DIR, 'icons'), 'apple-touch-icon.png', mimetype='image/png')
+
+
+@app.route('/manifest.webmanifest')
+def serve_manifest():
+    return send_from_directory(FRONTEND_DIR, 'manifest.webmanifest', mimetype='application/manifest+json')
+
+
+@app.route('/icons/<path:filename>')
+def serve_icon_asset(filename):
+    return send_from_directory(os.path.join(FRONTEND_DIR, 'icons'), filename)
+
+
 if __name__ == '__main__':
     import socket
 
