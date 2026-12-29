@@ -570,7 +570,10 @@ def _start_review_task(
                 }
                 enriched_glossary = _enrich_glossary_contexts(enriched_glossary, files_for_ctx)
 
-            client = _build_openai_client(api_key, base_url)
+            try:
+                client = _build_openai_client(api_key, base_url, max_concurrency=max(10, min(concurrency, 64)))
+            except TypeError:
+                client = _build_openai_client(api_key, base_url)
             engine_kwargs = {
                 'should_stop': cancel_event.is_set,
                 'custom_prompt': custom_prompt,
@@ -578,6 +581,9 @@ def _start_review_task(
             if 'output_language' in inspect.signature(GlossaryReviewEngine.__init__).parameters:
                 engine_kwargs['output_language'] = norm_lang
             engine = GlossaryReviewEngine(client, model, **engine_kwargs)
+            import openai as _openai_mod
+            if concurrency > 1 and str(getattr(_openai_mod.OpenAI, '__module__', '') or '').startswith('openai'):
+                engine._async_creds = (api_key, base_url)
 
             sig_params = inspect.signature(engine.first_round_review).parameters
             kwargs = {

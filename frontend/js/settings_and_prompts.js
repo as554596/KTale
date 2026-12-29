@@ -27,7 +27,7 @@ function loadSettings() {
         translate_prompt: defaultPrompts.translate || '',
         extract_max_workers: 16,
         extract_batch_size: 5000,
-        review_max_workers: 5,
+        review_max_workers: 16,
         review_batch_size: 10,
         translate_max_workers: 10,
         translate_batch_size: 15,
@@ -66,7 +66,7 @@ function applySettingsToForm(settings) {
     const numericBindings = [
         ['extractMaxWorkers', settings.extract_max_workers, 16],
         ['extractBatchSize', settings.extract_batch_size, 5000],
-        ['reviewMaxWorkers', settings.review_max_workers, 5],
+        ['reviewMaxWorkers', settings.review_max_workers, 16],
         ['reviewBatchSize', settings.review_batch_size, 10],
         ['maxWorkers', settings.translate_max_workers, 10],
         ['batchSize', settings.translate_batch_size, 15],

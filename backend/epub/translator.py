@@ -598,7 +598,7 @@ def _build_batch_system_prompt(custom_prompt="", output_language="zh-HK") -> str
         "You are a professional literary translator specializing in fiction. "
         "Translate Korean paragraphs accurately into natural target prose while strictly preserving tone, formatting, paragraph count, and provided glossary terms.",
         guidance,
-        "Output strictly a valid JSON array of translated strings in the exact same order and count as the input array: [\"翻譯1\", \"翻譯2\", ...]",
+        'Output strictly valid JSONLINE in the exact format {"<id>":"<translation>"} (one JSON object per line, matching every input id 1-to-1).',
     ]
     style = str(custom_prompt or "").strip()
     if style:
@@ -655,14 +655,16 @@ def _build_batch_user_prompt(
         ctx_lines = [str(c).strip() for c in context_texts if str(c or "").strip()]
         sections.append("[Context - for reference only, do not translate]\n" + "\n".join(ctx_lines))
 
-    texts_json = json.dumps(texts, ensure_ascii=False, separators=(",", ":"))
+    jsonline_input = "\n".join(
+        json.dumps({str(i): str(t or "")}, ensure_ascii=False, separators=(",", ":"))
+        for i, t in enumerate(texts)
+    )
     ctx_rule = "do NOT translate [Context], and " if has_ctx else ""
     sections.append(
         "[Translate Paragraphs]\n"
-        f"{texts_json}\n\n"
-        f"Return ONLY the JSON array of EXACTLY {len(texts)} translated string(s) matching input order "
-        f"({ctx_rule}do NOT merge, split, or duplicate lines):\n"
-        '["翻譯1","翻譯2",...]'
+        f"Return ONLY compact JSONLINE matching every id 0..{max(0, len(texts) - 1)} "
+        f"({ctx_rule}do NOT merge, split, or omit lines):\n"
+        f"```jsonline\n{jsonline_input}\n```"
     )
     return "\n\n".join(sections)
 
@@ -726,50 +728,107 @@ def _are_adjacent_duplicates_suspicious(texts, translated):
     return False
 
 
-def _parse_batch_response(content, texts):
+def _parse_batch_response_partial(content, texts):
+    """
+    Parse compact JSONLINE `{"0":"譯文"}` (returning partial matched dict for targeted missing-line retry),
+    with full backward compatibility for JSON arrays `["譯文1","譯文2"]` and `[{"index":i,"text":...}]`.
+    Returns: (matched_by_idx: dict[int, str], parse_error: str | None)
+    """
     raw = (content or "").strip()
-    if raw.startswith('```'):
-        parts = raw.split('```')
-        raw = parts[1] if len(parts) >= 2 else raw
-        if raw.lstrip().startswith('json'):
-            raw = raw.lstrip()[4:]
-    raw = raw.strip()
-    # Recover outer [...] array if prose surrounded it
-    if not raw.startswith('['):
-        m = re.search(r'\[[\s\S]*\]', raw) if 're' in globals() else None
-        if m is None:
-            import re as _re
-            m = _re.search(r'\[[\s\S]*\]', raw)
+    if not raw:
+        return {}, '模型回傳空白內容'
+
+    # Strip optional code fences
+    cleaned = raw
+    if cleaned.startswith('```'):
+        parts = cleaned.split('```')
+        cleaned = parts[1] if len(parts) >= 2 else cleaned
+        first_nl = cleaned.find('\n')
+        if first_nl != -1 and cleaned[:first_nl].strip().lower() in ('jsonline', 'jsonl', 'json'):
+            cleaned = cleaned[first_nl + 1:]
+        elif cleaned.lstrip().lower().startswith('json'):
+            cleaned = cleaned.lstrip()[4:]
+    cleaned = cleaned.strip()
+
+    n = len(texts)
+    by_idx = {}
+
+    # 1. Compact JSONLINE line-by-line (recovers all valid lines even if 1 line is dropped or truncated)
+    if not cleaned.startswith('['):
+        for line in cleaned.splitlines():
+            s = line.strip().rstrip(',')
+            if not (s.startswith('{') and s.endswith('}')):
+                continue
+            try:
+                obj = json.loads(s)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if 'index' in obj:
+                try:
+                    ix = int(obj['index'])
+                    val = obj.get('text') if obj.get('text') is not None else obj.get('translation')
+                    if 0 <= ix < n and val is not None and ix not in by_idx:
+                        by_idx[ix] = str(val)
+                except (TypeError, ValueError):
+                    pass
+            elif len(obj) == 1:
+                k, v = next(iter(obj.items()))
+                if str(k).strip().isdigit() and not isinstance(v, (dict, list)):
+                    ix = int(str(k).strip())
+                    if 0 <= ix < n and ix not in by_idx:
+                        by_idx[ix] = str(v if v is not None else '')
+        if by_idx:
+            if len(by_idx) == n:
+                ordered = [by_idx[i] for i in range(n)]
+                if _are_adjacent_duplicates_suspicious(texts, ordered):
+                    return {}, '偵測到相鄰段落譯文高度重複且原文不同，自動拆批重譯'
+                return by_idx, None
+            return by_idx, f'段落數量不對齊 ({len(by_idx)} != {n})'
+
+    # 2. Backward-compatible JSON array parse
+    arr_raw = cleaned
+    if not arr_raw.startswith('['):
+        import re as _re
+        m = _re.search(r'\[[\s\S]*\]', arr_raw)
         if m:
-            raw = m.group(0)
+            arr_raw = m.group(0)
 
-    translated = json.loads(raw)
+    translated = json.loads(arr_raw)
     if not isinstance(translated, list):
-        raise ValueError(f'模型未返回 JSON 陣列（收到 {type(translated).__name__}）')
+        return {}, f'模型未返回 JSONLINE 或 JSON 陣列（收到 {type(translated).__name__}）'
 
-    # Support optional [{"index": i, "text": ...}] objects cleanly if emitted
     if translated and all(isinstance(x, dict) for x in translated):
-        by_idx = {}
         for x in translated:
             try:
                 ix = int(x.get('index'))
                 val = x.get('text') if x.get('text') is not None else x.get('translation')
-                if val is not None:
+                if 0 <= ix < n and val is not None and ix not in by_idx:
                     by_idx[ix] = str(val)
             except (TypeError, ValueError):
                 pass
-        if len(by_idx) == len(texts) and all(i in by_idx for i in range(len(texts))):
-            translated = [by_idx[i] for i in range(len(texts))]
-        else:
-            raise ValueError(f'段落數量不對齊 ({len(by_idx)} != {len(texts)})')
+        if len(by_idx) == n:
+            ordered = [by_idx[i] for i in range(n)]
+            if _are_adjacent_duplicates_suspicious(texts, ordered):
+                return {}, '偵測到相鄰段落譯文高度重複且原文不同，自動拆批重譯'
+            return by_idx, None
+        return by_idx, f'段落數量不對齊 ({len(by_idx)} != {n})'
 
-    if len(translated) != len(texts):
-        raise ValueError(f'段落數量不對齊 ({len(translated)} != {len(texts)})')
+    if len(translated) != n:
+        return {}, f'段落數量不對齊 ({len(translated)} != {n})'
 
     out = [str(item if item is not None else '') for item in translated]
     if _are_adjacent_duplicates_suspicious(texts, out):
-        raise ValueError('偵測到相鄰段落譯文高度重複且原文不同，自動拆批重譯')
-    return out
+        return {}, '偵測到相鄰段落譯文高度重複且原文不同，自動拆批重譯'
+    return {i: out[i] for i in range(n)}, None
+
+
+def _parse_batch_response(content, texts):
+    by_idx, err = _parse_batch_response_partial(content, texts)
+    if err:
+        raise ValueError(err)
+    return [by_idx[i] for i in range(len(texts))]
 
 
 async def _translate_batch_async_with_status(
@@ -806,6 +865,7 @@ async def _translate_batch_async_with_status(
     max_attempts = 3
     last_err = None
     last_exc = None
+    partial_hits = {}
     retried_count = 0
     for attempt in range(max_attempts):
         if should_stop and should_stop():
@@ -820,7 +880,15 @@ async def _translate_batch_async_with_status(
             content = response.choices[0].message.content
             if not content or not str(content).strip():
                 raise ValueError('模型回傳空白內容')
-            parsed = _parse_batch_response(content, texts)
+            by_idx, parse_err = _parse_batch_response_partial(content, texts)
+            if parse_err:
+                if by_idx and len(by_idx) < len(texts):
+                    partial_hits = by_idx
+                    last_err = parse_err
+                    last_exc = ValueError(parse_err)
+                    break
+                raise ValueError(parse_err)
+            parsed = [by_idx[i] for i in range(len(texts))]
             if post_replace_config is not None or normalize_output_language(output_language or "zh-HK") != "simplified" or any(texts):
                 parsed = [
                     apply_default_traditional_rules(
@@ -844,6 +912,34 @@ async def _translate_batch_async_with_status(
                 await asyncio.sleep(wait_s)
                 continue
             break
+
+    # Targeted missing-line retry: keep every matched JSONLINE sentence & only re-translate dropped indices!
+    if partial_hits and len(partial_hits) < len(texts) and not (should_stop and should_stop()):
+        missing_idxs = [i for i in range(len(texts)) if i not in partial_hits]
+        missing_texts = [texts[i] for i in missing_idxs]
+        miss_res, miss_err, miss_ret = await _translate_batch_async_with_status(
+            async_client, model, missing_texts, glossary_dict,
+            custom_prompt=custom_prompt, should_stop=should_stop,
+            output_language=output_language, context_texts=None,
+            glossary_notes=glossary_notes, sibling_notes=sibling_notes,
+            post_replace_config=post_replace_config,
+            precompiled_glossary=precompiled_glossary,
+            system_prompt_override=system_prompt_override,
+        )
+        merged = []
+        miss_map = {idx: val for idx, val in zip(missing_idxs, miss_res)}
+        apply_rules = (post_replace_config is not None or normalize_output_language(output_language or "zh-HK") != "simplified" or any(texts))
+        for i, src_t in enumerate(texts):
+            if i in partial_hits:
+                tgt_t = partial_hits[i]
+                if apply_rules:
+                    tgt_t = apply_default_traditional_rules(
+                        tgt_t, target_lang=output_language, post_replace_config=post_replace_config, source_text=src_t
+                    )
+                merged.append(tgt_t)
+            else:
+                merged.append(miss_map.get(i, src_t))
+        return merged, miss_err, retried_count + 1 + miss_ret
 
     # Recursive halving split-and-retry on alignment/parse/duplicate errors so paragraphs NEVER shift
     if isinstance(last_exc, ValueError) and len(texts) > 1 and not (should_stop and should_stop()):

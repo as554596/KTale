@@ -5,6 +5,7 @@ Supports two review passes, manual edits, incremental display of changes,
 and traditional/simplified Chinese unification.
 """
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
@@ -167,6 +168,73 @@ def extract_diverse_contexts(
     return sampled
 
 
+def _build_sentence_ngram_index(sentences: List[str]) -> Tuple[Dict[str, List[int]], Dict[str, List[int]]]:
+    """Build single-pass 2-char n-gram inverted indices (case-sensitive & lower-case ASCII) over all sentences."""
+    exact_idx: Dict[str, List[int]] = {}
+    lower_idx: Dict[str, List[int]] = {}
+    for s_i, sent in enumerate(sentences):
+        if len(sent) < 2:
+            continue
+        seen_e = set()
+        for k in range(len(sent) - 1):
+            bg = sent[k:k + 2]
+            if bg not in seen_e:
+                seen_e.add(bg)
+                exact_idx.setdefault(bg, []).append(s_i)
+        if any(('A' <= ch <= 'Z') for ch in sent):
+            s_low = sent.lower()
+            seen_l = set()
+            for k in range(len(s_low) - 1):
+                bg = s_low[k:k + 2]
+                if bg not in seen_l:
+                    seen_l.add(bg)
+                    lower_idx.setdefault(bg, []).append(s_i)
+    return exact_idx, lower_idx
+
+
+def _lookup_candidate_sentences(
+    src: str,
+    sentences: List[str],
+    exact_idx: Dict[str, List[int]],
+    lower_idx: Dict[str, List[int]],
+) -> List[str]:
+    """Return candidate sentences matching term via rarest 2-char bigram lookup (single-pass acceleration)."""
+    if len(src) < 2 or not exact_idx:
+        return sentences
+    is_ascii = src.isascii()
+    if is_ascii:
+        src_l = src.lower()
+        # Combine exact + lower-case postings using rarest bigram
+        best_posts = None
+        for k in range(len(src_l) - 1):
+            bg = src_l[k:k + 2]
+            posts_e = exact_idx.get(bg) or []
+            posts_l = lower_idx.get(bg) or []
+            if not posts_e and not posts_l:
+                return []
+            total_len = len(posts_e) + len(posts_l)
+            if best_posts is None or total_len < best_posts[0]:
+                best_posts = (total_len, posts_e, posts_l)
+        if not best_posts:
+            return sentences
+        _, pe, pl = best_posts
+        if not pl:
+            return [sentences[i] for i in pe]
+        if not pe:
+            return [sentences[i] for i in pl]
+        merged = sorted(set(pe) | set(pl))
+        return [sentences[i] for i in merged]
+
+    best_list = None
+    for k in range(len(src) - 1):
+        posts = exact_idx.get(src[k:k + 2])
+        if not posts:
+            return []
+        if best_list is None or len(posts) < len(best_list):
+            best_list = posts
+    return [sentences[i] for i in best_list] if best_list is not None else sentences
+
+
 def recount_glossary_entries(
     glossary: List[Dict],
     text_chunks: List[str],
@@ -176,12 +244,18 @@ def recount_glossary_entries(
 ) -> List[Dict]:
     """
     Compute book-wide occurrence counts and evenly sampled context snippets for all terms.
+    Uses a single-pass 2-char inverted sentence index so hundreds of terms across long novels run fast.
     When `drop_zero` is False (default for review/recount), every input term is preserved.
     """
     if not glossary:
         return []
     full_text = '\n'.join(c for c in (text_chunks or []) if c)
-    sentences = split_text_sentences(full_text)
+    sentences = split_text_sentences(full_text) if full_text else []
+    exact_idx, lower_idx = (
+        _build_sentence_ngram_index(sentences)
+        if (sentences and len(glossary) >= 8)
+        else ({}, {})
+    )
 
     recounted: List[Dict] = []
     for entry in glossary:
@@ -192,9 +266,17 @@ def recount_glossary_entries(
             freq = full_text.count(src)
             if freq == 0 and src.isascii():
                 freq = len(re.findall(re.escape(src), full_text, flags=re.IGNORECASE))
-            contexts = extract_diverse_contexts(
-                full_text, src, max_contexts=max_contexts, max_chars=max_chars, sentences=sentences
-            )
+            if freq <= 0:
+                contexts = []
+            else:
+                cand_sents = (
+                    _lookup_candidate_sentences(src, sentences, exact_idx, lower_idx)
+                    if exact_idx
+                    else sentences
+                )
+                contexts = extract_diverse_contexts(
+                    full_text, src, max_contexts=max_contexts, max_chars=max_chars, sentences=cand_sents
+                )
         else:
             freq = entry.get('frequency', 1)
             contexts = list(entry.get('contexts') or [])[:max_contexts]
@@ -410,6 +492,7 @@ class GlossaryReviewEngine:
         self.custom_prompt = custom_prompt or ""
         self.output_language = normalize_output_language(output_language)
         self.modification_history = []  # Records all modifications
+        self._async_creds = None
 
     def _build_system_prompt(self, output_language: Optional[str] = None, round_num: int = 1) -> str:
         """Build static per-job system prompt containing all rules & JSON protocol for Context Cache."""
@@ -660,42 +743,155 @@ class GlossaryReviewEngine:
                 )
                 _commit_batch(pending_pairs, batch_results)
         else:
-            def _run_batch(pending_pairs):
-                if stop_fn and stop_fn():
-                    return pending_pairs, None
-                pending_terms = [term for _, term in pending_pairs]
-                return pending_pairs, self._review_batch(
-                    pending_terms, novel_background, round_num=1, output_language=lang
-                )
-
-            for wave_start in range(0, len(pending_batches), workers):
-                if stop_fn and stop_fn():
-                    self.stopped = True
-                    break
-                wave = pending_batches[wave_start:wave_start + workers]
-                if callback:
-                    with state_lock:
-                        done = len(completed_set)
-                    callback({
-                        'current': done,
-                        'total': total,
-                        'percent': int((done / total) * 100) if total else 0,
-                        'message': f'第一輪校對 {done}/{total}'
-                    })
-                with ThreadPoolExecutor(max_workers=min(workers, len(wave))) as pool:
-                    futures = [pool.submit(_run_batch, bp) for bp in wave]
-                    for fut in as_completed(futures):
-                        pending_pairs, batch_results = fut.result()
-                        if batch_results is not None:
-                            _commit_batch(pending_pairs, batch_results)
-                if stop_fn and stop_fn():
-                    self.stopped = True
-                    break
+            if callback:
+                with state_lock:
+                    done = len(completed_set)
+                callback({
+                    'current': done,
+                    'total': total,
+                    'percent': int((done / total) * 100) if total else 0,
+                    'message': f'第一輪校對 {done}/{total}'
+                })
+            self._run_batches_concurrent(pending_batches, novel_background, 1, lang, workers, stop_fn, _commit_batch)
 
         reviewed_glossary = [reviewed_by_idx[i] for i in range(total) if i in reviewed_by_idx]
         self._resolve_person_slashes_in_list(reviewed_glossary)
         print(f"✅ 第一輪完成：{len(modifications)} 個術語有修改或建議移除")
         return reviewed_glossary, modifications
+
+    def _run_batches_concurrent(self, pending_batches, novel_background: str, round_num: int,
+                                lang: str, workers: int, stop_fn, commit_fn) -> None:
+        """Run review batches with non-blocking asyncio.Queue (up to 900 concurrency) or continuous ThreadPoolExecutor."""
+        ran_async = False
+        async_creds = getattr(self, '_async_creds', None)
+        if async_creds and workers > 1 and len(pending_batches) > 1:
+            try:
+                from app_state import _build_async_openai_client
+                api_key_a, base_url_a = async_creds
+                sys_prompt = self._build_system_prompt(lang, round_num=round_num)
+                extra_headers = None
+                if 'openrouter.ai' in str(base_url_a or '').lower():
+                    extra_headers = {
+                        'HTTP-Referer': os.environ.get('OPENROUTER_REFERER', 'http://localhost:5000'),
+                        'X-Title': 'KTale',
+                    }
+
+                async def _run_async_pool():
+                    async_client, http_client = _build_async_openai_client(api_key_a, base_url_a, max_concurrency=workers)
+                    work_q = asyncio.Queue()
+                    for bp in pending_batches:
+                        work_q.put_nowait(bp)
+
+                    async def _worker():
+                        while True:
+                            if stop_fn and stop_fn():
+                                self.stopped = True
+                                return
+                            try:
+                                pending_pairs = work_q.get_nowait()
+                            except asyncio.QueueEmpty:
+                                return
+                            pending_terms = [term for _, term in pending_pairs]
+                            usr_prompt = self._build_review_user_prompt(
+                                pending_terms, novel_background, round_num, output_language=lang
+                            )
+                            req_kwargs = {
+                                'model': self.model,
+                                'messages': [
+                                    {'role': 'system', 'content': sys_prompt},
+                                    {'role': 'user', 'content': usr_prompt},
+                                ],
+                                'temperature': 0.3,
+                            }
+                            if extra_headers:
+                                req_kwargs['extra_headers'] = extra_headers
+
+                            batch_results = None
+                            last_err = None
+                            for attempt in range(4):
+                                if stop_fn and stop_fn():
+                                    self.stopped = True
+                                    return
+                                try:
+                                    resp = await async_client.chat.completions.create(**req_kwargs)
+                                    output = resp.choices[0].message.content
+                                    if output and str(output).strip():
+                                        parsed = self._parse_ai_response(output)
+                                        if parsed:
+                                            batch_results = parsed
+                                            break
+                                        cleaned_empty = re.sub(r'```json\s*|\s*```', '', str(output)).strip()
+                                        if cleaned_empty == '[]':
+                                            batch_results = []
+                                            break
+                                    raise ValueError('Empty or unparseable review response')
+                                except Exception as e:
+                                    last_err = e
+                                    is_all_dead = type(e).__name__ == 'AllKeysFailedError'
+                                    is_retryable = (not is_all_dead) and (self._is_retryable_review_exc(e) or isinstance(e, ValueError))
+                                    if is_retryable and attempt < 3:
+                                        wait_s = min(15.0, (2 ** attempt) * 0.5 + random.uniform(0.05, 0.35))
+                                        await asyncio.sleep(wait_s)
+                                        continue
+                                    break
+
+                            if batch_results is None:
+                                err_msg = str(last_err or '校對批次失敗')
+                                batch_results = [{
+                                    'source': t.get('src', ''),
+                                    'original_translation': t.get('dst', ''),
+                                    'translation': t.get('dst', ''),
+                                    'action': 'keep',
+                                    'reason': '',
+                                    'review_failed': True,
+                                    'error': err_msg,
+                                } for t in pending_terms]
+                            commit_fn(pending_pairs, batch_results)
+
+                    worker_cnt = min(workers, len(pending_batches))
+                    try:
+                        await asyncio.gather(*(_worker() for _ in range(worker_cnt)))
+                    finally:
+                        try:
+                            await async_client.close()
+                        except Exception:
+                            pass
+                        try:
+                            await http_client.aclose()
+                        except Exception:
+                            pass
+
+                asyncio.run(_run_async_pool())
+                ran_async = True
+            except Exception as async_exc:
+                print(f"[GlossaryReview] async pool fallback to sync threads: {async_exc}")
+
+        if not ran_async:
+            def _run_batch(pending_pairs):
+                if stop_fn and stop_fn():
+                    return pending_pairs, None
+                pending_terms = [term for _, term in pending_pairs]
+                return pending_pairs, self._review_batch(
+                    pending_terms, novel_background, round_num=round_num, output_language=lang
+                )
+
+            pool_size = min(workers, 64, len(pending_batches))
+            with ThreadPoolExecutor(max_workers=pool_size) as pool:
+                futures = [pool.submit(_run_batch, bp) for bp in pending_batches]
+                for fut in as_completed(futures):
+                    if stop_fn and stop_fn():
+                        self.stopped = True
+                        for pf in futures:
+                            if not pf.done():
+                                pf.cancel()
+                    if fut.cancelled():
+                        continue
+                    pending_pairs, batch_results = fut.result()
+                    if batch_results is not None:
+                        commit_fn(pending_pairs, batch_results)
+
+        if stop_fn and stop_fn():
+            self.stopped = True
 
     def _resolve_person_slashes_in_list(self, terms: List[Dict]) -> None:
         """Deterministically collapse any leftover '/' options across all categories, aligning related siblings."""
@@ -872,28 +1068,7 @@ class GlossaryReviewEngine:
                     )
                     _commit_round2_batch(pending_pairs, batch_results)
             else:
-                def _run_r2_batch(pending_pairs):
-                    if stop_fn and stop_fn():
-                        return pending_pairs, None
-                    pending_terms = [term for _, term in pending_pairs]
-                    return pending_pairs, self._review_batch(
-                        pending_terms, novel_background, round_num=2, output_language=lang
-                    )
-
-                for wave_start in range(0, len(pending_batches), workers):
-                    if stop_fn and stop_fn():
-                        self.stopped = True
-                        break
-                    wave = pending_batches[wave_start:wave_start + workers]
-                    with ThreadPoolExecutor(max_workers=min(workers, len(wave))) as pool:
-                        futures = [pool.submit(_run_r2_batch, bp) for bp in wave]
-                        for fut in as_completed(futures):
-                            pending_pairs, batch_results = fut.result()
-                            if batch_results is not None:
-                                _commit_round2_batch(pending_pairs, batch_results)
-                    if stop_fn and stop_fn():
-                        self.stopped = True
-                        break
+                self._run_batches_concurrent(pending_batches, novel_background, 2, lang, workers, stop_fn, _commit_round2_batch)
 
         final_glossary = [reviewed_by_idx[i] for i in range(total_entities) if i in reviewed_by_idx]
         final_glossary.extend(other_terms)

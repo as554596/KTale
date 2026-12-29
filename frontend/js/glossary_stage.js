@@ -571,7 +571,7 @@ async function reviewGlossary(options = {}) {
         const apiConfigId = inlineKey ? '' : (document.getElementById('reviewApiConfigSelect')?.value || '');
         const stageUrl = document.getElementById('reviewApiUrl')?.value.trim() || settings.review_api_url;
         const stageModel = document.getElementById('reviewApiModel')?.value.trim() || settings.review_api_model;
-        const concurrency = Math.max(1, parseInt(document.getElementById('reviewMaxWorkers')?.value, 10) || 5);
+        const concurrency = Math.max(1, parseInt(document.getElementById('reviewMaxWorkers')?.value, 10) || 16);
         const batchSize = Math.max(1, parseInt(document.getElementById('reviewBatchSize')?.value, 10) || 10);
         const outputLanguage = typeof normalizeOutputLanguage === 'function'
             ? normalizeOutputLanguage(settings.output_language)

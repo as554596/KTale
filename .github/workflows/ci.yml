@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: .
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Backend AST & WSGI import smoke check
+        env:
+          DATA_ENCRYPTION_KEY: ""
+        run: |
+          python - <<'PY'
+          import ast, os, pathlib, sys
+          from cryptography.fernet import Fernet
+          os.environ.setdefault('DATA_ENCRYPTION_KEY', Fernet.generate_key().decode())
+          files = list(pathlib.Path('backend').rglob('*.py'))
+          for f in files:
+              ast.parse(f.read_text(encoding='utf-8'), filename=str(f))
+          print(f'AST OK: {len(files)} files')
+          sys.path.insert(0, os.path.abspath('backend'))
+          import _paths  # noqa: F401
+          import wsgi  # noqa: F401
+          assert wsgi.app is not None
+          print('WSGI import OK')
+          PY
+
+      - name: Run core pytest suite
+        run: |
+          python -m pytest \
+            backend/tests/test_translation_perf.py \
+            backend/tests/test_stop_tasks.py \
+            backend/tests/test_prompts.py \
+            backend/tests/test_epub_extract.py \
+            backend/tests/test_glossary_review.py \
+            backend/tests/test_db_and_auth.py \
+            backend/tests/test_language_selection.py \
+            backend/tests/test_batch_replacement.py \
+            backend/tests/test_epub_merger.py \
+            -q

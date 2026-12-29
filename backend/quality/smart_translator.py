@@ -586,6 +586,10 @@ class SmartTranslator:
                                                 return
                                             c_idx, c_info, p_chunk, ctx = job
                                             prompt = self._build_prompt(p_chunk, ctx)
+                                            req_max_tokens = min(
+                                                8192,
+                                                max(1536, sum(len(str(p.get("text") or "")) for p in p_chunk) * 4),
+                                            )
                                             req_kwargs = {
                                                 "model": self.model,
                                                 "messages": [
@@ -593,6 +597,7 @@ class SmartTranslator:
                                                     {"role": "user", "content": prompt},
                                                 ],
                                                 "temperature": 0.3,
+                                                "max_tokens": req_max_tokens,
                                             }
                                             if extra_headers:
                                                 req_kwargs["extra_headers"] = extra_headers

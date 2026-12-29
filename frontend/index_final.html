@@ -396,7 +396,7 @@
                     <div class="grid grid-2">
                         <div class="form-group">
                             <label class="form-label" for="reviewMaxWorkers">並發數</label>
-                            <input type="number" class="form-input mono" id="reviewMaxWorkers" value="5" min="1" max="900" onchange="onNumericSettingChange('review_max_workers', this.value, 1, 900, true, 5)" oninput="onNumericSettingChange('review_max_workers', this.value, 1, 900, false, 5)">
+                            <input type="number" class="form-input mono" id="reviewMaxWorkers" value="16" min="1" max="900" onchange="onNumericSettingChange('review_max_workers', this.value, 1, 900, true, 16)" oninput="onNumericSettingChange('review_max_workers', this.value, 1, 900, false, 16)">
                         </div>
                         <div class="form-group">
                             <label class="form-label" for="reviewBatchSize">批次大小（每批詞條數）</label>
@@ -1682,6 +1682,9 @@
     <script src="/js/state.js"></script>
     <script src="/js/auth_and_keys.js"></script>
     <script src="/js/projects_and_files.js"></script>
+    <script src="/js/epub_merge_studio.js"></script>
+    <script src="/js/post_replace_studio.js"></script>
+    <script src="/js/toc_and_cover_studio.js"></script>
     <script src="/js/glossary_stage.js"></script>
     <script src="/js/translate_stage.js"></script>
     <script src="/js/assistant.js"></script>

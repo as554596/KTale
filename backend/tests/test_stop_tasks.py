@@ -130,6 +130,7 @@ def test_stop_stage1_extract_halts_remaining_calls_and_preserves_partial(client,
             "files": [str(src_file)],
             "base_url": "https://api.deepseek.com",
             "model": "deepseek-chat",
+            "batch_size": 3000,
         },
     )
     assert res.status_code == 200

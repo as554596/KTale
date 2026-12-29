@@ -611,9 +611,18 @@ def test_epub_streaming_stop_preserves_progress_and_filters_glossary(tmp_path, m
         async def create(self, **kwargs):
             usr = kwargs["messages"][-1]["content"]
             calls.append(usr)
-            arr_raw = usr.split("[Translate Paragraphs]\n")[1].split("\n\nReturn ONLY")[0]
-            items = json.loads(arr_raw)
-            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps([f"長段譯_{i}" for i in range(len(items))], ensure_ascii=False)))])
+            target_part = usr.split("[Translate Paragraphs]")[-1]
+            json_lines = [ln.strip() for ln in target_part.splitlines() if ln.strip().startswith("{")]
+            if json_lines:
+                out = "\n".join(
+                    json.dumps({str(i): f"長段譯_{i}"}, ensure_ascii=False, separators=(",", ":"))
+                    for i in range(len(json_lines))
+                )
+            else:
+                arr_raw = usr.split("[Translate Paragraphs]\n")[1].split("\n\nReturn ONLY")[0]
+                items = json.loads(arr_raw)
+                out = json.dumps([f"長段譯_{i}" for i in range(len(items))], ensure_ascii=False)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=out))])
 
     monkeypatch.setattr(openai, "AsyncOpenAI", lambda **_kw: SimpleNamespace(chat=SimpleNamespace(completions=LongBatchCompletions()), close=FakeAsyncClient().close))
     translate_epub_streaming(
@@ -899,3 +908,114 @@ def test_true_300_async_concurrency_for_glossary_and_txt(monkeypatch):
     assert tx_elapsed < 2.0
     assert len(tx_res) == 301
     assert all(r["text"] == "這是完整流暢的中文譯文。" for r in tx_res[1:])
+
+
+def test_recount_glossary_entries_indexed_and_stage03_async_and_epub_jsonline(monkeypatch):
+    import asyncio
+    import time
+    import app_state
+    from glossary_review_engine import GlossaryReviewEngine, recount_glossary_entries
+    from translator import _translate_batch_async_with_status
+
+    # 1. Single-pass 2-char bigram index accuracy across >=8 terms (Korean + ASCII case-insensitive)
+    chunks = [
+        "노아는 도서관에 갔다. Elena laughed softly.",
+        "케이가 노아를 불렀다. elena waved back.",
+        "아무 관련 없는 평범한 문장입니다.",
+        "드래곤 길드가 북쪽 성에 도착했다.",
+    ] * 10
+    terms = [
+        {"src": "노아", "dst": "諾亞"},
+        {"src": "케이", "dst": "凱伊"},
+        {"src": "Elena", "dst": "艾琳娜"},
+        {"src": "드래곤 길드", "dst": "龍之公會"},
+        {"src": "북쪽 성", "dst": "北境之城"},
+        {"src": "없는단어", "dst": "無"},
+        {"src": "도서관", "dst": "圖書館"},
+        {"src": "성", "dst": "城"},
+    ]
+    res = recount_glossary_entries(terms, chunks, max_contexts=5, drop_zero=False)
+    by_src = {r["src"]: r for r in res}
+    assert by_src["노아"]["frequency"] == 20
+    assert by_src["Elena"]["frequency"] == 10
+    assert by_src["없는단어"]["frequency"] == 0 and by_src["없는단어"]["contexts"] == []
+    assert by_src["드래곤 길드"]["frequency"] == 10 and len(by_src["드래곤 길드"]["contexts"]) >= 1
+    assert by_src["성"]["frequency"] == 10
+
+    # 2. Stage 03 GlossaryReviewEngine true 300-way async concurrency
+    rv_in_flight = 0
+    rv_peak = 0
+    rv_pool_sizes = []
+
+    class _FakeAsyncRvCompletions:
+        async def create(self, **kwargs):
+            nonlocal rv_in_flight, rv_peak
+            rv_in_flight += 1
+            if rv_in_flight > rv_peak:
+                rv_peak = rv_in_flight
+            try:
+                await asyncio.sleep(0.06)
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="[]"))])
+            finally:
+                rv_in_flight -= 1
+
+    class _FakeAsyncClient:
+        def __init__(self, comp):
+            self.chat = SimpleNamespace(completions=comp)
+        async def close(self):
+            return None
+
+    class _FakeHttp:
+        async def aclose(self):
+            return None
+
+    monkeypatch.setattr(
+        app_state,
+        "_build_async_openai_client",
+        lambda _k, _u, max_concurrency=10: (
+            rv_pool_sizes.append(max_concurrency)
+            or (_FakeAsyncClient(_FakeAsyncRvCompletions()), _FakeHttp())
+        ),
+    )
+
+    eng = GlossaryReviewEngine(SimpleNamespace(base_url="https://api.deepseek.com"), "deepseek-chat")
+    eng._async_creds = ("sk-test", "https://api.deepseek.com")
+    big_glossary = [{"src": f"용어{i}", "dst": f"詞{i}", "info": "專有名詞", "category": "專有名詞", "frequency": 2} for i in range(250)]
+    t0 = time.monotonic()
+    reviewed, mods = eng.first_round_review(big_glossary, "", batch_size=1, concurrency=250)
+    elapsed = time.monotonic() - t0
+    assert rv_pool_sizes == [250]
+    assert rv_peak >= 150
+    assert elapsed < 1.5
+    assert len(reviewed) == 250 and mods == []
+
+    # 3. EPUB compact JSONLINE keeps matched lines & only retries the single dropped line
+    seen_calls = []
+
+    class _FakeAsyncEpubCompletions:
+        async def create(self, **kwargs):
+            usr = kwargs["messages"][-1]["content"]
+            seen_calls.append(usr)
+            if len(seen_calls) == 1:
+                # Drop line "1" out of 3
+                body = '{"0":"第一句。"}\n{"2":"第三句。"}'
+            else:
+                # Second call must ONLY ask for the dropped sentence!
+                assert "두 번째" in usr
+                assert "첫 번째" not in usr
+                assert "세 번째" not in usr
+                body = '{"0":"第二句補譯。"}'
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=body))])
+
+    out, err, _ret = asyncio.run(
+        _translate_batch_async_with_status(
+            _FakeAsyncClient(_FakeAsyncEpubCompletions()),
+            "deepseek-chat",
+            ["첫 번째 문장.", "두 번째 문장.", "세 번째 문장."],
+            {},
+            output_language="zh-HK",
+        )
+    )
+    assert err is None
+    assert len(seen_calls) == 2
+    assert out == ["第一句。", "第二句補譯。", "第三句。"]
